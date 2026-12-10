@@ -22,7 +22,6 @@ export const APP_CHANGELOG: ChangelogRelease[] = [
   {
     version: "1.1.1",
     date: "2026-12-11",
-    isPreview: true,
     summary: {
       de: "Laufwerksneutrale Dashboard-Begriffe, direkter Update-Hinweis im Dashboard, aktualisierte Verlaufs-Fehlereinträge bei Neustart, freundlichere Analyse-Texte und flüssigere Restzeitanzeige.",
       en: "Storage-agnostic dashboard labels, direct startup update banner on the dashboard, in-place history updates when retrying failed jobs, friendlier quality search messages, and smoother ETA countdowns.",

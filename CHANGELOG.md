@@ -4,6 +4,8 @@ Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
 ## [Unreleased]
 
+## [1.1.1] – 2026-12-11
+
 ### Hinzugefügt
 - **Update-Hinweis direkt im Dashboard (`App.tsx`, `views/DashboardView.tsx`):** Steht beim Start über die automatische GitHub-Prüfung ein Update bereit, erscheint direkt oben im Dashboard ein Hinweisbanner mit Buttons für „Jetzt aktualisieren“, „Was ist neu?“ und zum Ausblenden.
 - **Zweisprachige GitHub-Dokumentation (`README.md`, `README.de.md`):** Die GitHub-Hauptseite (`README.md`) ist jetzt auf Englisch verfasst, ergänzt um die deutsche Version (`README.de.md`) mit direktem Sprach-Umschalter im Header.
@@ -62,7 +64,9 @@ Erstes öffentliches Release mit Windows-NSIS-Installer (`Bitcrimp_1.0.0_x64-set
 - **`ab-av1` 10-Bit Pixelformat (`media/ab_av1.rs`):** `--pix-format yuv420p10le` statt `--enc pix_fmt=p010le` verwendet, da `ab-av1 0.12.0` `-pix_fmt` über `--enc` blockiert und `yuv420p10le` sauber in `av1_nvenc` einspeist.
 - **Start-Crash ohne Tokio-Kontext (`commands/mod.rs`, `scheduler/engine.rs`):** `start_scheduler` läuft nun als `async`-Tauri-Command, und `SchedulerEngine::start` nutzt außerhalb einer direkten Tokio-Runtime automatisch `tauri::async_runtime::spawn`.
 
-## [Unreleased] – Phase 3 (Dynamischer Worker-Scheduler, NVML-Monitoring & Graceful Shutdown)
+## [Unreleased]
+
+## [1.1.1] – 2026-12-11 – Phase 3 (Dynamischer Worker-Scheduler, NVML-Monitoring & Graceful Shutdown)
 
 ### Hinzugefügt
 - **Live-Hardware-Monitor (`scheduler/hardware.rs`):** NVML-Telemetrie (GPU-Name, Encode-Auslastung %, VRAM belegt/gesamt, GPU-Temperatur °C), `sysinfo` (CPU %, RAM) sowie RAM-Disk-Belegung mit automatischem Fallback ohne NVIDIA-GPU.
@@ -71,7 +75,9 @@ Erstes öffentliches Release mit Windows-NSIS-Installer (`Bitcrimp_1.0.0_x64-set
 - **Abbrechbare Pipeline & Graceful Shutdown (`media/ab_av1.rs`, `media/mod.rs`, `lib.rs`):** Laufender Live-Fortschrittsparser (`fps`, `%`, `ETA`), sofortiges Beenden laufender `ab-av1`/`ffmpeg`-Prozesse bei Abbruch oder App-Exit, Zurücksetzen unterbrochener Jobs auf `pending` und Aufräumen von Temp-Ordnern.
 - **Erweiterte Warteschlangen-Steuerung (`db/mod.rs`, `commands/mod.rs`):** Tauri-Commands für Scheduler-Steuerung, Hardware-Schnappschuss und Warteschlangen-Aktionen (`move_queue_job`, `set_queue_job_priority`, `skip_queue_job`, `retry_queue_job`).
 
-## [Unreleased] – Phase 2 (Rust-Medienkern)
+## [Unreleased]
+
+## [1.1.1] – 2026-12-11 – Phase 2 (Rust-Medienkern)
 
 ### Hinzugefügt
 - **Tool-Manager (`media/tools.rs`):** Auflösung und Versionsprüfung für `ffmpeg`, `ffprobe` und `ab-av1` (konfigurierter Pfad, App-Tool-Ordner oder `PATH`) mit `CREATE_NO_WINDOW` unter Windows.
