@@ -697,42 +697,21 @@ impl Database {
         Ok(deleted)
     }
 
-    /// Speichert einen Verlaufseintrag und aktualisiert `app_stats` atomar in einer Transaktion.
-    pub fn record_job_history(&self, entry: &JobHistoryEntry) -> Result<(), AppError> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
-
-        tx.execute(
-            "INSERT OR REPLACE INTO job_history (
-                id, source_path, output_path, file_name, old_size_bytes,
-                new_size_bytes, savings_bytes, savings_pct, determined_cq,
-                quality_metric, quality_score, encoder_profile, duration_secs,
-                status, error_log, finished_at
-             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5,
-                ?6, ?7, ?8, ?9,
-                ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16
-             )",
-            params![
-                entry.id,
-                entry.source_path,
-                entry.output_path,
-                entry.file_name,
-                entry.old_size_bytes,
-                entry.new_size_bytes,
-                entry.savings_bytes,
-                entry.savings_pct,
-                entry.determined_cq,
-                entry.quality_metric,
-                entry.quality_score,
-                entry.encoder_profile,
-                entry.duration_secs,
-                entry.status.as_str(),
-                entry.error_log,
-                entry.finished_at,
-            ],
-        )?;
+    fn record_job_history_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        entry: &JobHistoryEntry,
+    ) -> Result<(), AppError> {
+        let failed_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM job_history
+                 WHERE source_path = ?1 AND status = 'failed'
+                 ORDER BY finished_at DESC, id DESC",
+            )?;
+            let rows = stmt
+                .query_map(params![entry.source_path], |row| row.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            rows
+        };
 
         let replaced_inc = i64::from(entry.status == HistoryStatus::Replaced);
         let skipped_inc = i64::from(entry.status == HistoryStatus::Skipped);
@@ -740,26 +719,119 @@ impl Database {
         let saved_inc = entry.savings_bytes.max(0);
         let now = Utc::now().to_rfc3339();
 
+        let (processed_delta, failed_delta) = if let Some(latest_failed_id) = failed_ids.first() {
+            tx.execute(
+                "UPDATE job_history
+                 SET output_path = ?2,
+                     file_name = ?3,
+                     old_size_bytes = ?4,
+                     new_size_bytes = ?5,
+                     savings_bytes = ?6,
+                     savings_pct = ?7,
+                     determined_cq = ?8,
+                     quality_metric = ?9,
+                     quality_score = ?10,
+                     encoder_profile = ?11,
+                     duration_secs = ?12,
+                     status = ?13,
+                     error_log = ?14,
+                     finished_at = ?15
+                 WHERE id = ?1",
+                params![
+                    latest_failed_id,
+                    entry.output_path,
+                    entry.file_name,
+                    entry.old_size_bytes,
+                    entry.new_size_bytes,
+                    entry.savings_bytes,
+                    entry.savings_pct,
+                    entry.determined_cq,
+                    entry.quality_metric,
+                    entry.quality_score,
+                    entry.encoder_profile,
+                    entry.duration_secs,
+                    entry.status.as_str(),
+                    entry.error_log,
+                    entry.finished_at,
+                ],
+            )?;
+
+            if failed_ids.len() > 1 {
+                tx.execute(
+                    "DELETE FROM job_history
+                     WHERE source_path = ?1 AND status = 'failed' AND id != ?2",
+                    params![entry.source_path, latest_failed_id],
+                )?;
+            }
+
+            let resolved_failed = failed_ids.len() as i64;
+            (1 - resolved_failed, failed_inc - resolved_failed)
+        } else {
+            tx.execute(
+                "INSERT OR REPLACE INTO job_history (
+                    id, source_path, output_path, file_name, old_size_bytes,
+                    new_size_bytes, savings_bytes, savings_pct, determined_cq,
+                    quality_metric, quality_score, encoder_profile, duration_secs,
+                    status, error_log, finished_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9,
+                    ?10, ?11, ?12, ?13,
+                    ?14, ?15, ?16
+                 )",
+                params![
+                    entry.id,
+                    entry.source_path,
+                    entry.output_path,
+                    entry.file_name,
+                    entry.old_size_bytes,
+                    entry.new_size_bytes,
+                    entry.savings_bytes,
+                    entry.savings_pct,
+                    entry.determined_cq,
+                    entry.quality_metric,
+                    entry.quality_score,
+                    entry.encoder_profile,
+                    entry.duration_secs,
+                    entry.status.as_str(),
+                    entry.error_log,
+                    entry.finished_at,
+                ],
+            )?;
+
+            (1, failed_inc)
+        };
+
         tx.execute(
             "UPDATE app_stats SET
-                total_processed = total_processed + 1,
-                total_replaced = total_replaced + ?1,
-                total_skipped = total_skipped + ?2,
-                total_failed = total_failed + ?3,
-                total_saved_bytes = total_saved_bytes + ?4,
-                total_encode_secs = total_encode_secs + ?5,
-                updated_at = ?6
+                total_processed = MAX(0, total_processed + ?1),
+                total_replaced = total_replaced + ?2,
+                total_skipped = total_skipped + ?3,
+                total_failed = MAX(0, total_failed + ?4),
+                total_saved_bytes = total_saved_bytes + ?5,
+                total_encode_secs = total_encode_secs + ?6,
+                updated_at = ?7
              WHERE id = 1",
             params![
+                processed_delta,
                 replaced_inc,
                 skipped_inc,
-                failed_inc,
+                failed_delta,
                 saved_inc,
                 entry.duration_secs.max(0.0),
                 now,
             ],
         )?;
 
+        Ok(())
+    }
+
+    /// Speichert einen Verlaufseintrag und aktualisiert `app_stats` atomar in einer Transaktion.
+    /// Existiert für denselben Quellpfad bereits ein `failed`-Eintrag, wird dieser aktualisiert.
+    pub fn record_job_history(&self, entry: &JobHistoryEntry) -> Result<(), AppError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        Self::record_job_history_in_tx(&tx, entry)?;
         tx.commit()?;
         Ok(())
     }
@@ -931,27 +1003,26 @@ impl Database {
              ON CONFLICT(source_path) DO UPDATE SET reason = 'manualSkip', created_at = excluded.created_at",
             params![source_path, file_name, size, now],
         )?;
-        tx.execute(
-            "INSERT INTO job_history (
-                id, source_path, output_path, file_name, old_size_bytes,
-                new_size_bytes, savings_bytes, savings_pct, determined_cq,
-                quality_metric, quality_score, encoder_profile, duration_secs,
-                status, error_log, finished_at
-             ) VALUES (
-                ?1, ?2, NULL, ?3, ?4,
-                NULL, 0, NULL, NULL,
-                NULL, NULL, NULL, 0.0,
-                'skipped', 'Manuell in der Warteschlange übersprungen', ?5
-             )",
-            params![history_id, source_path, file_name, size, now],
-        )?;
-        tx.execute(
-            "UPDATE app_stats SET
-                total_processed = total_processed + 1,
-                total_skipped = total_skipped + 1,
-                updated_at = ?1
-             WHERE id = 1",
-            params![now],
+        Self::record_job_history_in_tx(
+            &tx,
+            &JobHistoryEntry {
+                id: history_id,
+                source_path,
+                output_path: None,
+                file_name,
+                old_size_bytes: size,
+                new_size_bytes: None,
+                savings_bytes: 0,
+                savings_pct: None,
+                determined_cq: None,
+                quality_metric: None,
+                quality_score: None,
+                encoder_profile: None,
+                duration_secs: 0.0,
+                status: HistoryStatus::Skipped,
+                error_log: Some("Manuell in der Warteschlange übersprungen".to_string()),
+                finished_at: now,
+            },
         )?;
 
         tx.commit()?;
@@ -1867,5 +1938,130 @@ mod tests {
         let jobs = db.list_queue_jobs().unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].source_path, r"\\NAS\Filme\still_failed.wmv");
+    }
+
+    #[test]
+    fn record_job_history_updates_existing_failed_entry_on_success() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        db.record_job_history(&JobHistoryEntry {
+            id: "h-fail".to_string(),
+            source_path: r"D:\Videos\clip.mkv".to_string(),
+            output_path: None,
+            file_name: "clip.mkv".to_string(),
+            old_size_bytes: 10_000_000,
+            new_size_bytes: None,
+            savings_bytes: 0,
+            savings_pct: None,
+            determined_cq: None,
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: None,
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 2.0,
+            status: HistoryStatus::Failed,
+            error_log: Some("First error".to_string()),
+            finished_at: "2026-12-10T20:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        db.record_job_history(&JobHistoryEntry {
+            id: "h-ok".to_string(),
+            source_path: r"D:\Videos\clip.mkv".to_string(),
+            output_path: Some(r"D:\Videos\clip.mkv".to_string()),
+            file_name: "clip.mkv".to_string(),
+            old_size_bytes: 10_000_000,
+            new_size_bytes: Some(4_000_000),
+            savings_bytes: 6_000_000,
+            savings_pct: Some(60.0),
+            determined_cq: Some(28),
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: Some(95.8),
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 25.0,
+            status: HistoryStatus::Replaced,
+            error_log: None,
+            finished_at: "2026-12-10T20:10:00Z".to_string(),
+        })
+        .unwrap();
+
+        let history = db.list_history(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, HistoryStatus::Replaced);
+        assert_eq!(history[0].error_log, None);
+        assert_eq!(history[0].output_path.as_deref(), Some(r"D:\Videos\clip.mkv"));
+        assert_eq!(history[0].finished_at, "2026-12-10T20:10:00Z");
+
+        let conn = db.lock().unwrap();
+        let (processed, replaced, failed, saved): (i64, i64, i64, i64) = conn
+            .query_row(
+                "SELECT total_processed, total_replaced, total_failed, total_saved_bytes FROM app_stats WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(processed, 1);
+        assert_eq!(replaced, 1);
+        assert_eq!(failed, 0);
+        assert_eq!(saved, 6_000_000);
+    }
+
+    #[test]
+    fn record_job_history_updates_existing_failed_entry_on_second_failure() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        db.record_job_history(&JobHistoryEntry {
+            id: "h-fail-1".to_string(),
+            source_path: r"D:\Videos\broken.mkv".to_string(),
+            output_path: None,
+            file_name: "broken.mkv".to_string(),
+            old_size_bytes: 8_000_000,
+            new_size_bytes: None,
+            savings_bytes: 0,
+            savings_pct: None,
+            determined_cq: None,
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: None,
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 1.0,
+            status: HistoryStatus::Failed,
+            error_log: Some("Error 1".to_string()),
+            finished_at: "2026-12-10T20:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        db.record_job_history(&JobHistoryEntry {
+            id: "h-fail-2".to_string(),
+            source_path: r"D:\Videos\broken.mkv".to_string(),
+            output_path: None,
+            file_name: "broken.mkv".to_string(),
+            old_size_bytes: 8_000_000,
+            new_size_bytes: None,
+            savings_bytes: 0,
+            savings_pct: None,
+            determined_cq: None,
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: None,
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 3.0,
+            status: HistoryStatus::Failed,
+            error_log: Some("Error 2".to_string()),
+            finished_at: "2026-12-10T20:15:00Z".to_string(),
+        })
+        .unwrap();
+
+        let history = db.list_history(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, HistoryStatus::Failed);
+        assert_eq!(history[0].error_log.as_deref(), Some("Error 2"));
+        assert_eq!(history[0].finished_at, "2026-12-10T20:15:00Z");
+
+        let conn = db.lock().unwrap();
+        let (processed, failed): (i64, i64) = conn
+            .query_row(
+                "SELECT total_processed, total_failed FROM app_stats WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(processed, 1);
+        assert_eq!(failed, 1);
     }
 }

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import type { Update } from "@tauri-apps/plugin-updater";
 import {
   Check,
   Cpu,
@@ -6,10 +7,12 @@ import {
   OctagonX,
   Pause,
   Play,
+  ScrollText,
   Search,
   ShieldCheck,
   Square,
   Upload,
+  X,
 } from "lucide-react";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import {
@@ -40,7 +43,7 @@ const WORKER_STAGES: {
   { key: "analyzing", deLabel: "2. Analyse", enLabel: "2. Analyze", icon: Search },
   { key: "encoding", deLabel: "3. Kodieren", enLabel: "3. Encode", icon: Cpu },
   { key: "verifying", deLabel: "4. Prüfen", enLabel: "4. Verify", icon: ShieldCheck },
-  { key: "copyingBack", deLabel: "5. NAS", enLabel: "5. Save", icon: Upload },
+  { key: "copyingBack", deLabel: "5. Speichern", enLabel: "5. Save", icon: Upload },
 ];
 
 function workerStageIndex(step: QueueStatus): number {
@@ -52,20 +55,34 @@ interface DashboardViewProps {
   summary: DashboardSummary | null;
   scheduler: SchedulerSnapshot;
   history: JobHistoryEntry[];
+  pendingUpdate: Update | null;
+  installingUpdate: boolean;
+  updateProgressPct: number | null;
+  updateBannerDismissed: boolean;
   onStart: () => Promise<void>;
   onPause: () => Promise<void>;
   onStopAfterCurrent: () => Promise<void>;
   onAbortAndCleanup: () => Promise<void>;
+  onInstallUpdate: () => Promise<void>;
+  onOpenChangelog: () => void;
+  onDismissUpdateBanner: () => void;
 }
 
 export function DashboardView({
   summary,
   scheduler,
   history,
+  pendingUpdate,
+  installingUpdate,
+  updateProgressPct,
+  updateBannerDismissed,
   onStart,
   onPause,
   onStopAfterCurrent,
   onAbortAndCleanup,
+  onInstallUpdate,
+  onOpenChangelog,
+  onDismissUpdateBanner,
 }: DashboardViewProps) {
   const { lang, pick } = useI18n();
   const [confirmAbortOpen, setConfirmAbortOpen] = useState(false);
@@ -185,6 +202,74 @@ export function DashboardView({
         </div>
       </header>
 
+      {/* Update-Hinweis direkt im Dashboard */}
+      {pendingUpdate && !updateBannerDismissed && (
+        <section
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-3 rounded border px-4 py-2.5"
+          style={{
+            backgroundColor: "var(--mp-accent-soft)",
+            borderColor: "var(--mp-accent)",
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Download
+              className="h-4 w-4 shrink-0"
+              style={{ color: "var(--mp-accent)" }}
+              aria-hidden="true"
+            />
+            <div className="min-w-0 text-xs">
+              <div className="font-semibold" style={{ color: "var(--mp-accent)" }}>
+                {pick("Update verfügbar:", "Update available:")} v{pendingUpdate.version}
+              </div>
+              <div style={{ color: "var(--mp-text-muted)" }}>
+                {pick(
+                  "Eine neue Version von Bitcrimp steht auf GitHub bereit.",
+                  "A new version of Bitcrimp is ready on GitHub."
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={installingUpdate}
+              onClick={() => void onInstallUpdate()}
+              className="mp-btn-primary"
+            >
+              <Download className="h-3.5 w-3.5" />
+              {installingUpdate
+                ? updateProgressPct !== null
+                  ? pick(
+                      `Installiere (${updateProgressPct.toFixed(0)} %)...`,
+                      `Installing (${updateProgressPct.toFixed(0)}%)...`
+                    )
+                  : pick("Installiere...", "Installing...")
+                : pick("Jetzt aktualisieren", "Update Now")}
+            </button>
+            <button
+              type="button"
+              onClick={onOpenChangelog}
+              className="mp-btn"
+            >
+              <ScrollText className="h-3.5 w-3.5" />
+              {pick("Was ist neu?", "What's New")}
+            </button>
+            <button
+              type="button"
+              onClick={onDismissUpdateBanner}
+              className="mp-icon-btn"
+              title={pick("Hinweis ausblenden", "Dismiss notification")}
+              aria-label={pick("Hinweis ausblenden", "Dismiss notification")}
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </section>
+      )}
+
       {/* 4 Kennzahlen-Karten */}
       <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <div
@@ -287,6 +372,10 @@ export function DashboardView({
           </span>
           <span
             className="rounded border px-1.5 py-0.5 text-[11px]"
+            title={pick(
+              "Schützt Festplatten & Netzlaufwerke durch sequenzielles Lesen/Schreiben",
+              "Protects drives & network shares via sequential read/write"
+            )}
             style={{
               backgroundColor: scheduler.nasIoBusy
                 ? "var(--mp-accent-soft)"
@@ -298,8 +387,8 @@ export function DashboardView({
             }}
           >
             {scheduler.nasIoBusy
-              ? pick("NAS-I/O aktiv (Lock)", "NAS I/O busy (Locked)")
-              : pick("NAS-I/O frei", "NAS I/O idle")}
+              ? pick("Speicher-I/O aktiv", "Storage I/O busy")
+              : pick("Speicher-I/O frei", "Storage I/O idle")}
           </span>
         </div>
 

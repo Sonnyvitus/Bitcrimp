@@ -5,7 +5,14 @@ Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 ## [Unreleased]
 
 ### Hinzugefügt
+- **Update-Hinweis direkt im Dashboard (`App.tsx`, `views/DashboardView.tsx`):** Steht beim Start über die automatische GitHub-Prüfung ein Update bereit, erscheint direkt oben im Dashboard ein Hinweisbanner mit Buttons für „Jetzt aktualisieren“, „Was ist neu?“ und zum Ausblenden.
 - **Zweisprachige GitHub-Dokumentation (`README.md`, `README.de.md`):** Die GitHub-Hauptseite (`README.md`) ist jetzt auf Englisch verfasst, ergänzt um die deutsche Version (`README.de.md`) mit direktem Sprach-Umschalter im Header.
+
+### Geändert
+- **Laufwerksneutrale Bezeichnungen (`views/DashboardView.tsx`, `lib/format.ts`, `media/mod.rs`, `views/PipelineView.tsx`, `views/SettingsView.tsx`):** Begriffe wie „5. NAS“, „NAS-I/O frei“, „NAS-Kopie“ oder „Warte auf NAS-Lesezugriff“ wurden durch neutrale Bezeichnungen („5. Speichern“, „Speicher-I/O frei“, „Speichern“, „Warte auf Lese-/Schreibzugriff...“) ersetzt, sodass auch Nutzer ohne NAS direkt klarkommen.
+- **Verlauf aktualisiert bestehende Fehlereinträge (`db/mod.rs`):** Wird ein fehlgeschlagenes Video erneut angestoßen, aktualisiert Bitcrimp den bestehenden Fehlereintrag im Verlauf direkt mit dem neuen Ergebnis (Erfolg, Übersprungen oder aktualisierte Fehlermeldung) und bereinigt die Statistik-Zähler ohne Doppelzählung.
+- **Freundlichere Analyse-Statusmeldung (`media/mod.rs`):** Während der Qualitäts-Voranalyse zeigt das Dashboard nun verständlichere Hinweise wie „Ermittle optimale Qualität (Test 2 · CQ 23 · VMAF 90,3 · ca. 62 % kleiner)“ statt roher „Stichprobe #…“-Meldungen.
+- **Flüssigere Restdauer-Anzeige (`scheduler/engine.rs`, `lib/format.ts`):** Worker- und Gesamt-Restzeit werden im Scheduler per exponentiellem gleitendem Durchschnitt (EMA) geglättet, zählen im 1-Sekunden-Takt weich herunter und vermeiden Rundungsartefakte wie „60 s“.
 
 ## [1.1.0] – 2026-12-10
 

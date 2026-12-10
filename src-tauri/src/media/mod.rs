@@ -185,42 +185,52 @@ fn format_crf_search_detail(
         let savings_text = if savings_pct < 0.0 {
             match settings.language {
                 AppLanguage::De => {
-                    format!("+{} % größer", format_decimal(savings_pct.abs(), 1, AppLanguage::De))
+                    format!("ca. {} % größer", format_decimal(savings_pct.abs(), 1, AppLanguage::De))
                 }
                 AppLanguage::En => {
-                    format!("+{}% larger", format_decimal(savings_pct.abs(), 1, AppLanguage::En))
+                    format!("~{}% larger", format_decimal(savings_pct.abs(), 1, AppLanguage::En))
                 }
             }
         } else {
             match settings.language {
                 AppLanguage::De => {
-                    format!("ca. {} % Ersparnis", format_decimal(savings_pct, 0, AppLanguage::De))
+                    format!("ca. {} % kleiner", format_decimal(savings_pct, 0, AppLanguage::De))
                 }
                 AppLanguage::En => {
-                    format!("~{}% saved", format_decimal(savings_pct, 0, AppLanguage::En))
+                    format!("~{}% smaller", format_decimal(savings_pct, 0, AppLanguage::En))
                 }
             }
         };
 
         return match settings.language {
             AppLanguage::De => format!(
-                "Stichprobe #{sample_num} · CQ {cq} · {metric_info} · {savings_text}"
+                "Ermittle optimale Qualität (Test {sample_num} · CQ {cq} · {metric_info} · {savings_text})"
             ),
             AppLanguage::En => format!(
-                "Sample #{sample_num} · CQ {cq} · {metric_info} · {savings_text}"
+                "Finding optimal quality (Test {sample_num} · CQ {cq} · {metric_info} · {savings_text})"
             ),
         };
     }
 
     match (settings.language, progress.sample_pct) {
         (AppLanguage::De, Some(pct)) => {
-            format!("Stichprobe #{sample_num} läuft ({:.0} %)...", pct.clamp(0.0, 100.0))
+            format!(
+                "Ermittle optimale Einstellungen – Test {sample_num} ({:.0} %)...",
+                pct.clamp(0.0, 100.0)
+            )
         }
-        (AppLanguage::De, None) => format!("Starte Stichprobe #{sample_num}..."),
+        (AppLanguage::De, None) => {
+            format!("Ermittle optimale Einstellungen – starte Test {sample_num}...")
+        }
         (AppLanguage::En, Some(pct)) => {
-            format!("Sample #{sample_num} running ({:.0}%)...", pct.clamp(0.0, 100.0))
+            format!(
+                "Finding optimal settings – test {sample_num} ({:.0}%)...",
+                pct.clamp(0.0, 100.0)
+            )
         }
-        (AppLanguage::En, None) => format!("Starting sample #{sample_num}..."),
+        (AppLanguage::En, None) => {
+            format!("Finding optimal settings – starting test {sample_num}...")
+        }
     }
 }
 
@@ -303,8 +313,8 @@ where
         progress_pct: 2.0,
         stage_progress_pct: Some(0.0),
         stage_detail: Some(match lang {
-            AppLanguage::De => "Warte auf NAS-Lesezugriff...".to_string(),
-            AppLanguage::En => "Waiting for NAS read lock...".to_string(),
+            AppLanguage::De => "Warte auf Lesezugriff...".to_string(),
+            AppLanguage::En => "Waiting for storage read...".to_string(),
         }),
         staging_location: Some(staging_loc),
         determined_cq: None,
@@ -413,8 +423,8 @@ where
         progress_pct: 18.0,
         stage_progress_pct: Some(10.0),
         stage_detail: Some(match lang {
-            AppLanguage::De => "Starte Stichproben-Suche (ab-av1)...".to_string(),
-            AppLanguage::En => "Starting sample search (ab-av1)...".to_string(),
+            AppLanguage::De => "Ermittle optimale Qualitätseinstellungen...".to_string(),
+            AppLanguage::En => "Finding optimal quality settings...".to_string(),
         }),
         staging_location: Some(staging_loc),
         determined_cq: None,
@@ -634,8 +644,8 @@ where
         progress_pct: 91.0,
         stage_progress_pct: Some(0.0),
         stage_detail: Some(match lang {
-            AppLanguage::De => "Warte auf NAS-Schreibzugriff...".to_string(),
-            AppLanguage::En => "Waiting for NAS write lock...".to_string(),
+            AppLanguage::De => "Warte auf Schreibzugriff...".to_string(),
+            AppLanguage::En => "Waiting for storage write...".to_string(),
         }),
         staging_location: Some(staging_loc),
         determined_cq: Some(cq_rounded),
@@ -778,5 +788,67 @@ mod tests {
         let msg_pos = format_insufficient_savings_reason(&settings, Some(3.41));
         assert!(msg_pos.contains("only approx. 3.4% savings"));
         assert!(msg_pos.contains("minimum: 12%"));
+    }
+
+    #[test]
+    fn formats_friendly_crf_search_detail_in_de_and_en() {
+        let mut settings = AppSettings::default();
+        settings.quality_metric = QualityMetric::Vmaf;
+
+        let initial_de = format_crf_search_detail(
+            &ab_av1::CrfSearchProgress {
+                completed_samples: 0,
+                latest_sample: None,
+                sample_pct: Some(42.0),
+                fps: None,
+            },
+            &settings,
+        );
+        assert_eq!(initial_de, "Ermittle optimale Einstellungen – Test 1 (42 %)...");
+
+        let with_sample_de = format_crf_search_detail(
+            &ab_av1::CrfSearchProgress {
+                completed_samples: 2,
+                latest_sample: Some(ab_av1::SampleAttempt {
+                    crf: 23.0,
+                    from_cache: false,
+                    predicted_encode_percent: 38.0,
+                    predicted_encode_seconds: 120.0,
+                    predicted_encode_size: 1_000_000,
+                    vmaf: Some(90.3),
+                    xpsnr: None,
+                }),
+                sample_pct: None,
+                fps: None,
+            },
+            &settings,
+        );
+        assert_eq!(
+            with_sample_de,
+            "Ermittle optimale Qualität (Test 2 · CQ 23 · VMAF 90,3 · ca. 62 % kleiner)"
+        );
+
+        settings.language = AppLanguage::En;
+        let with_sample_en = format_crf_search_detail(
+            &ab_av1::CrfSearchProgress {
+                completed_samples: 2,
+                latest_sample: Some(ab_av1::SampleAttempt {
+                    crf: 23.0,
+                    from_cache: false,
+                    predicted_encode_percent: 38.0,
+                    predicted_encode_seconds: 120.0,
+                    predicted_encode_size: 1_000_000,
+                    vmaf: Some(90.3),
+                    xpsnr: None,
+                }),
+                sample_pct: None,
+                fps: None,
+            },
+            &settings,
+        );
+        assert_eq!(
+            with_sample_en,
+            "Finding optimal quality (Test 2 · CQ 23 · VMAF 90.3 · ~62% smaller)"
+        );
     }
 }

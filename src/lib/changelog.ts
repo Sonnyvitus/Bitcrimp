@@ -20,6 +20,43 @@ export interface ChangelogRelease {
 
 export const APP_CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.1.1",
+    date: "2026-12-11",
+    isPreview: true,
+    summary: {
+      de: "Laufwerksneutrale Dashboard-Begriffe, direkter Update-Hinweis im Dashboard, aktualisierte Verlaufs-Fehlereinträge bei Neustart, freundlichere Analyse-Texte und flüssigere Restzeitanzeige.",
+      en: "Storage-agnostic dashboard labels, direct startup update banner on the dashboard, in-place history updates when retrying failed jobs, friendlier quality search messages, and smoother ETA countdowns.",
+    },
+    sections: [
+      {
+        type: "added",
+        items: [
+          {
+            de: "Update-Hinweis direkt im Dashboard: Verfügbare GitHub-Updates erscheinen nach dem Start als Banner mit „Jetzt aktualisieren“, „Was ist neu?“ und Ausblenden-Button.",
+            en: "Dashboard update banner: Available GitHub updates appear right at the top of the dashboard after startup with 'Update Now', 'What's New', and dismiss controls.",
+          },
+        ],
+      },
+      {
+        type: "changed",
+        items: [
+          {
+            de: "Laufwerksneutrale Begriffe im Dashboard, Ablauf & Einstellungen (z. B. „5. Speichern“ und „Speicher-I/O frei“ statt NAS-spezifischer Labels).",
+            en: "Storage-agnostic terminology across Dashboard, Workflow, and Settings (e.g. '5. Save' and 'Storage I/O idle' instead of NAS-only labels).",
+          },
+          {
+            de: "Verlauf aktualisiert bestehende Fehlereinträge direkt, sobald ein neu angestoßener Job abgeschlossen wird oder erneut fehlschlägt.",
+            en: "History updates the existing failed entry in place once a retried job finishes or fails again.",
+          },
+          {
+            de: "Freundlichere Statusanzeige während der Qualitätsermittlung („Ermittle optimale Qualität (Test …)“) und weich geglättete, sekundengenau herunterzählende Restdaueranzeige.",
+            en: "Friendlier quality search status text ('Finding optimal quality (Test …)') and smoothed, second-by-second ETA countdowns.",
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: "1.1.0",
     date: "2026-12-10",
     summary: {

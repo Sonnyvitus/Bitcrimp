@@ -120,10 +120,10 @@ export function PipelineView({ settings, onOpenSettings }: PipelineViewProps) {
     },
     {
       nr: 3,
-      title: pick("NAS-Lock & Vorladen", "NAS Lock & Staging"),
+      title: pick("Laufwerksschutz & Vorladen", "Drive Guard & Staging"),
       summary: pick(
-        "Immer nur ein Worker gleichzeitig liest vom NAS oder schreibt zurück (schont NAS-Festplatten). Die Quelldatei wird vorher atomar in die RAM-Disk geladen.",
-        "Only one worker at a time reads from or writes back to the NAS (protects NAS drives). Source files are staged atomically to the RAM disk first."
+        "Immer nur ein Worker gleichzeitig liest vom Ziellaufwerk oder schreibt zurück (schont Festplatten & NAS). Die Quelldatei wird vorher atomar in die RAM-Disk geladen.",
+        "Only one worker at a time reads from or writes back to the target drive (protects HDDs & NAS). Source files are staged atomically to the RAM disk first."
       ),
       activeConfig: pick(
         `RAM: ${settings.ramdiskPath} (Reserve ${settings.ramdiskReserveMb} MB) · Fallback: ${settings.ssdFallbackPath}`,
@@ -158,8 +158,8 @@ export function PipelineView({ settings, onOpenSettings }: PipelineViewProps) {
       nr: 6,
       title: pick("Verifizierung & Auslieferung", "Verification & Delivery"),
       summary: pick(
-        `Prüft fertigen ${codecLabel}-Stream, Laufzeit (max. 3 % / 5 s Toleranz) und echte Dateigröße. Erst nach bestandenem Check wird die Datei aufs NAS übertragen.`,
-        `Checks the finished ${codecLabel} stream, duration (max 3% / 5s tolerance), and final file size. Only after passing all checks is the file written to the NAS.`
+        `Prüft fertigen ${codecLabel}-Stream, Laufzeit (max. 3 % / 5 s Toleranz) und echte Dateigröße. Erst nach bestandenem Check wird die Datei ins Zielverzeichnis gespeichert.`,
+        `Checks the finished ${codecLabel} stream, duration (max 3% / 5s tolerance), and final file size. Only after passing all checks is the file saved to the destination folder.`
       ),
       activeConfig: settings.dryRun
         ? pick(

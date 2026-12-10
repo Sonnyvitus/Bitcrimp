@@ -99,6 +99,7 @@ export function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgressPct, setUpdateProgressPct] = useState<number | null>(null);
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [changelogOpen, setChangelogOpen] = useState(false);
 
   const lastCompletedCountRef = useRef<number>(0);
@@ -576,10 +577,21 @@ export function App() {
             summary={summary}
             scheduler={scheduler}
             history={history}
+            pendingUpdate={pendingUpdate}
+            installingUpdate={installingUpdate}
+            updateProgressPct={updateProgressPct}
+            updateBannerDismissed={
+              pendingUpdate !== null && dismissedUpdateVersion === pendingUpdate.version
+            }
             onStart={handleStart}
             onPause={handlePause}
             onStopAfterCurrent={handleStopAfterCurrent}
             onAbortAndCleanup={handleAbortAndCleanup}
+            onInstallUpdate={handleInstallUpdate}
+            onOpenChangelog={() => setChangelogOpen(true)}
+            onDismissUpdateBanner={() =>
+              setDismissedUpdateVersion(pendingUpdate?.version ?? null)
+            }
           />
         )}
 

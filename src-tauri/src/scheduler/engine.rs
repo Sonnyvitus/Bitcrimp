@@ -24,6 +24,9 @@ use crate::scheduler::policy::{self, ActiveWorkerSummary, ResolutionTier};
 struct ActiveWorkerEntry {
     snapshot: ActiveWorkerSnapshot,
     tier: ResolutionTier,
+    smoothed_eta_secs: Option<f64>,
+    eta_updated_at: Option<Instant>,
+    last_step: QueueStatus,
 }
 
 struct RuntimeState {
@@ -34,6 +37,42 @@ struct RuntimeState {
     next_slot_id: usize,
     loop_running: bool,
     app_handle: Option<tauri::AppHandle>,
+    smoothed_overall_eta: Option<f64>,
+    overall_eta_updated_at: Option<Instant>,
+}
+
+/// Glättet ETA-Schätzungen per exponentiellem gleitendem Durchschnitt (EMA) und
+/// zieht die seit der letzten Schätzung vergangene Zeit ab, um Sprünge zu dämpfen.
+fn smooth_eta(
+    prev_smoothed: Option<f64>,
+    elapsed_since_prev: f64,
+    new_raw: i64,
+    step_changed: bool,
+) -> f64 {
+    let raw = new_raw.max(0) as f64;
+    if step_changed {
+        return raw;
+    }
+    match prev_smoothed {
+        Some(prev) => {
+            let decayed = (prev - elapsed_since_prev.max(0.0)).max(0.0);
+            (decayed * 0.8 + raw * 0.2).max(0.0)
+        }
+        None => raw,
+    }
+}
+
+/// Berechnet die sekundengenau heruntergezählte Restzeit seit der letzten Glättung.
+fn live_eta_secs(
+    smoothed: Option<f64>,
+    updated_at: Option<Instant>,
+    now: Instant,
+) -> Option<i64> {
+    let val = smoothed?;
+    let elapsed = updated_at
+        .map(|ts| now.saturating_duration_since(ts).as_secs_f64())
+        .unwrap_or(0.0);
+    Some((val - elapsed).max(0.0).round() as i64)
 }
 
 /// Koordiniert dynamische Encode-Worker mit VRAM-Schutz, Telemetrie und Graceful Shutdown.
@@ -67,6 +106,8 @@ impl SchedulerEngine {
                 next_slot_id: 1,
                 loop_running: false,
                 app_handle: None,
+                smoothed_overall_eta: None,
+                overall_eta_updated_at: None,
             }),
             cancel_tx: Mutex::new(tx),
             notify: Arc::new(Notify::new()),
@@ -159,6 +200,8 @@ impl SchedulerEngine {
             if rt.active_workers.is_empty() {
                 rt.state = SchedulerState::Idle;
                 rt.session_started_at = None;
+                rt.smoothed_overall_eta = None;
+                rt.overall_eta_updated_at = None;
             } else {
                 rt.state = SchedulerState::StoppingAfterCurrent;
             }
@@ -209,6 +252,8 @@ impl SchedulerEngine {
             rt.active_workers.clear();
             rt.state = SchedulerState::Idle;
             rt.session_started_at = None;
+            rt.smoothed_overall_eta = None;
+            rt.overall_eta_updated_at = None;
             rt.loop_running = false;
         }
 
@@ -230,40 +275,86 @@ impl SchedulerEngine {
         let settings = self.db.get_settings().unwrap_or_default();
         let hardware = self.hardware.sample(&settings.ramdisk_path);
         let pending_count = self.db.count_pending_jobs().unwrap_or(0).max(0) as u64;
+        let now = Instant::now();
 
-        let (state, elapsed_secs, completed_count, mut workers) = self
-            .runtime
-            .lock()
-            .map(|rt| {
-                let elapsed = rt
-                    .session_started_at
-                    .map(|s| s.elapsed().as_secs())
-                    .unwrap_or(0);
-                let workers: Vec<ActiveWorkerSnapshot> = rt
-                    .active_workers
-                    .values()
-                    .map(|e| e.snapshot.clone())
-                    .collect();
-                (rt.state, elapsed, rt.session_completed_count, workers)
-            })
-            .unwrap_or((SchedulerState::Idle, 0, 0, Vec::new()));
+        let (state, elapsed_secs, completed_count, mut workers, files_per_hour, estimated_remaining_secs) =
+            self.runtime
+                .lock()
+                .map(|mut rt| {
+                    let elapsed = rt
+                        .session_started_at
+                        .map(|s| s.elapsed().as_secs())
+                        .unwrap_or(0);
+                    let workers: Vec<ActiveWorkerSnapshot> = rt
+                        .active_workers
+                        .values()
+                        .map(|e| {
+                            let mut snap = e.snapshot.clone();
+                            snap.eta_secs = live_eta_secs(e.smoothed_eta_secs, e.eta_updated_at, now);
+                            snap
+                        })
+                        .collect();
+
+                    let files_per_hour = if elapsed >= 5 && rt.session_completed_count > 0 {
+                        (rt.session_completed_count as f64) / (elapsed as f64 / 3600.0)
+                    } else {
+                        0.0
+                    };
+
+                    let estimated_remaining_secs = if rt.state == SchedulerState::Idle
+                        || (pending_count == 0 && workers.is_empty())
+                    {
+                        rt.smoothed_overall_eta = None;
+                        rt.overall_eta_updated_at = None;
+                        None
+                    } else {
+                        let active_max_eta = workers
+                            .iter()
+                            .filter_map(|w| w.eta_secs)
+                            .filter(|&e| e >= 0)
+                            .max()
+                            .map(|e| e as f64);
+
+                        let raw_overall: Option<i64> = if pending_count == 0 {
+                            active_max_eta.map(|v| v.round() as i64)
+                        } else if files_per_hour > 0.0 {
+                            let pending_eta = (pending_count as f64 / files_per_hour) * 3600.0;
+                            Some((pending_eta + active_max_eta.unwrap_or(0.0)).round() as i64)
+                        } else {
+                            None
+                        };
+
+                        if let Some(raw) = raw_overall {
+                            let since_prev = rt
+                                .overall_eta_updated_at
+                                .map(|ts| now.saturating_duration_since(ts).as_secs_f64())
+                                .unwrap_or(0.0);
+                            let smoothed =
+                                smooth_eta(rt.smoothed_overall_eta, since_prev, raw, false);
+                            rt.smoothed_overall_eta = Some(smoothed);
+                            rt.overall_eta_updated_at = Some(now);
+                            Some(smoothed.round().max(0.0) as u64)
+                        } else {
+                            rt.smoothed_overall_eta = None;
+                            rt.overall_eta_updated_at = None;
+                            None
+                        }
+                    };
+
+                    (
+                        rt.state,
+                        elapsed,
+                        rt.session_completed_count,
+                        workers,
+                        files_per_hour,
+                        estimated_remaining_secs,
+                    )
+                })
+                .unwrap_or((SchedulerState::Idle, 0, 0, Vec::new(), 0.0, None));
 
         workers.sort_by_key(|w| w.slot_id);
 
         let total_fps: f64 = workers.iter().filter_map(|w| w.fps).sum();
-        let files_per_hour = if elapsed_secs >= 5 && completed_count > 0 {
-            (completed_count as f64) / (elapsed_secs as f64 / 3600.0)
-        } else {
-            0.0
-        };
-
-        let estimated_remaining_secs = if files_per_hour > 0.0 && (pending_count + workers.len() as u64) > 0
-        {
-            let remaining_jobs = (pending_count + workers.len() as u64) as f64;
-            Some(((remaining_jobs / files_per_hour) * 3600.0).round() as u64)
-        } else {
-            None
-        };
 
         SchedulerSnapshot {
             state,
@@ -311,6 +402,8 @@ impl SchedulerEngine {
                 {
                     rt.state = SchedulerState::Idle;
                     rt.session_started_at = None;
+                    rt.smoothed_overall_eta = None;
+                    rt.overall_eta_updated_at = None;
                     rt.loop_running = false;
                     drop(rt);
                     self.emit_current_snapshot();
@@ -345,6 +438,8 @@ impl SchedulerEngine {
                     if let Ok(mut rt) = self.runtime.lock() {
                         rt.state = SchedulerState::Idle;
                         rt.session_started_at = None;
+                        rt.smoothed_overall_eta = None;
+                        rt.overall_eta_updated_at = None;
                         rt.loop_running = false;
                     }
                     self.emit_current_snapshot();
@@ -549,6 +644,9 @@ impl SchedulerEngine {
                         job.id.clone(),
                         ActiveWorkerEntry {
                             tier: next_tier,
+                            smoothed_eta_secs: None,
+                            eta_updated_at: None,
+                            last_step: QueueStatus::Staging,
                             snapshot: ActiveWorkerSnapshot {
                                 slot_id,
                                 job_id: job.id.clone(),
@@ -631,6 +729,10 @@ impl SchedulerEngine {
                 if let Ok(mut rt) = engine_for_progress.runtime.lock()
                     && let Some(entry) = rt.active_workers.get_mut(&job_id_for_progress)
                 {
+                    let now = Instant::now();
+                    let step_changed = update.step != entry.last_step;
+                    entry.last_step = update.step;
+
                     entry.snapshot.step = update.step;
                     entry.snapshot.progress_pct = update.progress_pct;
                     entry.snapshot.stage_progress_pct = update.stage_progress_pct;
@@ -642,7 +744,21 @@ impl SchedulerEngine {
                         entry.snapshot.determined_cq = update.determined_cq;
                     }
                     entry.snapshot.fps = update.fps;
-                    entry.snapshot.eta_secs = update.eta_secs;
+                    if let Some(raw_eta) = update.eta_secs {
+                        let elapsed = entry
+                            .eta_updated_at
+                            .map(|ts| now.saturating_duration_since(ts).as_secs_f64())
+                            .unwrap_or(0.0);
+                        let smoothed =
+                            smooth_eta(entry.smoothed_eta_secs, elapsed, raw_eta, step_changed);
+                        entry.smoothed_eta_secs = Some(smoothed);
+                        entry.eta_updated_at = Some(now);
+                        entry.snapshot.eta_secs = Some(smoothed.round() as i64);
+                    } else if step_changed {
+                        entry.smoothed_eta_secs = None;
+                        entry.eta_updated_at = None;
+                        entry.snapshot.eta_secs = None;
+                    }
                 }
             },
         )
@@ -761,5 +877,26 @@ mod tests {
         let pending = db.get_next_pending_job(&[]).unwrap().unwrap();
         assert_eq!(pending.id, "interrupted-1");
         assert_eq!(engine.snapshot().state, SchedulerState::Idle);
+    }
+
+    #[test]
+    fn smooth_eta_damps_spikes_decays_and_resets_on_step_change() {
+        // Erster Wert wird direkt übernommen
+        let first = smooth_eta(None, 0.0, 100, false);
+        assert!((first - 100.0).abs() < 1e-6);
+
+        // Nach 1 Sekunde und stark abweichendem Ausreißer (200s) wird weich geglättet
+        let second = smooth_eta(Some(first), 1.0, 200, false);
+        // decayed = 99.0; 99.0 * 0.8 + 200.0 * 0.2 = 119.2
+        assert!((second - 119.2).abs() < 1e-6);
+
+        // Bei Phasenwechsel wird direkt der neue Basiswert gesetzt
+        let switched = smooth_eta(Some(second), 1.0, 45, true);
+        assert!((switched - 45.0).abs() < 1e-6);
+
+        // live_eta_secs zählt nach verstrichener Zeit sauber herunter
+        let base = Instant::now();
+        let ticked = live_eta_secs(Some(30.0), Some(base), base + Duration::from_secs(4));
+        assert_eq!(ticked, Some(26));
     }
 }

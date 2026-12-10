@@ -353,16 +353,16 @@ export function SettingsView({
                   )}
                 </strong>{" "}
                 {pick(
-                  "(Laufzeit- & Größenschutz + NAS-Temp-Kopie + exakter Byte-Vergleich vor dem Löschen)",
-                  "(duration & size guard + NAS temp copy + exact byte comparison before deletion)"
+                  "(Laufzeit- & Größenschutz + Temp-Kopie + exakter Byte-Vergleich vor dem Löschen)",
+                  "(duration & size guard + temp copy + exact byte comparison before deletion)"
                 )}
               </span>
             </label>
             <HelpTip
               label={pick("Originale sicher ersetzen", "Safely replace originals")}
               text={pick(
-                "Löscht das Original erst ganz am Ende, nachdem Laufzeit (max. 3 % / 5 s Toleranz), Platzersparnis und ein exakter Byte-Vergleich der NAS-Temp-Datei bestanden wurden.",
-                "Only deletes the original at the very end after duration (max 3% / 5s tolerance), space savings, and an exact byte comparison of the NAS temp copy succeed."
+                "Löscht das Original erst ganz am Ende, nachdem Laufzeit (max. 3 % / 5 s Toleranz), Platzersparnis und ein exakter Byte-Vergleich der Zieldatei bestanden wurden.",
+                "Only deletes the original at the very end after duration (max 3% / 5s tolerance), space savings, and an exact byte comparison of the target temp copy succeed."
               )}
             />
           </div>
@@ -424,8 +424,8 @@ export function SettingsView({
           />
           <span style={{ color: "var(--mp-text-muted)" }}>
             {pick(
-              "Bitcrimp wählt pro Video automatisch den sparsamsten CQ-Wert für maximale Nähe zum Original, erkennt Halbbilder (Interlacing) und schützt dein NAS sowie deinen GPU-Speicher.",
-              "Bitcrimp automatically finds the most efficient CQ value per video to stay visually close to the original, detects interlacing, and protects your NAS and GPU VRAM."
+              "Bitcrimp wählt pro Video automatisch den sparsamsten CQ-Wert für maximale Nähe zum Original, erkennt Halbbilder (Interlacing) und schützt deine Laufwerke sowie deinen GPU-Speicher.",
+              "Bitcrimp automatically finds the most efficient CQ value per video to stay visually close to the original, detects interlacing, and protects your drives and GPU VRAM."
             )}
           </span>
         </div>
@@ -822,8 +822,8 @@ export function SettingsView({
           <Field
             label={pick("RAM-Disk-Pfad", "RAM Disk Path")}
             tooltip={pick(
-              "Sehr schneller Zwischenspeicher im Arbeitsspeicher. Das Video wird zuerst vom NAS hierhin kopiert, damit der Encoder nie aufs NAS warten muss und deine SSD geschont wird.",
-              "High-speed in-memory scratch folder. Files are staged here from the NAS first so the encoder never stalls on network I/O and SSD wear stays low."
+              "Sehr schneller Zwischenspeicher im Arbeitsspeicher. Das Video wird zuerst vom Ziellaufwerk hierhin kopiert, damit der Encoder nie auf Festplatte oder NAS warten muss und deine SSD geschont wird.",
+              "High-speed in-memory scratch folder. Files are staged here from the source drive first so the encoder never stalls on disk or network I/O and SSD wear stays low."
             )}
           >
             <div className="flex gap-2">
@@ -1437,8 +1437,8 @@ export function SettingsView({
         open={confirmReplaceOpen}
         title={pick("Ersetzen-Modus wirklich aktivieren?", "Enable Replace Mode?")}
         description={pick(
-          `Im Ersetzen-Modus werden Originaldateien nach erfolgreichem Encoding, Laufzeit- und Größenschutzprüfung sowie exaktem Byte-Vergleich auf dem NAS durch die neue ${draft.outputFormat.toUpperCase()}-Datei ersetzt und anschließend gelöscht.`,
-          `In Replace Mode, original files are replaced with the new ${draft.outputFormat.toUpperCase()} file and deleted once encoding, duration/size guards, and exact NAS byte-level verification succeed.`
+          `Im Ersetzen-Modus werden Originaldateien nach erfolgreichem Encoding, Laufzeit- und Größenschutzprüfung sowie exaktem Byte-Vergleich am Zielort durch die neue ${draft.outputFormat.toUpperCase()}-Datei ersetzt und anschließend gelöscht.`,
+          `In Replace Mode, original files are replaced with the new ${draft.outputFormat.toUpperCase()} file and deleted once encoding, duration/size guards, and exact byte-level verification at the destination succeed.`
         )}
         confirmLabel={pick("Ersetzen-Modus aktivieren", "Enable Replace Mode")}
         destructive

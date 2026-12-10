@@ -60,14 +60,15 @@ export function formatEta(
   lang: AppLanguage = "de"
 ): string {
   if (secs === null || !Number.isFinite(secs) || secs < 0) return "—";
-  if (secs < 60) return `${Math.round(secs)} s`;
-  if (secs < 3600) {
-    const m = Math.floor(secs / 60);
-    const s = Math.round(secs % 60);
+  const total = Math.max(0, Math.round(secs));
+  if (total < 60) return `${total} s`;
+  if (total < 3600) {
+    const m = Math.floor(total / 60);
+    const s = total % 60;
     return `${m} min ${String(s).padStart(2, "0")} s`;
   }
-  const h = Math.floor(secs / 3600);
-  const m = Math.floor((secs % 3600) / 60);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
   return lang === "en"
     ? `${h}h ${String(m).padStart(2, "0")}m`
     : `${h} Std. ${String(m).padStart(2, "0")} min`;
@@ -116,7 +117,7 @@ export function formatStepLabel(
       case "verifying":
         return "Verifying";
       case "copyingBack":
-        return "NAS Copy";
+        return "Saving";
       case "paused":
         return "Paused";
       case "completed":
@@ -140,7 +141,7 @@ export function formatStepLabel(
     case "verifying":
       return "Prüfe";
     case "copyingBack":
-      return "NAS-Kopie";
+      return "Speichern";
     case "paused":
       return "Pausiert";
     case "completed":
