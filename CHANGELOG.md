@@ -2,6 +2,11 @@
 
 Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
+## [Unreleased]
+
+### Hinzugefügt
+- **Zweisprachige GitHub-Dokumentation (`README.md`, `README.de.md`):** Die GitHub-Hauptseite (`README.md`) ist jetzt auf Englisch verfasst, ergänzt um die deutsche Version (`README.de.md`) mit direktem Sprach-Umschalter im Header.
+
 ## [1.1.0] – 2026-12-10
 
 ### Hinzugefügt

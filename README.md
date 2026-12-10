@@ -4,7 +4,9 @@
 
 # Bitcrimp
 
-**Intelligenter Video-Transcoder für Windows — maximale Platzersparnis bei geprüfter Bildqualität.**
+🇬🇧 **English** · 🇩🇪 [Deutsch](README.de.md)
+
+**Smart video transcoder for Windows — maximum space savings with verified visual quality.**
 
 [![Latest Release](https://img.shields.io/github/v/release/Sonnyvitus/Bitcrimp?style=for-the-badge&color=2563eb&label=Release)](https://github.com/Sonnyvitus/Bitcrimp/releases/latest)
 [![License](https://img.shields.io/badge/License-Apache--2.0-16a34a?style=for-the-badge)](LICENSE)
@@ -13,112 +15,112 @@
 
 [![Codecs](https://img.shields.io/badge/Codecs-AV1%20%C2%B7%20HEVC%20%C2%B7%20H.264-6366f1?style=flat-square)](#hardware--codec-matrix)
 [![Backends](https://img.shields.io/badge/Hardware-NVIDIA%20NVENC%20%C2%B7%20Intel%20QSV%20%C2%B7%20AMD%20AMF%20%C2%B7%20CPU-10b981?style=flat-square)](#hardware--codec-matrix)
-[![Quality](https://img.shields.io/badge/Qualit%C3%A4t-VMAF%20%2F%20XPSNR%20Zielsuche-ec4899?style=flat-square)](#warum-bitcrimp)
+[![Quality](https://img.shields.io/badge/Quality-VMAF%20%2F%20XPSNR%20Target%20Search-ec4899?style=flat-square)](#why-bitcrimp)
 
-[Installation](#-installation--schnellstart) · [Hardware & Codecs](#hardware--codec-matrix) · [Ablauf](#%EF%B8%8F-so-arbeitet-bitcrimp) · [Features](#-features) · [Entwicklung](#%EF%B8%8F-entwicklung--build)
+[Installation](#-installation--quick-start) · [Hardware & Codecs](#hardware--codec-matrix) · [Workflow](#%EF%B8%8F-how-bitcrimp-works) · [Features](#-features) · [Development](#%EF%B8%8F-development--build)
 
 </div>
 
 ---
 
-## 🎯 Warum Bitcrimp?
+## 🎯 Why Bitcrimp?
 
-Klassische Transcoder nutzen oft einen festen CQ-/CRF-Wert — manche Filme werden dadurch unnötig groß, andere verlieren sichtbar Details. **Bitcrimp** dreht den Spieß um:
+Traditional transcoders often rely on a fixed CQ/CRF value — some videos end up unnecessarily large, while others visibly lose detail. **Bitcrimp** flips that approach:
 
-- **Qualität zuerst:** [`ab-av1`](https://github.com/alexheretic/ab-av1) prüft per kurzer Stichproben-Suche (`crf-search`) automatisch den sparsamsten CQ-/CRF-Wert, der dein gewünschtes **VMAF**- oder **XPSNR**-Qualitätsziel noch hält.
-- **Originale schützen:** Lohnt sich ein Encode nicht (z. B. weniger als 12 % Ersparnis oder größere Datei), bricht Bitcrimp nach der Voranalyse sofort ab und merkt sich die Datei auf der Merkliste.
-- **Universelle Hardware:** Ob **NVIDIA**, **Intel**, **AMD** oder reine **CPU** — im Modus *Automatisch* erkennt Bitcrimp per kurzem Hardware-Check selbst, welcher Encoder auf deinem PC funktioniert, und wählt den schnellsten passenden Pfad.
+- **Quality first:** [`ab-av1`](https://github.com/alexheretic/ab-av1) runs a fast sample search (`crf-search`) per video to automatically find the most efficient CQ/CRF value that still meets your **VMAF** or **XPSNR** target.
+- **Original protection:** If re-encoding is not worthwhile (e.g., less than 12% space savings or a larger output), Bitcrimp aborts immediately after pre-analysis and records the file on its skip list.
+- **Universal hardware:** Whether **NVIDIA**, **Intel**, **AMD**, or **CPU** — in *Automatic* mode, Bitcrimp probes your system with a quick hardware check and selects the fastest working encoder.
 
 > [!TIP]
-> **Sicher starten im Testmodus:** Ab Werk ist der **Testmodus (Dry-Run)** aktiv. Dabei bleiben alle Originaldateien unangetastet; neue Dateien landen zunächst als `.<codec>.<format>` (z. B. `.av1.mkv` oder `.hevc.mp4`) daneben oder in einem separaten Testordner.
+> **Start safely in Dry-Run mode:** **Dry-Run Mode** is enabled by default. All original files remain untouched; newly encoded files are saved alongside as `.<codec>.<format>` (e.g., `.av1.mkv` or `.hevc.mp4`) or into a separate test output folder.
 
 ---
 
-## <a id="hardware--codec-matrix"></a>🖥️ Hardware- & Codec-Matrix
+## <a id="hardware--codec-matrix"></a>🖥️ Hardware & Codec Matrix
 
-Wähle deinen gewünschten Ziel-Codec (`AV1`, `HEVC`, `H.264`) und überlasse die Hardware-Auswahl auf Wunsch der Automatik (**NVENC → Intel QSV → AMD AMF → CPU**):
+Pick your preferred target codec (`AV1`, `HEVC`, `H.264`) and let Bitcrimp auto-select the best backend (**NVENC → Intel QSV → AMD AMF → CPU**):
 
-| Hardware / Backend | AV1 | HEVC (H.265) | H.264 (AVC) | Typische Presets & Extras |
+| Hardware / Backend | AV1 | HEVC (H.265) | H.264 (AVC) | Presets & Extras |
 |---|---|---|---|---|
 | **NVIDIA (NVENC)** | `av1_nvenc` *(RTX 40/50)* | `hevc_nvenc` *(GTX 10+ / RTX)* | `h264_nvenc` | `p7`/`p6`, `tune=uhq`/`hq`, `multipass=fullres`, `spatial-aq`, `rc-lookahead=32` |
 | **Intel (Quick Sync / Arc)** | `av1_qsv` *(Arc / Core Ultra)* | `hevc_qsv` | `h264_qsv` | `slow`/`medium`, `extbrc=1`, `look_ahead_depth=32` |
-| **AMD (AMF / Radeon)** | `av1_amf` *(RX 7000+)* | `hevc_amf` | `h264_amf` | `quality`/`balanced`, 10-Bit für AV1 & HEVC |
-| **CPU (Software)** | `libsvtav1` | `libx265` | `libx264` | Läuft auf jedem PC (`4`/`6` bzw. `slow`/`medium`, gedrosselter Worker-Schutz) |
+| **AMD (AMF / Radeon)** | `av1_amf` *(RX 7000+)* | `hevc_amf` | `h264_amf` | `quality`/`balanced`, 10-bit for AV1 & HEVC |
+| **CPU (Software)** | `libsvtav1` | `libx265` | `libx264` | Works on any PC (`4`/`6` or `slow`/`medium`, capped worker concurrency) |
 
-- **10-Bit & HDR-Erhalt:** Bei `AV1` und `HEVC` wird automatisch mit `yuv420p10le` kodiert; erkannte HDR10-, HLG- und BT.2020-Metadaten bleiben auf Wunsch erhalten.
-- **MKV oder MP4:** Wähle zwischen `MKV` (Standard, für alle Ton- & Untertitelspuren) und `MP4` (maximale Geräte-Kompatibilität inkl. `faststart`, `hvc1`-Tag bei HEVC und sicherer Untertitel-Konvertierung).
-- **Kein NVIDIA AV1 nötig:** Wer z. B. eine ältere GTX/RTX-Karte ohne AV1-NVENC besitzt, wählt einfach **HEVC** mit Hardware-Beschleunigung oder **AV1 per CPU (`libsvtav1`)**.
+- **10-bit & HDR preservation:** `AV1` and `HEVC` encode in `yuv420p10le` automatically, preserving detected HDR10, HLG, and BT.2020 color metadata.
+- **MKV or MP4:** Choose between `MKV` (default, keeps all audio & subtitle formats) and `MP4` (maximum device compatibility with `movflags=+faststart`, `hvc1` tag for HEVC, and safe subtitle conversion).
+- **No NVIDIA AV1 GPU required:** If you have an older GTX/RTX card without AV1 NVENC, simply choose hardware-accelerated **HEVC** or software **AV1 (`libsvtav1`)**.
 
 ---
 
-## ⚙️ So arbeitet Bitcrimp
+## ⚙️ How Bitcrimp Works
 
 ```mermaid
 flowchart LR
-    A["1. Schnell-Scan<br/>(Ordner / NAS)"] --> B["2. Just-in-Time ffprobe<br/>& RAM-Disk-Staging"]
-    B --> C["3. Container-Fix<br/>(Cover & Legacy-Remux)"]
-    C --> D["4. idet + ab-av1<br/>Stichproben-Suche"]
-    D -->|Ersparnis zu gering| S["Merkliste<br/>(Original geschützt)"]
-    D -->|Optimaler CQ/CRF| E["5. GPU/CPU-Encode<br/>+ Smart Audio + HDR"]
-    E --> F["6. Verifizierung<br/>(Laufzeit, Größe, Byte-Check)"]
-    F --> G["Dry-Run oder<br/>Safe-Replace aufs NAS"]
+    A["1. Fast Scan<br/>(Local / NAS)"] --> B["2. Just-in-Time ffprobe<br/>& RAM Disk Staging"]
+    B --> C["3. Container Cleanup<br/>(Cover & Legacy Remux)"]
+    C --> D["4. idet + ab-av1<br/>Sample Search"]
+    D -->|Insufficient savings| S["Skip List<br/>(Original Protected)"]
+    D -->|Optimal CQ/CRF| E["5. GPU/CPU Encode<br/>+ Smart Audio + HDR"]
+    E --> F["6. Verification<br/>(Duration, Size, Byte Check)"]
+    F --> G["Dry-Run Output or<br/>Safe-Replace on NAS"]
 ```
 
 ---
 
 ## ✨ Features
 
-| Bereich | Highlights |
+| Area | Highlights |
 |---|---|
-| **Intelligente Automatik** | Stichproben-Analyse (`Ausgewogen`, `Schnell`, `Gründlich`), automatisches Deinterlacing (`idet` → `bwdif` unter 4K), Smart Audio (`Auto` → Opus/Passthrough), **optionaler Sprachfilter** für Tonspuren & Untertitel und `aresample=async=1` gegen fehlerhafte Audio-Timestamps. |
-| **Container- & Fehler-Schutz** | Entfernt eingebettete Vorschaubilder (`attached_pic`) und packt Legacy-Container (`.wmv`, `.asf`, `.avi`, `.flv`, `.mpg`, `.mpeg`, `.vob`) vor `ab-av1` verlustfrei nach MKV um. |
-| **Live-Dashboard** | 5-Schritte-Worker-Leiste (`1. Holen` → `2. Analyse` → `3. Kodieren` → `4. Prüfen` → `5. NAS`), sekündliche GPU-/VRAM-/CPU-/RAM-Telemetrie und dynamisches Worker-Limit. |
-| **NAS- & RAM-Disk-Workflow** | Atomares Vorladen auf RAM-Disk mit automatischem SSD-Fallback, serialisierter NAS-I/O-Sperre und Byte-genauer Prüfung vor dem Ersetzen. |
-| **Warteschlange & Verlauf** | Drag-&-Drop-Ordnerscan ohne Wartezeit, durchsuch-/sortierbarer Verlauf mit Log-Anzeige, Explorer-Sprung und **Neustart fehlgeschlagener Videos** direkt aus dem Verlauf. |
-| **Tool-Manager & Updates** | Ein-Klick-Download von `ab-av1` und `ffmpeg`/`ffprobe`, umschaltbare Oberfläche (**DE / EN**, Hell/Dunkel) und signierter GitHub-Auto-Updater. |
+| **Smart Automation** | Accelerated sample search (`Balanced`, `Fast`, `Thorough`), automatic deinterlacing (`idet` → `bwdif` below 4K), Smart Audio (`Auto` → Opus/Passthrough), **optional audio & subtitle language filters**, and `aresample=async=1` against broken audio timestamps. |
+| **Container & Error Guard** | Strips embedded cover images (`attached_pic`) and losslessly remuxes legacy containers (`.wmv`, `.asf`, `.avi`, `.flv`, `.mpg`, `.mpeg`, `.vob`) to MKV before `ab-av1`. |
+| **Live Dashboard** | 5-step worker progress bar (`1. Stage` → `2. Analyze` → `3. Encode` → `4. Verify` → `5. NAS`), per-second GPU/VRAM/CPU/RAM telemetry, and dynamic worker limits. |
+| **NAS & RAM Disk Workflow** | Atomic staging to a RAM disk with automatic SSD fallback, serialized NAS I/O lock, and exact byte-size verification before replacing originals. |
+| **Queue & History** | Instant drag-and-drop folder scanning, searchable/sortable history with log viewer, Windows Explorer reveal, and **one-click retry for failed videos** directly from History. |
+| **Tool Manager & Updates** | One-click download of `ab-av1` and `ffmpeg`/`ffprobe`, bilingual UI (**EN / DE**, light/dark theme), in-app changelog modal, and signed GitHub auto-updater. |
 
 ---
 
-## 🚀 Installation & Schnellstart
+## 🚀 Installation & Quick Start
 
-### Systemvoraussetzungen
+### System Requirements
 
-- **Betriebssystem:** Windows 10 oder Windows 11 (64-Bit)
-- **Hardware:** NVIDIA-, Intel- oder AMD-GPU (oder beliebige CPU für Software-Encoding)
-- **Medien-Tools:** `ab-av1`, `ffmpeg` und `ffprobe` (direkt in den Einstellungen per Klick ladbar)
+- **OS:** Windows 10 or Windows 11 (64-bit)
+- **Hardware:** NVIDIA, Intel, or AMD GPU (or any CPU for software encoding)
+- **Media Tools:** `ab-av1`, `ffmpeg`, and `ffprobe` (can be downloaded inside Settings with one click)
 
-### Einrichtung in 3 Schritten
+### Setup in 3 Steps
 
-1. Unter [**Releases**](https://github.com/Sonnyvitus/Bitcrimp/releases/latest) den Installer `Bitcrimp_*_x64-setup.exe` herunterladen und ausführen (Benutzerinstallation ohne Admin-Passwort).
-2. In den **Einstellungen** unter **Externe Medien-Tools** bei Bedarf `ab-av1` und `FFmpeg` herunterladen und per **Hardware neu prüfen** die erkannten Encoder ansehen.
-3. Ziel-Codec (Standard: `AV1`) sowie Backend (`Automatisch`) prüfen, Medienordner zur Warteschlange hinzufügen und zunächst im **Testmodus** starten.
+1. Download and run `Bitcrimp_*_x64-setup.exe` from [**Releases**](https://github.com/Sonnyvitus/Bitcrimp/releases/latest) (per-user installer, no admin password required).
+2. Open **Settings → External Media Tools** to download `ab-av1` and `FFmpeg` if needed, then click **Re-check Hardware** to see all detected encoders.
+3. Verify target codec (default: `AV1`), output format (`MKV`/`MP4`), and backend (`Automatic`), add a media folder to the queue, and start in **Dry-Run Mode** first.
 
 > [!NOTE]
-> **Auto-Updater:** Neue Versionen erscheinen über GitHub Releases inklusive signierter `latest.json`. Bitcrimp prüft beim Start auf Updates und installiert sie auf Wunsch direkt aus der App.
+> **Auto-Updater:** New releases are published via GitHub Releases with signed `latest.json` manifests. Bitcrimp checks for updates on startup and can install them directly from the app.
 
 ---
 
-## 🛠️ Entwicklung & Build
+## 🛠️ Development & Build
 
 <details>
-<summary>Befehle für lokale Entwicklung, Tests und NSIS-Installer anzeigen</summary>
+<summary>Show commands for local development, tests, and NSIS installer build</summary>
 
-Voraussetzungen: **Node.js** (ab v20.19 / v22.12), **Rust-Toolchain** (`stable`) sowie die Tauri-Windows-Abhängigkeiten (WebView2 & MSVC Build Tools).
+Requirements: **Node.js** (v20.19+ / v22.12+), **Rust toolchain** (`stable`), and Tauri Windows prerequisites (WebView2 & MSVC Build Tools).
 
 ```powershell
-# Abhängigkeiten installieren
+# Install dependencies
 npm install
 
-# Entwicklungsmodus starten
+# Start development mode
 npm run tauri dev
 
-# Frontend prüfen & bauen
+# Type-check & build frontend
 npm run build
 
-# Rust-Unit-Tests ausführen
+# Run Rust unit tests
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# Signierten Windows-NSIS-Installer bauen
+# Build signed Windows NSIS installer
 npx tauri build --bundles nsis
 ```
 
@@ -126,13 +128,13 @@ npx tauri build --bundles nsis
 
 ---
 
-## ⚖️ Haftungsausschluss & Hinweise zu Drittanbietern
+## ⚖️ Disclaimer & Third-Party Notice
 
-- **Nutzung auf eigene Gefahr:** Bitcrimp wird kostenlos „wie besehen“ (*AS IS*) ohne jegliche Gewährleistung oder Haftung für Datenverlust, beschädigte Dateien oder sonstige Schäden bereitgestellt (Details siehe [LICENSE](LICENSE), Abschnitte 7 und 8).
-- **Empfehlung vor dem Einsatz:** Nutzen Sie vor dem Aktivieren der Option „Originale ersetzen“ zunächst den standardmäßig aktiven Testmodus (Dry-Run) und legen Sie Backups wichtiger Videodateien an.
-- **Externe Tools:** `ab-av1`, `FFmpeg` und `ffprobe` sind nicht im Bitcrimp-Repository oder Installer enthalten. Sie werden erst auf Wunsch des Nutzers direkt von den offiziellen Quellen heruntergeladen und unterliegen den jeweiligen Lizenzen ihrer Autoren.
-- **Markenhinweis:** Genannte Produktnamen und Marken (z. B. *Windows*, *NVIDIA*, *NVENC*, *Intel*, *Quick Sync*, *AMD*, *Radeon*) sind Eigentum der jeweiligen Rechteinhaber; es besteht keine Verbindung oder offizielle Partnerschaft.
+- **Use at your own risk:** Bitcrimp is provided free of charge *"AS IS"* without any warranty or liability for data loss, corrupted files, or other damages (see [LICENSE](LICENSE), Sections 7 and 8).
+- **Recommendation before use:** Keep the default Dry-Run mode enabled when testing and maintain backups of important video files before enabling "Replace originals".
+- **External tools:** `ab-av1`, `FFmpeg`, and `ffprobe` are not bundled in this repository or installer. They are only downloaded from their official sources at the user's request and remain subject to their respective licenses.
+- **Trademarks:** Product names and trademarks mentioned (e.g., *Windows*, *NVIDIA*, *NVENC*, *Intel*, *Quick Sync*, *AMD*, *Radeon*) belong to their respective owners; no affiliation or endorsement is implied.
 
-## 📄 Lizenz
+## 📄 License
 
-Dieses Projekt steht unter der [Apache-2.0-Lizenz](LICENSE).
+Licensed under the [Apache-2.0 License](LICENSE).
