@@ -2,7 +2,7 @@
 
 Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
-## [Unreleased]
+## [1.1.0] – 2026-12-10
 
 ### Hinzugefügt
 - **Optionaler Sprachfilter für Tonspuren & Untertitel (`models/mod.rs`, `media/ffprobe.rs`, `media/preprocess.rs`, `media/mod.rs`, `views/SettingsView.tsx`, `views/PipelineView.tsx`):** Über `keepAudioLanguages` und `keepSubtitleLanguages` (mit Schnell-Buttons in den Einstellungen) lassen sich unerwünschte Tonspuren und Untertitel vorab verlustfrei herausfiltern (inkl. `none` für alle Untertitel entfernen und Stumm-Schutz, falls keine Audiosprache passt).

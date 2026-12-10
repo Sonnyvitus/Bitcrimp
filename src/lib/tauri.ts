@@ -85,7 +85,7 @@ export async function getAppInfo(): Promise<AppInfo> {
   if (!isTauriRuntime()) {
     return {
       name: "Bitcrimp",
-      version: "1.0.0",
+      version: "1.1.0",
       dbPath: "Browser-Vorschau (ohne Tauri-Backend)",
       platform: "windows",
       dryRun: browserDevSettings.dryRun,

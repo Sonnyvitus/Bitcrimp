@@ -20,9 +20,8 @@ export interface ChangelogRelease {
 
 export const APP_CHANGELOG: ChangelogRelease[] = [
   {
-    version: "1.1.0-dev",
+    version: "1.1.0",
     date: "2026-12-10",
-    isPreview: true,
     summary: {
       de: "Universelle Unterstützung für NVIDIA, Intel, AMD und CPU-Encoding (AV1, HEVC, H.264), Verlaufs-Neustart für fehlgeschlagene Videos sowie Container- & Audio-Fixes.",
       en: "Universal support for NVIDIA, Intel, AMD, and CPU encoding (AV1, HEVC, H.264), retry for failed history entries, plus container & audio fixes.",
