@@ -1,0 +1,1350 @@
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::sync::watch;
+
+use crate::error::AppError;
+use crate::media::ffprobe::ProbeResult;
+use crate::media::tools::silent_command;
+use crate::models::{
+    AppSettings, AudioMode, EncoderProfile, QualityMetric, SearchSpeed, SmartAudioSurround,
+};
+
+/// Einzelner Stichproben-Versuch aus `ab-av1 crf-search --stdout-format json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SampleAttempt {
+    pub crf: f64,
+    pub from_cache: bool,
+    pub predicted_encode_percent: f64,
+    pub predicted_encode_seconds: f64,
+    pub predicted_encode_size: u64,
+    pub vmaf: Option<f64>,
+    pub xpsnr: Option<f64>,
+}
+
+/// Erfolgreiches Ergebnis einer `ab-av1 crf-search`-Voranalyse.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CrfSearchResult {
+    pub best: SampleAttempt,
+    pub attempts: Vec<SampleAttempt>,
+    pub predicted_savings_pct: f64,
+}
+
+/// Gesamtausgang der `crf-search`-Voranalyse.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum CrfSearchOutcome {
+    Found(CrfSearchResult),
+    InsufficientSavings {
+        message: String,
+        last_attempt: Option<SampleAttempt>,
+        predicted_savings_pct: Option<f64>,
+        attempts: Vec<SampleAttempt>,
+    },
+}
+
+/// Live-Fortschritt während der `ab-av1 crf-search`-Voranalyse.
+#[derive(Debug, Clone, Default)]
+pub struct CrfSearchProgress {
+    pub completed_samples: usize,
+    pub latest_sample: Option<SampleAttempt>,
+    pub sample_pct: Option<f64>,
+    pub fps: Option<f64>,
+}
+
+/// Bildet Stichproben-Anzahl + aktuellen Stichproben-Fortschritt weich auf 0–95 % ab.
+pub fn estimate_crf_search_progress_pct(
+    completed_samples: usize,
+    current_sample_pct: Option<f64>,
+) -> f64 {
+    const CHECKPOINTS: &[f64] = &[0.0, 22.0, 42.0, 60.0, 76.0, 88.0, 94.0];
+    let idx = completed_samples.min(CHECKPOINTS.len() - 2);
+    let start = CHECKPOINTS[idx];
+    let end = CHECKPOINTS[idx + 1];
+    let frac = current_sample_pct.unwrap_or(0.0).clamp(0.0, 100.0) / 100.0;
+    (start + (end - start) * frac).clamp(0.0, 95.0)
+}
+
+/// Fortschritts-Metrik während des Encodes (vorbereitet für Live-UI in Phase 3).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct EncodeProgress {
+    pub fps: Option<f64>,
+    pub progress_pct: Option<f64>,
+    pub eta_secs: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawNdjsonLine {
+    #[serde(rename = "type")]
+    event_type: String,
+    crf: Option<f64>,
+    from_cache: Option<bool>,
+    predicted_encode_percent: Option<f64>,
+    predicted_encode_seconds: Option<f64>,
+    predicted_encode_size: Option<u64>,
+    vmaf: Option<f64>,
+    xpsnr: Option<f64>,
+    message: Option<String>,
+}
+
+fn to_sample_attempt(raw: &RawNdjsonLine) -> Result<SampleAttempt, AppError> {
+    Ok(SampleAttempt {
+        crf: raw
+            .crf
+            .ok_or_else(|| AppError::Internal("ab-av1 JSON fehlt 'crf'".to_string()))?,
+        from_cache: raw.from_cache.unwrap_or(false),
+        predicted_encode_percent: raw.predicted_encode_percent.ok_or_else(|| {
+            AppError::Internal("ab-av1 JSON fehlt 'predicted_encode_percent'".to_string())
+        })?,
+        predicted_encode_seconds: raw.predicted_encode_seconds.unwrap_or(0.0),
+        predicted_encode_size: raw.predicted_encode_size.unwrap_or(0),
+        vmaf: raw.vmaf,
+        xpsnr: raw.xpsnr,
+    })
+}
+
+fn sanitize_color_primaries(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "bt2020" => Some("bt2020"),
+        "bt709" => Some("bt709"),
+        "smpte170m" => Some("smpte170m"),
+        "bt470bg" => Some("bt470bg"),
+        "smpte432" => Some("smpte432"),
+        _ => None,
+    }
+}
+
+fn sanitize_color_transfer(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "smpte2084" => Some("smpte2084"),
+        "arib-std-b67" => Some("arib-std-b67"),
+        "bt709" => Some("bt709"),
+        "smpte170m" => Some("smpte170m"),
+        _ => None,
+    }
+}
+
+fn sanitize_color_space(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "bt2020nc" => Some("bt2020nc"),
+        "bt2020c" => Some("bt2020c"),
+        "bt709" => Some("bt709"),
+        "smpte170m" => Some("smpte170m"),
+        "bt470bg" => Some("bt470bg"),
+        _ => None,
+    }
+}
+
+fn push_nvenc_common_args(
+    args: &mut Vec<String>,
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: Option<&ProbeResult>,
+) {
+    let (preset, tune) = match settings.encoder_profile {
+        EncoderProfile::Uhq => ("p7", "tune=uhq"),
+        EncoderProfile::Hq => ("p6", "tune=hq"),
+    };
+
+    args.extend([
+        "--preset".to_string(),
+        preset.to_string(),
+        "--pix-format".to_string(),
+        "yuv420p10le".to_string(),
+        "--enc".to_string(),
+        tune.to_string(),
+        "--enc".to_string(),
+        "multipass=fullres".to_string(),
+        "--enc".to_string(),
+        "rc-lookahead=32".to_string(),
+        "--enc".to_string(),
+        "spatial-aq=1".to_string(),
+        "--enc".to_string(),
+        format!("aq-strength={}", settings.aq_strength),
+        "--enc-input".to_string(),
+        "hwaccel=cuda".to_string(),
+    ]);
+
+    if settings.preserve_hdr_metadata && probe.is_some_and(|p| p.is_hdr) {
+        let p = probe.expect("geprüft");
+        let primaries = sanitize_color_primaries(p.color_primaries.as_deref()).unwrap_or("bt2020");
+        let space = sanitize_color_space(p.color_space.as_deref()).unwrap_or("bt2020nc");
+
+        args.extend([
+            "--enc".to_string(),
+            format!("color_primaries={primaries}"),
+        ]);
+        if let Some(trc) = sanitize_color_transfer(p.color_transfer.as_deref()) {
+            args.extend(["--enc".to_string(), format!("color_trc={trc}")]);
+        }
+        args.extend(["--enc".to_string(), format!("colorspace={space}")]);
+    }
+
+    if interlaced {
+        args.extend([
+            "--vfilter".to_string(),
+            "bwdif=mode=0:parity=-1:deint=1".to_string(),
+        ]);
+    }
+}
+
+/// Wählt abhängig von Modus und `ffprobe`-Spurdaten die optimalen Audio-Parameter.
+pub fn push_audio_args(
+    args: &mut Vec<String>,
+    settings: &AppSettings,
+    probe: Option<&ProbeResult>,
+) {
+    match settings.audio_mode {
+        AudioMode::Passthrough => {
+            args.extend(["--acodec".to_string(), "copy".to_string()]);
+        }
+        AudioMode::Opus96 => {
+            args.extend([
+                "--acodec".to_string(),
+                "libopus".to_string(),
+                "--enc".to_string(),
+                "b:a=96k".to_string(),
+                "--enc".to_string(),
+                "ac=2".to_string(),
+            ]);
+        }
+        AudioMode::Auto => {
+            let Some(probe) = probe else {
+                args.extend(["--acodec".to_string(), "copy".to_string()]);
+                return;
+            };
+            if probe.audio_streams.is_empty() {
+                args.extend(["--acodec".to_string(), "copy".to_string()]);
+                return;
+            }
+
+            let all_efficient = probe.audio_streams.iter().all(|s| {
+                let codec = s.codec.trim().to_ascii_lowercase();
+                if codec == "opus" {
+                    return true;
+                }
+                if codec == "aac" {
+                    let ch_ok = s.channels.unwrap_or(2) <= 2;
+                    let br_ok = s.bitrate.is_some_and(|b| b <= 128_000);
+                    return ch_ok && br_ok;
+                }
+                false
+            });
+            if all_efficient {
+                args.extend(["--acodec".to_string(), "copy".to_string()]);
+                return;
+            }
+
+            let max_channels = probe
+                .audio_streams
+                .iter()
+                .filter_map(|s| s.channels)
+                .max()
+                .unwrap_or(2);
+
+            if max_channels >= 5 {
+                match settings.smart_audio_surround {
+                    SmartAudioSurround::Copy => {
+                        args.extend(["--acodec".to_string(), "copy".to_string()]);
+                    }
+                    SmartAudioSurround::Opus => {
+                        let bitrate = if max_channels >= 7 { "320k" } else { "256k" };
+                        args.extend([
+                            "--acodec".to_string(),
+                            "libopus".to_string(),
+                            "--enc".to_string(),
+                            format!("b:a={bitrate}"),
+                        ]);
+                    }
+                }
+            } else if max_channels == 1 {
+                args.extend([
+                    "--acodec".to_string(),
+                    "libopus".to_string(),
+                    "--enc".to_string(),
+                    "b:a=64k".to_string(),
+                    "--enc".to_string(),
+                    "ac=1".to_string(),
+                ]);
+            } else {
+                args.extend([
+                    "--acodec".to_string(),
+                    "libopus".to_string(),
+                    "--enc".to_string(),
+                    "b:a=112k".to_string(),
+                    "--enc".to_string(),
+                    "ac=2".to_string(),
+                ]);
+            }
+        }
+    }
+}
+
+/// Baut die CLI-Argumente für `ab-av1 crf-search` mit JSON-Ausgabe.
+pub fn build_crf_search_args(
+    input: &Path,
+    temp_dir: &Path,
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: Option<&ProbeResult>,
+) -> Vec<String> {
+    let mut args = vec![
+        "crf-search".to_string(),
+        "--stdout-format".to_string(),
+        "json".to_string(),
+        "-e".to_string(),
+        "av1_nvenc".to_string(),
+        "-i".to_string(),
+        input.to_string_lossy().into_owned(),
+        "--temp-dir".to_string(),
+        temp_dir.to_string_lossy().into_owned(),
+    ];
+
+    push_nvenc_common_args(&mut args, settings, interlaced, probe);
+
+    match settings.quality_metric {
+        QualityMetric::Vmaf => {
+            args.push("--min-vmaf".to_string());
+            args.push(format!("{:.2}", settings.vmaf_target));
+        }
+        QualityMetric::Xpsnr => {
+            args.push("--min-xpsnr".to_string());
+            args.push(format!("{:.2}", settings.xpsnr_target));
+        }
+    }
+
+    let max_encoded_percent = (100.0 - settings.min_savings_percent).clamp(10.0, 99.0);
+    args.push("--max-encoded-percent".to_string());
+    args.push(format!("{max_encoded_percent:.2}"));
+
+    let is_4k = probe.is_some_and(|p| p.width >= 3000 || p.height >= 1600);
+    let is_hd = probe.is_some_and(|p| p.width >= 1600 || p.height >= 900);
+    let duration = probe.map(|p| p.duration_secs).unwrap_or(0.0);
+
+    match settings.search_speed {
+        SearchSpeed::Balanced => {
+            if duration <= 0.0 || duration >= 45.0 {
+                let samples = if duration > 0.0 && duration < 900.0 {
+                    3
+                } else if is_4k || duration < 3600.0 {
+                    4
+                } else {
+                    5
+                };
+                args.extend([
+                    "--samples".to_string(),
+                    samples.to_string(),
+                    "--sample-duration".to_string(),
+                    "10s".to_string(),
+                ]);
+            }
+            args.extend([
+                "--min-crf".to_string(),
+                "18".to_string(),
+                "--max-crf".to_string(),
+                "44".to_string(),
+                "--score-tolerance".to_string(),
+                "0.3".to_string(),
+            ]);
+            if settings.quality_metric == QualityMetric::Vmaf {
+                if is_4k {
+                    args.extend(["--vmaf".to_string(), "n_subsample=4".to_string()]);
+                } else if is_hd {
+                    args.extend(["--vmaf".to_string(), "n_subsample=2".to_string()]);
+                }
+            }
+        }
+        SearchSpeed::Fast => {
+            if duration <= 0.0 || duration >= 45.0 {
+                args.extend([
+                    "--samples".to_string(),
+                    "3".to_string(),
+                    "--sample-duration".to_string(),
+                    "8s".to_string(),
+                ]);
+            }
+            args.extend([
+                "--min-crf".to_string(),
+                "20".to_string(),
+                "--max-crf".to_string(),
+                "42".to_string(),
+                "--score-tolerance".to_string(),
+                "0.5".to_string(),
+            ]);
+            if settings.quality_metric == QualityMetric::Vmaf {
+                if is_4k {
+                    args.extend(["--vmaf".to_string(), "n_subsample=6".to_string()]);
+                } else if is_hd {
+                    args.extend(["--vmaf".to_string(), "n_subsample=3".to_string()]);
+                }
+            }
+        }
+        SearchSpeed::Thorough => {
+            // Klassisches ab-av1-Standardverhalten (--sample-every 12m, 20s, n_subsample=1, CRF 10..55).
+        }
+    }
+
+    args
+}
+
+/// Baut die CLI-Argumente für den finalen `ab-av1 encode`-Lauf (`--verify --fail-fast`).
+pub fn build_encode_args(
+    input: &Path,
+    output: &Path,
+    crf: f64,
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: Option<&ProbeResult>,
+) -> Vec<String> {
+    let mut args = vec![
+        "encode".to_string(),
+        "-e".to_string(),
+        "av1_nvenc".to_string(),
+        "-i".to_string(),
+        input.to_string_lossy().into_owned(),
+        "-o".to_string(),
+        output.to_string_lossy().into_owned(),
+        "--crf".to_string(),
+        format!("{crf:.2}"),
+        "--verify".to_string(),
+        "--fail-fast".to_string(),
+    ];
+
+    push_nvenc_common_args(&mut args, settings, interlaced, probe);
+    push_audio_args(&mut args, settings, probe);
+
+    args
+}
+
+/// Parst die NDJSON-Ausgabe von `ab-av1 crf-search --stdout-format json`.
+pub fn parse_crf_search_ndjson(stdout: &str) -> Result<CrfSearchOutcome, AppError> {
+    let mut attempts = Vec::new();
+    let mut terminal_done: Option<SampleAttempt> = None;
+    let mut terminal_error: Option<String> = None;
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: RawNdjsonLine = serde_json::from_str(trimmed)?;
+        match parsed.event_type.as_str() {
+            "sample-encode-done" => {
+                attempts.push(to_sample_attempt(&parsed)?);
+            }
+            "crf-search-done" => {
+                terminal_done = Some(to_sample_attempt(&parsed)?);
+            }
+            "crf-search-error" => {
+                terminal_error = Some(
+                    parsed
+                        .message
+                        .unwrap_or_else(|| "Kein geeigneter CRF-Wert gefunden".to_string()),
+                );
+            }
+            _ => {
+                // Unbekannte zukünftige Ereignistypen laut ab-av1-Spezifikation ignorieren.
+            }
+        }
+    }
+
+    if let Some(best) = terminal_done {
+        let predicted_savings_pct = (100.0 - best.predicted_encode_percent).clamp(-100.0, 100.0);
+        return Ok(CrfSearchOutcome::Found(CrfSearchResult {
+            best,
+            attempts,
+            predicted_savings_pct,
+        }));
+    }
+
+    if let Some(message) = terminal_error {
+        let last_attempt = attempts.last().cloned();
+        let predicted_savings_pct = last_attempt
+            .as_ref()
+            .map(|a| (100.0 - a.predicted_encode_percent).clamp(-100.0, 100.0));
+        return Ok(CrfSearchOutcome::InsufficientSavings {
+            message,
+            last_attempt,
+            predicted_savings_pct,
+            attempts,
+        });
+    }
+
+    Err(AppError::Internal(
+        "ab-av1 crf-search lieferte kein abschließendes JSON-Ergebnis".to_string(),
+    ))
+}
+
+fn fps_eq_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\bfps\s*=\s*([0-9]+(?:\.[0-9]+)?)").expect("Gültige FPS-Eq-Regex")
+    })
+}
+
+fn fps_suffix_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)([0-9]+(?:\.[0-9]+)?)\s*fps\b").expect("Gültige FPS-Suffix-Regex")
+    })
+}
+
+fn time_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"time=\s*(\d{2}):(\d{2}):(\d{2}(?:\.\d+)?)").expect("Gültige Time-Regex")
+    })
+}
+
+fn speed_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"speed=\s*([0-9]+(?:\.[0-9]+)?)x").expect("Gültige Speed-Regex")
+    })
+}
+
+fn percent_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(\d+(?:\.\d+)?)\s*%").expect("Gültige Prozent-Regex"))
+}
+
+fn eta_anchor_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:eta|remaining)\b[:=\s]*(.+)$").expect("Gültige ETA-Anchor-Regex")
+    })
+}
+
+fn eta_hms_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:(\d+):)?(\d{1,2}):(\d{2})\b").expect("Gültige ETA-HMS-Regex")
+    })
+}
+
+fn eta_units_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)\b(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b")
+            .expect("Gültige ETA-Units-Regex")
+    })
+}
+
+fn parse_eta_text(line: &str) -> Option<i64> {
+    let tail = eta_anchor_regex()
+        .captures(line)?
+        .get(1)?
+        .as_str()
+        .trim_start();
+
+    if let Some(caps) = eta_hms_regex().captures(tail) {
+        let h: i64 = caps
+            .get(1)
+            .and_then(|m| m.as_str().parse().ok())
+            .unwrap_or(0);
+        let m: i64 = caps[2].parse().ok()?;
+        let s: i64 = caps[3].parse().ok()?;
+        return Some(h * 3600 + m * 60 + s);
+    }
+
+    let mut total = 0_i64;
+    let mut matched = false;
+    let mut expected_pos = 0usize;
+    for caps in eta_units_regex().captures_iter(tail) {
+        let full = caps.get(0)?;
+        if !tail[expected_pos..full.start()].trim().is_empty() {
+            break;
+        }
+        let val: i64 = caps[1].parse().ok()?;
+        let unit = caps[2].to_ascii_lowercase();
+        let mult = if unit.starts_with('h') {
+            3600
+        } else if unit.starts_with('m') {
+            60
+        } else {
+            1
+        };
+        total += val * mult;
+        matched = true;
+        expected_pos = full.end();
+    }
+
+    matched.then_some(total)
+}
+
+/// Schätzt die verbleibende Dauer in Sekunden aus FPS/Video-Dauer oder bisheriger Laufzeit + Prozentfortschritt.
+pub fn estimate_eta_secs(
+    progress_pct: Option<f64>,
+    elapsed_secs: f64,
+    fps: Option<f64>,
+    video_fps: Option<f64>,
+    total_duration_secs: f64,
+) -> Option<i64> {
+    let pct = progress_pct?;
+    if !pct.is_finite() || !(0.0..100.0).contains(&pct) {
+        return None;
+    }
+
+    if let (Some(enc_fps), Some(src_fps)) = (fps, video_fps)
+        && enc_fps > 0.5
+        && src_fps > 0.5
+        && total_duration_secs > 1.0
+    {
+        let remaining_video = total_duration_secs * (1.0 - pct / 100.0);
+        let speed = enc_fps / src_fps;
+        return Some((remaining_video / speed).round().max(0.0) as i64);
+    }
+
+    if pct >= 1.0 && elapsed_secs >= 2.0 {
+        return Some((elapsed_secs * (100.0 - pct) / pct).round().max(0.0) as i64);
+    }
+
+    None
+}
+
+/// Parst Fortschritt, FPS und ETA aus einer `ab-av1`- / `ffmpeg`-`stderr`-Zeile.
+pub fn parse_encode_progress_line(line: &str, total_duration_secs: f64) -> Option<EncodeProgress> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let fps = fps_eq_regex()
+        .captures(trimmed)
+        .or_else(|| fps_suffix_regex().captures(trimmed))
+        .and_then(|caps| caps.get(1).and_then(|m| m.as_str().parse::<f64>().ok()));
+
+    let encoded_secs = time_regex().captures(trimmed).and_then(|caps| {
+        let h: f64 = caps[1].parse().ok()?;
+        let m: f64 = caps[2].parse().ok()?;
+        let s: f64 = caps[3].parse().ok()?;
+        Some(h * 3600.0 + m * 60.0 + s)
+    });
+
+    let pct_from_bar = percent_regex()
+        .captures(trimmed)
+        .and_then(|c| c[1].parse::<f64>().ok())
+        .map(|p| p.clamp(0.0, 100.0));
+
+    let progress_pct = pct_from_bar.or_else(|| {
+        if total_duration_secs > 0.0 {
+            encoded_secs.map(|sec| ((sec / total_duration_secs) * 100.0).clamp(0.0, 100.0))
+        } else {
+            None
+        }
+    });
+
+    let speed = speed_regex()
+        .captures(trimmed)
+        .and_then(|c| c[1].parse::<f64>().ok())
+        .filter(|s| *s > 0.0);
+
+    let eta_secs = match (encoded_secs, speed) {
+        (Some(enc), Some(spd)) if total_duration_secs > enc => {
+            Some(((total_duration_secs - enc) / spd).round() as i64)
+        }
+        _ => None,
+    }
+    .or_else(|| parse_eta_text(trimmed));
+
+    if fps.is_none() && progress_pct.is_none() && eta_secs.is_none() {
+        return None;
+    }
+
+    Some(EncodeProgress {
+        fps,
+        progress_pct,
+        eta_secs,
+    })
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    while !*cancel_rx.borrow_and_update() {
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Führt `ab-av1 crf-search` abbrechbar aus, meldet Live-Stichproben und wertet NDJSON aus.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_crf_search_cancellable_with_progress<F>(
+    ab_av1_bin: &Path,
+    input: &Path,
+    temp_dir: &Path,
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: Option<&ProbeResult>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    on_progress: F,
+) -> Result<CrfSearchOutcome, AppError>
+where
+    F: Fn(CrfSearchProgress) + Send + Sync + 'static,
+{
+    if *cancel_rx.borrow() {
+        return Err(AppError::Cancelled);
+    }
+
+    let args = build_crf_search_args(input, temp_dir, settings, interlaced, probe);
+    let mut cmd = silent_command(ab_av1_bin);
+    cmd.args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn()?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let state = Arc::new(StdMutex::new(CrfSearchProgress::default()));
+    let cb = Arc::new(on_progress);
+
+    let state_stdout = Arc::clone(&state);
+    let cb_stdout = Arc::clone(&cb);
+    let stdout_task = tokio::spawn(async move {
+        let mut collected = String::new();
+        if let Some(pipe) = stdout_pipe {
+            let mut lines = BufReader::new(pipe).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                collected.push_str(&line);
+                collected.push('\n');
+
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(parsed) = serde_json::from_str::<RawNdjsonLine>(trimmed)
+                    && parsed.event_type == "sample-encode-done"
+                    && let Ok(attempt) = to_sample_attempt(&parsed)
+                {
+                    let snap = {
+                        let mut guard = state_stdout.lock().expect("CRF-Search-Mutex");
+                        guard.completed_samples += 1;
+                        guard.latest_sample = Some(attempt);
+                        guard.sample_pct = Some(0.0);
+                        guard.clone()
+                    };
+                    cb_stdout(snap);
+                }
+            }
+        }
+        collected
+    });
+
+    let state_stderr = Arc::clone(&state);
+    let cb_stderr = Arc::clone(&cb);
+    let stderr_task = tokio::spawn(async move {
+        let mut collected = String::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let mut pending = String::new();
+            let mut buf = [0_u8; 2048];
+            while let Ok(read_len) = pipe.read(&mut buf).await {
+                if read_len == 0 {
+                    break;
+                }
+                let chunk = String::from_utf8_lossy(&buf[..read_len]);
+                collected.push_str(&chunk);
+                if collected.len() > 16_384 {
+                    let drop_at = collected.len() - 16_384;
+                    if let Some(idx) = collected
+                        .char_indices()
+                        .find(|(i, _)| *i >= drop_at)
+                        .map(|(i, _)| i)
+                    {
+                        collected.drain(..idx);
+                    }
+                }
+
+                pending.push_str(&chunk);
+                while let Some(pos) = pending.find(['\r', '\n']) {
+                    let line: String = pending.drain(..=pos).collect();
+                    if let Some(prog) = parse_encode_progress_line(&line, 0.0)
+                        && (prog.progress_pct.is_some() || prog.fps.is_some())
+                    {
+                        let snap = {
+                            let mut guard = state_stderr.lock().expect("CRF-Search-Mutex");
+                            if prog.progress_pct.is_some() {
+                                guard.sample_pct = prog.progress_pct;
+                            }
+                            if prog.fps.is_some() {
+                                guard.fps = prog.fps;
+                            }
+                            guard.clone()
+                        };
+                        cb_stderr(snap);
+                    }
+                }
+            }
+        }
+        collected
+    });
+
+    let status = tokio::select! {
+        res = child.wait() => res?,
+        _ = wait_for_cancel(cancel_rx) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(AppError::Cancelled);
+        }
+    };
+
+    let stdout = stdout_task.await.unwrap_or_default();
+    let stderr = stderr_task.await.unwrap_or_default();
+
+    if !stdout.trim().is_empty() {
+        match parse_crf_search_ndjson(&stdout) {
+            Ok(outcome) => return Ok(outcome),
+            Err(parse_err) if status.success() => return Err(parse_err),
+            Err(_) => {}
+        }
+    }
+
+    Err(AppError::Internal(format!(
+        "ab-av1 crf-search fehlgeschlagen ({status}): {}",
+        stderr.trim()
+    )))
+}
+
+/// Führt `ab-av1 crf-search` abbrechbar aus und wertet NDJSON aus.
+pub async fn run_crf_search_cancellable(
+    ab_av1_bin: &Path,
+    input: &Path,
+    temp_dir: &Path,
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: Option<&ProbeResult>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<CrfSearchOutcome, AppError> {
+    run_crf_search_cancellable_with_progress(
+        ab_av1_bin,
+        input,
+        temp_dir,
+        settings,
+        interlaced,
+        probe,
+        cancel_rx,
+        |_| {},
+    )
+    .await
+}
+
+/// Führt `ab-av1 crf-search` aus und wertet NDJSON auch bei Abbruch durch Mindestersparnis aus.
+pub async fn run_crf_search(
+    ab_av1_bin: &Path,
+    input: &Path,
+    temp_dir: &Path,
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: Option<&ProbeResult>,
+) -> Result<CrfSearchOutcome, AppError> {
+    let (_tx, mut rx) = watch::channel(false);
+    run_crf_search_cancellable(ab_av1_bin, input, temp_dir, settings, interlaced, probe, &mut rx).await
+}
+
+/// Führt das finale Encoding via `ab-av1 encode` abbrechbar und mit Live-Fortschritt aus.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_encode_cancellable<F>(
+    ab_av1_bin: &Path,
+    input: &Path,
+    output_path: &Path,
+    crf: f64,
+    total_duration_secs: f64,
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: Option<&ProbeResult>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    on_progress: F,
+) -> Result<String, AppError>
+where
+    F: Fn(EncodeProgress) + Send + Sync + 'static,
+{
+    if *cancel_rx.borrow() {
+        return Err(AppError::Cancelled);
+    }
+
+    let args = build_encode_args(input, output_path, crf, settings, interlaced, probe);
+    let mut cmd = silent_command(ab_av1_bin);
+    cmd.args(&args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn()?;
+    let mut stderr_pipe = child.stderr.take();
+    let mut tail_log = String::new();
+    let mut pending = String::new();
+    let mut buf = [0_u8; 2048];
+    let mut last_fps: Option<f64> = None;
+    let mut last_pct: Option<f64> = None;
+    let mut last_eta: Option<i64> = None;
+
+    if let Some(ref mut pipe) = stderr_pipe {
+        loop {
+            let read_len = tokio::select! {
+                res = pipe.read(&mut buf) => res?,
+                _ = wait_for_cancel(cancel_rx) => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    return Err(AppError::Cancelled);
+                }
+            };
+
+            if read_len == 0 {
+                break;
+            }
+
+            let chunk = String::from_utf8_lossy(&buf[..read_len]);
+            tail_log.push_str(&chunk);
+            if tail_log.len() > 16_384 {
+                let drop_at = tail_log.len() - 16_384;
+                if let Some(idx) = tail_log.char_indices().find(|(i, _)| *i >= drop_at).map(|(i, _)| i) {
+                    tail_log.drain(..idx);
+                }
+            }
+
+            pending.push_str(&chunk);
+            while let Some(pos) = pending.find(['\r', '\n']) {
+                let line: String = pending.drain(..=pos).collect();
+                if let Some(progress) = parse_encode_progress_line(&line, total_duration_secs) {
+                    if progress.fps.is_some() {
+                        last_fps = progress.fps;
+                    }
+                    if progress.progress_pct.is_some() {
+                        last_pct = progress.progress_pct;
+                    }
+                    if progress.eta_secs.is_some() {
+                        last_eta = progress.eta_secs;
+                    }
+                    on_progress(EncodeProgress {
+                        fps: last_fps,
+                        progress_pct: last_pct,
+                        eta_secs: last_eta,
+                    });
+                }
+            }
+        }
+    }
+
+    if !pending.trim().is_empty()
+        && let Some(progress) = parse_encode_progress_line(&pending, total_duration_secs)
+    {
+        if progress.fps.is_some() {
+            last_fps = progress.fps;
+        }
+        if progress.progress_pct.is_some() {
+            last_pct = progress.progress_pct;
+        }
+        if progress.eta_secs.is_some() {
+            last_eta = progress.eta_secs;
+        }
+        on_progress(EncodeProgress {
+            fps: last_fps,
+            progress_pct: last_pct,
+            eta_secs: last_eta,
+        });
+    }
+
+    let status = tokio::select! {
+        res = child.wait() => res?,
+        _ = wait_for_cancel(cancel_rx) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(AppError::Cancelled);
+        }
+    };
+
+    if !status.success() {
+        return Err(AppError::Internal(format!(
+            "ab-av1 encode fehlgeschlagen ({status}): {}",
+            tail_log.trim()
+        )));
+    }
+
+    Ok(tail_log)
+}
+
+/// Führt das finale Encoding via `ab-av1 encode` inkl. `--verify` und `--fail-fast` aus.
+pub async fn run_encode(
+    ab_av1_bin: &Path,
+    input: &Path,
+    output_path: &Path,
+    crf: f64,
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: Option<&ProbeResult>,
+) -> Result<String, AppError> {
+    let (_tx, mut rx) = watch::channel(false);
+    run_encode_cancellable(
+        ab_av1_bin,
+        input,
+        output_path,
+        crf,
+        0.0,
+        settings,
+        interlaced,
+        probe,
+        &mut rx,
+        |_| {},
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_successful_crf_search_ndjson() {
+        let ndjson = r#"
+{"crf":37.5,"from_cache":false,"predicted_encode_percent":30.0,"predicted_encode_seconds":9.0,"predicted_encode_size":19469845,"type":"sample-encode-done","vmaf":90.38}
+{"crf":29.75,"from_cache":true,"predicted_encode_percent":42.5,"predicted_encode_seconds":13.0,"predicted_encode_size":68549279,"type":"sample-encode-done","vmaf":95.62}
+{"type":"future-progress-hint","percent":100}
+{"crf":29.75,"from_cache":true,"predicted_encode_percent":42.5,"predicted_encode_seconds":13.0,"predicted_encode_size":68549279,"type":"crf-search-done","vmaf":95.62}
+"#;
+
+        let outcome = parse_crf_search_ndjson(ndjson).expect("NDJSON sollte gültig sein");
+        match outcome {
+            CrfSearchOutcome::Found(res) => {
+                assert!((res.best.crf - 29.75).abs() < 0.001);
+                assert_eq!(res.attempts.len(), 2);
+                assert!((res.predicted_savings_pct - 57.5).abs() < 0.001);
+                assert!(res.best.from_cache);
+            }
+            _ => panic!("Erwartet wurde CrfSearchOutcome::Found"),
+        }
+    }
+
+    #[test]
+    fn parses_insufficient_savings_crf_search_ndjson() {
+        let ndjson = r#"
+{"crf":18.0,"from_cache":false,"predicted_encode_percent":93.5,"predicted_encode_seconds":18.0,"predicted_encode_size":289016681,"type":"sample-encode-done","xpsnr":42.1}
+{"message":"Failed to find a suitable crf","type":"crf-search-error"}
+"#;
+
+        let outcome = parse_crf_search_ndjson(ndjson).expect("Fehler-NDJSON sollte geparst werden");
+        match outcome {
+            CrfSearchOutcome::InsufficientSavings {
+                message,
+                last_attempt,
+                predicted_savings_pct,
+                attempts,
+            } => {
+                assert_eq!(message, "Failed to find a suitable crf");
+                assert_eq!(attempts.len(), 1);
+                assert!(last_attempt.is_some());
+                assert!((predicted_savings_pct.unwrap() - 6.5).abs() < 0.001);
+            }
+            _ => panic!("Erwartet wurde CrfSearchOutcome::InsufficientSavings"),
+        }
+    }
+
+    #[test]
+    fn builds_nvenc_10bit_args_with_valid_pix_format_flag() {
+        let mut settings = AppSettings::default();
+        settings.encoder_profile = EncoderProfile::Uhq;
+        settings.quality_metric = QualityMetric::Vmaf;
+        settings.vmaf_target = 95.5;
+        settings.min_savings_percent = 12.0;
+        settings.aq_strength = 8;
+
+        let args = build_crf_search_args(
+            Path::new(r"R:\Temp_Encode\job\in.mkv"),
+            Path::new(r"R:\Temp_Encode\job"),
+            &settings,
+            true,
+            None,
+        );
+
+        assert!(args.contains(&"--pix-format".to_string()));
+        assert!(args.contains(&"yuv420p10le".to_string()));
+        assert!(!args.contains(&"pix_fmt=p010le".to_string()));
+        assert!(args.contains(&"tune=uhq".to_string()));
+        assert!(args.contains(&"p7".to_string()));
+        assert!(args.contains(&"bwdif=mode=0:parity=-1:deint=1".to_string()));
+        assert!(args.contains(&"--min-vmaf".to_string()));
+        assert!(args.contains(&"88.00".to_string()));
+    }
+
+    #[test]
+    fn builds_encode_args_with_hq_xpsnr_and_passthrough() {
+        let mut settings = AppSettings::default();
+        settings.encoder_profile = EncoderProfile::Hq;
+        settings.audio_mode = AudioMode::Passthrough;
+
+        let args = build_encode_args(
+            Path::new(r"C:\Temp_Encode\in.mkv"),
+            Path::new(r"C:\Temp_Encode\out.mkv"),
+            31.0,
+            &settings,
+            false,
+            None,
+        );
+
+        assert!(args.contains(&"p6".to_string()));
+        assert!(args.contains(&"tune=hq".to_string()));
+        assert!(args.contains(&"--verify".to_string()));
+        assert!(args.contains(&"--fail-fast".to_string()));
+        assert!(args.contains(&"--acodec".to_string()));
+        assert!(args.contains(&"copy".to_string()));
+        assert!(!args.contains(&"--vfilter".to_string()));
+    }
+
+    fn sample_probe_with_audio(streams: Vec<crate::media::ffprobe::AudioStreamInfo>, is_hdr: bool) -> ProbeResult {
+        ProbeResult {
+            path: "test.mkv".to_string(),
+            file_size_bytes: 1_000_000,
+            duration_secs: 60.0,
+            bitrate: Some(8_000_000),
+            width: 3840,
+            height: 2160,
+            video_codec: "hevc".to_string(),
+            pix_fmt: Some("yuv420p10le".to_string()),
+            fps: Some(24.0),
+            audio_streams: streams,
+            subtitle_count: 0,
+            is_hdr,
+            color_primaries: is_hdr.then(|| "bt2020".to_string()),
+            color_transfer: is_hdr.then(|| "smpte2084".to_string()),
+            color_space: is_hdr.then(|| "bt2020nc".to_string()),
+        }
+    }
+
+    #[test]
+    fn preserves_hdr_color_metadata_only_when_enabled() {
+        let probe = sample_probe_with_audio(vec![], true);
+        let mut settings = AppSettings::default();
+        settings.preserve_hdr_metadata = true;
+
+        let hdr_on = build_encode_args(
+            Path::new("in.mkv"),
+            Path::new("out.mkv"),
+            28.0,
+            &settings,
+            false,
+            Some(&probe),
+        );
+        assert!(hdr_on.contains(&"color_primaries=bt2020".to_string()));
+        assert!(hdr_on.contains(&"color_trc=smpte2084".to_string()));
+        assert!(hdr_on.contains(&"colorspace=bt2020nc".to_string()));
+
+        settings.preserve_hdr_metadata = false;
+        let hdr_off = build_encode_args(
+            Path::new("in.mkv"),
+            Path::new("out.mkv"),
+            28.0,
+            &settings,
+            false,
+            Some(&probe),
+        );
+        assert!(!hdr_off.iter().any(|a| a.starts_with("color_primaries=")));
+        assert!(!hdr_off.iter().any(|a| a.starts_with("color_trc=")));
+        assert!(!hdr_off.iter().any(|a| a.starts_with("colorspace=")));
+    }
+
+    #[test]
+    fn smart_audio_selects_optimal_strategy_per_stream() {
+        use crate::media::ffprobe::AudioStreamInfo;
+
+        let mut settings = AppSettings::default();
+        settings.audio_mode = AudioMode::Auto;
+        settings.smart_audio_surround = SmartAudioSurround::Copy;
+
+        // 1. Bereits Opus / kleines AAC (<= 128k Stereo) -> 1:1 kopieren
+        let p_opus = sample_probe_with_audio(
+            vec![AudioStreamInfo {
+                index: 1,
+                codec: "aac".to_string(),
+                channels: Some(2),
+                bitrate: Some(96_000),
+                language: None,
+            }],
+            false,
+        );
+        let mut args = Vec::new();
+        push_audio_args(&mut args, &settings, Some(&p_opus));
+        assert_eq!(args, vec!["--acodec", "copy"]);
+
+        // 2. Mono MP3 -> Opus 64k Mono
+        let p_mono = sample_probe_with_audio(
+            vec![AudioStreamInfo {
+                index: 1,
+                codec: "mp3".to_string(),
+                channels: Some(1),
+                bitrate: Some(128_000),
+                language: None,
+            }],
+            false,
+        );
+        let mut args = Vec::new();
+        push_audio_args(&mut args, &settings, Some(&p_mono));
+        assert!(args.contains(&"libopus".to_string()));
+        assert!(args.contains(&"b:a=64k".to_string()));
+        assert!(args.contains(&"ac=1".to_string()));
+
+        // 3. Stereo AC3 -> Opus 112k Stereo
+        let p_stereo = sample_probe_with_audio(
+            vec![AudioStreamInfo {
+                index: 1,
+                codec: "ac3".to_string(),
+                channels: Some(2),
+                bitrate: Some(384_000),
+                language: None,
+            }],
+            false,
+        );
+        let mut args = Vec::new();
+        push_audio_args(&mut args, &settings, Some(&p_stereo));
+        assert!(args.contains(&"b:a=112k".to_string()));
+        assert!(args.contains(&"ac=2".to_string()));
+
+        // 4. 5.1 DTS mit SmartAudioSurround::Copy -> 1:1 kopieren
+        let p_51 = sample_probe_with_audio(
+            vec![AudioStreamInfo {
+                index: 1,
+                codec: "dts".to_string(),
+                channels: Some(6),
+                bitrate: Some(1_536_000),
+                language: None,
+            }],
+            false,
+        );
+        let mut args = Vec::new();
+        push_audio_args(&mut args, &settings, Some(&p_51));
+        assert_eq!(args, vec!["--acodec", "copy"]);
+
+        // 5. 5.1 DTS mit SmartAudioSurround::Opus -> Opus 256k ohne Stereo-Downmix
+        settings.smart_audio_surround = SmartAudioSurround::Opus;
+        let mut args = Vec::new();
+        push_audio_args(&mut args, &settings, Some(&p_51));
+        assert!(args.contains(&"libopus".to_string()));
+        assert!(args.contains(&"b:a=256k".to_string()));
+        assert!(!args.iter().any(|a| a.starts_with("ac=")));
+
+        // 6. 7.1 TrueHD mit SmartAudioSurround::Opus -> Opus 320k
+        let p_71 = sample_probe_with_audio(
+            vec![AudioStreamInfo {
+                index: 1,
+                codec: "truehd".to_string(),
+                channels: Some(8),
+                bitrate: Some(4_500_000),
+                language: None,
+            }],
+            false,
+        );
+        let mut args = Vec::new();
+        push_audio_args(&mut args, &settings, Some(&p_71));
+        assert!(args.contains(&"b:a=320k".to_string()));
+    }
+
+    #[test]
+    fn parses_ffmpeg_and_ab_av1_progress_lines() {
+        let ffmpeg_line =
+            "frame= 1200 fps=142.5 q=-0.0 size=  12288kB time=00:00:50.00 bitrate=2013.3kbits/s speed=5.94x";
+        let p1 = parse_encode_progress_line(ffmpeg_line, 100.0).expect("FFmpeg-Zeile parsen");
+        assert!((p1.fps.unwrap() - 142.5).abs() < 0.01);
+        assert!((p1.progress_pct.unwrap() - 50.0).abs() < 0.1);
+        assert!(p1.eta_secs.is_some());
+
+        let ab_line = "  42.3% [====>     ] 118.2 fps, eta 2m 15s";
+        let p2 = parse_encode_progress_line(ab_line, 100.0).expect("ab-av1-Zeile parsen");
+        assert!((p2.progress_pct.unwrap() - 42.3).abs() < 0.01);
+        assert!((p2.fps.unwrap() - 118.2).abs() < 0.01);
+        assert_eq!(p2.eta_secs, Some(135));
+
+        let p3 = parse_encode_progress_line("eta 45s", 0.0).expect("eta 45s");
+        assert_eq!(p3.eta_secs, Some(45));
+
+        let p4 = parse_encode_progress_line("eta 01:23", 0.0).expect("eta 01:23");
+        assert_eq!(p4.eta_secs, Some(83));
+
+        let p5 = parse_encode_progress_line("eta 2 minutes", 0.0).expect("eta 2 minutes");
+        assert_eq!(p5.eta_secs, Some(120));
+
+        let p6 = parse_encode_progress_line("eta 1h 2m 3s", 0.0).expect("eta 1h 2m 3s");
+        assert_eq!(p6.eta_secs, Some(3723));
+
+        assert!(parse_encode_progress_line("Encoder ready.", 100.0).is_none());
+    }
+
+    #[test]
+    fn builds_crf_search_args_for_search_speed_modes() {
+        let mut probe_4k = sample_probe_with_audio(vec![], false);
+        probe_4k.duration_secs = 2700.0; // 45 Min.
+
+        // 1. Balanced (Standard) bei 4K
+        let mut settings = AppSettings::default();
+        settings.search_speed = SearchSpeed::Balanced;
+        let balanced = build_crf_search_args(
+            Path::new("in.mkv"),
+            Path::new("tmp"),
+            &settings,
+            false,
+            Some(&probe_4k),
+        );
+        assert!(balanced.windows(2).any(|w| w == ["--samples", "4"]));
+        assert!(balanced.windows(2).any(|w| w == ["--sample-duration", "10s"]));
+        assert!(balanced.windows(2).any(|w| w == ["--min-crf", "18"]));
+        assert!(balanced.windows(2).any(|w| w == ["--max-crf", "44"]));
+        assert!(balanced.windows(2).any(|w| w == ["--score-tolerance", "0.3"]));
+        assert!(balanced.windows(2).any(|w| w == ["--vmaf", "n_subsample=4"]));
+
+        // 2. Fast bei 4K
+        settings.search_speed = SearchSpeed::Fast;
+        let fast = build_crf_search_args(
+            Path::new("in.mkv"),
+            Path::new("tmp"),
+            &settings,
+            false,
+            Some(&probe_4k),
+        );
+        assert!(fast.windows(2).any(|w| w == ["--samples", "3"]));
+        assert!(fast.windows(2).any(|w| w == ["--sample-duration", "8s"]));
+        assert!(fast.windows(2).any(|w| w == ["--vmaf", "n_subsample=6"]));
+
+        // 3. Thorough -> klassischer ab-av1-Standard ohne Beschleunigungs-Flags
+        settings.search_speed = SearchSpeed::Thorough;
+        let thorough = build_crf_search_args(
+            Path::new("in.mkv"),
+            Path::new("tmp"),
+            &settings,
+            false,
+            Some(&probe_4k),
+        );
+        assert!(!thorough.contains(&"--samples".to_string()));
+        assert!(!thorough.contains(&"--vmaf".to_string()));
+        assert!(!thorough.contains(&"--min-crf".to_string()));
+    }
+
+    #[test]
+    fn estimates_eta_from_fps_and_elapsed_fallback() {
+        // 50 % von 1000s-25fps-Video bei 50 fps -> 500s Video bei 2x -> 250s Restzeit
+        assert_eq!(
+            estimate_eta_secs(Some(50.0), 100.0, Some(50.0), Some(25.0), 1000.0),
+            Some(250)
+        );
+        // Elapsed-Fallback: 25 % nach 30s -> 30 * (75 / 25) = 90s
+        assert_eq!(
+            estimate_eta_secs(Some(25.0), 30.0, None, None, 0.0),
+            Some(90)
+        );
+        assert_eq!(estimate_eta_secs(Some(0.5), 1.0, None, None, 0.0), None);
+    }
+
+    #[test]
+    fn estimates_smooth_crf_search_progress() {
+        assert!((estimate_crf_search_progress_pct(0, None) - 0.0).abs() < 0.01);
+        assert!((estimate_crf_search_progress_pct(0, Some(50.0)) - 11.0).abs() < 0.01);
+        assert!((estimate_crf_search_progress_pct(1, Some(0.0)) - 22.0).abs() < 0.01);
+        assert!((estimate_crf_search_progress_pct(2, Some(50.0)) - 51.0).abs() < 0.01);
+        assert!(estimate_crf_search_progress_pct(10, Some(100.0)) <= 95.0);
+    }
+}

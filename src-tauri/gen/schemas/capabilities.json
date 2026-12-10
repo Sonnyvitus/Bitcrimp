@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"Standard-Berechtigungen für das Hauptfenster von Bitcrimp","local":true,"windows":["main"],"permissions":["core:default","dialog:default","updater:default","process:default"]}}

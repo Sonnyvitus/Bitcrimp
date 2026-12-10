@@ -1,0 +1,1556 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use chrono::Utc;
+use rusqlite::{Connection, OptionalExtension, params};
+use uuid::Uuid;
+
+use crate::error::AppError;
+use crate::models::{
+    AppSettings, DashboardSummary, HistoryStatus, JobHistoryEntry, QueueJob, QueueStatus,
+    SkipListEntry, SkipReason, StagingLocation,
+};
+
+const SCHEMA_SQL: &str = include_str!("schema.sql");
+const CURRENT_SCHEMA_VERSION: i64 = 1;
+
+/// Thread-sichere SQLite-Verwaltung für Warteschlange, Verlauf, Merkliste und Einstellungen.
+pub struct Database {
+    conn: Mutex<Connection>,
+    db_path: PathBuf,
+}
+
+impl Database {
+    /// Öffnet eine persistente SQLite-Datenbank unter `path` und initialisiert das Schema.
+    pub fn open(path: &Path) -> Result<Self, AppError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let conn = Connection::open(path)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA foreign_keys = ON;",
+        )?;
+
+        let db = Self {
+            conn: Mutex::new(conn),
+            db_path: path.to_path_buf(),
+        };
+        db.initialize_schema()?;
+        Ok(db)
+    }
+
+    /// Öffnet eine In-Memory-Datenbank für isolierte Unit-Tests.
+    pub fn open_in_memory() -> Result<Self, AppError> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+
+        let db = Self {
+            conn: Mutex::new(conn),
+            db_path: PathBuf::from(":memory:"),
+        };
+        db.initialize_schema()?;
+        Ok(db)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.db_path
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, AppError> {
+        self.conn
+            .lock()
+            .map_err(|_| AppError::Internal("Datenbank-Lock ist beschädigt".to_string()))
+    }
+
+    fn initialize_schema(&self) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute_batch(SCHEMA_SQL)?;
+
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+            params![CURRENT_SCHEMA_VERSION, &now],
+        )?;
+
+        let default_json = serde_json::to_string(&AppSettings::default())?;
+        conn.execute(
+            "INSERT OR IGNORE INTO settings (id, json_data, updated_at) VALUES (1, ?1, ?2)",
+            params![&default_json, &now],
+        )?;
+
+        conn.execute(
+            "INSERT OR IGNORE INTO app_stats (id, updated_at) VALUES (1, ?1)",
+            params![&now],
+        )?;
+
+        Ok(())
+    }
+
+    pub fn get_settings(&self) -> Result<AppSettings, AppError> {
+        let conn = self.lock()?;
+        let json_opt: Option<String> = conn
+            .query_row("SELECT json_data FROM settings WHERE id = 1", [], |row| {
+                row.get(0)
+            })
+            .optional()?;
+
+        match json_opt {
+            Some(json) => Ok(serde_json::from_str(&json)?),
+            None => Ok(AppSettings::default()),
+        }
+    }
+
+    pub fn save_settings(&self, settings: &AppSettings) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        let json = serde_json::to_string(settings)?;
+        let now = Utc::now().to_rfc3339();
+
+        conn.execute(
+            "INSERT INTO settings (id, json_data, updated_at)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET json_data = excluded.json_data, updated_at = excluded.updated_at",
+            params![json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_dashboard_summary(&self) -> Result<DashboardSummary, AppError> {
+        let settings = self.get_settings()?;
+        let conn = self.lock()?;
+
+        let mut pending_count = 0_i64;
+        let mut active_count = 0_i64;
+        let mut failed_count = 0_i64;
+
+        let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM queue_jobs GROUP BY status")?;
+        let rows = stmt.query_map([], |row| {
+            let status: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            Ok((status, count))
+        })?;
+
+        for row in rows {
+            let (status, count) = row?;
+            match QueueStatus::from_db(&status) {
+                QueueStatus::Pending | QueueStatus::Paused => pending_count += count,
+                QueueStatus::Analyzing
+                | QueueStatus::Staging
+                | QueueStatus::Encoding
+                | QueueStatus::Verifying
+                | QueueStatus::CopyingBack => active_count += count,
+                QueueStatus::Failed => failed_count += count,
+                QueueStatus::Completed | QueueStatus::Skipped => {}
+            }
+        }
+
+        let (completed_count, skipped_count): (i64, i64) = conn
+            .query_row(
+                "SELECT
+                    COALESCE(SUM(CASE WHEN status IN ('replaced', 'dryRunSaved') THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0)
+                 FROM job_history",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0));
+
+        let (total_saved_bytes, total_encode_secs): (i64, f64) = conn
+            .query_row(
+                "SELECT total_saved_bytes, total_encode_secs FROM app_stats WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((0, 0.0));
+
+        Ok(DashboardSummary {
+            pending_count,
+            active_count,
+            completed_count,
+            skipped_count,
+            failed_count,
+            total_saved_bytes,
+            total_encode_secs,
+            dry_run: settings.dry_run,
+        })
+    }
+
+    /// Zählt wartende/pausierte Jobs indexgestützt für schnelle 1s-Telemetrie.
+    pub fn count_pending_jobs(&self) -> Result<i64, AppError> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM queue_jobs WHERE status IN ('pending', 'paused')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count.max(0))
+    }
+
+    pub fn list_queue_jobs(&self) -> Result<Vec<QueueJob>, AppError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, source_path, file_name, folder_group, source_size_bytes,
+                    priority, sort_order, status, width, height, codec, bitrate,
+                    duration_secs, fps, interlaced, determined_cq, predicted_vmaf,
+                    predicted_savings_pct, staging_location, progress_pct, current_fps,
+                    eta_secs, error_message, created_at, updated_at
+             FROM queue_jobs
+             ORDER BY priority DESC, sort_order ASC, created_at ASC",
+        )?;
+
+        let rows = stmt.query_map([], row_to_queue_job)?;
+
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    pub fn list_history(&self, limit: u32) -> Result<Vec<JobHistoryEntry>, AppError> {
+        let conn = self.lock()?;
+        let capped = i64::from(limit.clamp(1, 2000));
+        let mut stmt = conn.prepare(
+            "SELECT id, source_path, output_path, file_name, old_size_bytes,
+                    new_size_bytes, savings_bytes, savings_pct, determined_cq,
+                    quality_metric, quality_score, encoder_profile, duration_secs,
+                    status, error_log, finished_at
+             FROM job_history
+             ORDER BY finished_at DESC
+             LIMIT ?1",
+        )?;
+
+        let rows = stmt.query_map(params![capped], |row| {
+            let status_raw: String = row.get(13)?;
+            Ok(JobHistoryEntry {
+                id: row.get(0)?,
+                source_path: row.get(1)?,
+                output_path: row.get(2)?,
+                file_name: row.get(3)?,
+                old_size_bytes: row.get(4)?,
+                new_size_bytes: row.get(5)?,
+                savings_bytes: row.get(6)?,
+                savings_pct: row.get(7)?,
+                determined_cq: row.get(8)?,
+                quality_metric: row.get(9)?,
+                quality_score: row.get(10)?,
+                encoder_profile: row.get(11)?,
+                duration_secs: row.get(12)?,
+                status: HistoryStatus::from_db(&status_raw),
+                error_log: row.get(14)?,
+                finished_at: row.get(15)?,
+            })
+        })?;
+
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    pub fn list_skip_entries(&self) -> Result<Vec<SkipListEntry>, AppError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT source_path, file_name, file_size_bytes, file_mtime,
+                    reason, predicted_savings_pct, details, created_at
+             FROM skip_list
+             ORDER BY created_at DESC",
+        )?;
+
+        let rows = stmt.query_map([], |row| {
+            let reason_raw: String = row.get(4)?;
+            Ok(SkipListEntry {
+                source_path: row.get(0)?,
+                file_name: row.get(1)?,
+                file_size_bytes: row.get(2)?,
+                file_mtime: row.get(3)?,
+                reason: SkipReason::from_db(&reason_raw),
+                predicted_savings_pct: row.get(5)?,
+                details: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+
+        rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
+    }
+
+    /// Fügt einen neuen Job in die Warteschlange ein (gibt `false` zurück, wenn `source_path` bereits existiert).
+    pub fn enqueue_job(&self, job: &QueueJob) -> Result<bool, AppError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let sort_order = if job.sort_order > 0 {
+            job.sort_order
+        } else {
+            let max_order: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(sort_order), 0) FROM queue_jobs",
+                [],
+                |row| row.get(0),
+            )?;
+            max_order + 1
+        };
+
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO queue_jobs (
+                id, source_path, file_name, folder_group, source_size_bytes,
+                priority, sort_order, status, width, height, codec, bitrate,
+                duration_secs, fps, interlaced, determined_cq, predicted_vmaf,
+                predicted_savings_pct, staging_location, progress_pct, current_fps,
+                eta_secs, error_message, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20, ?21,
+                ?22, ?23, ?24, ?25
+             )",
+            params![
+                job.id,
+                job.source_path,
+                job.file_name,
+                job.folder_group,
+                job.source_size_bytes,
+                job.priority,
+                sort_order,
+                job.status.as_str(),
+                job.width,
+                job.height,
+                job.codec,
+                job.bitrate,
+                job.duration_secs,
+                job.fps,
+                job.interlaced.map(i64::from),
+                job.determined_cq,
+                job.predicted_vmaf,
+                job.predicted_savings_pct,
+                job.staging_location.map(StagingLocation::as_str),
+                job.progress_pct,
+                job.current_fps,
+                job.eta_secs,
+                job.error_message,
+                job.created_at,
+                job.updated_at,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(inserted > 0)
+    }
+
+    /// Fügt viele Jobs in einer einzigen SQLite-Transaktion ein (`(eingereiht, bereits_vorhanden)`).
+    pub fn enqueue_jobs_batch(&self, jobs: &[QueueJob]) -> Result<(usize, usize), AppError> {
+        if jobs.is_empty() {
+            return Ok((0, 0));
+        }
+
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let mut next_sort_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) FROM queue_jobs",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? + 1;
+
+        let mut enqueued = 0usize;
+        let mut already_queued = 0usize;
+
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO queue_jobs (
+                    id, source_path, file_name, folder_group, source_size_bytes,
+                    priority, sort_order, status, width, height, codec, bitrate,
+                    duration_secs, fps, interlaced, determined_cq, predicted_vmaf,
+                    predicted_savings_pct, staging_location, progress_pct, current_fps,
+                    eta_secs, error_message, created_at, updated_at
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5,
+                    ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17,
+                    ?18, ?19, ?20, ?21,
+                    ?22, ?23, ?24, ?25
+                 )",
+            )?;
+
+            for job in jobs {
+                let effective_order = if job.sort_order > 0 {
+                    job.sort_order
+                } else {
+                    next_sort_order
+                };
+
+                let inserted = stmt.execute(params![
+                    job.id,
+                    job.source_path,
+                    job.file_name,
+                    job.folder_group,
+                    job.source_size_bytes,
+                    job.priority,
+                    effective_order,
+                    job.status.as_str(),
+                    job.width,
+                    job.height,
+                    job.codec,
+                    job.bitrate,
+                    job.duration_secs,
+                    job.fps,
+                    job.interlaced.map(i64::from),
+                    job.determined_cq,
+                    job.predicted_vmaf,
+                    job.predicted_savings_pct,
+                    job.staging_location.map(StagingLocation::as_str),
+                    job.progress_pct,
+                    job.current_fps,
+                    job.eta_secs,
+                    job.error_message,
+                    job.created_at,
+                    job.updated_at,
+                ])?;
+
+                if inserted > 0 {
+                    enqueued += 1;
+                    if job.sort_order <= 0 {
+                        next_sort_order += 1;
+                    } else if job.sort_order >= next_sort_order {
+                        next_sort_order = job.sort_order + 1;
+                    }
+                } else {
+                    already_queued += 1;
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok((enqueued, already_queued))
+    }
+
+    pub fn update_job_probe(
+        &self,
+        job_id: &str,
+        width: i32,
+        height: i32,
+        codec: &str,
+        bitrate: Option<i64>,
+        duration_secs: f64,
+        fps: Option<f64>,
+        interlaced: Option<bool>,
+    ) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE queue_jobs
+             SET width = ?2, height = ?3, codec = ?4, bitrate = ?5,
+                 duration_secs = ?6, fps = ?7, interlaced = ?8, updated_at = ?9
+             WHERE id = ?1",
+            params![
+                job_id,
+                width,
+                height,
+                codec,
+                bitrate,
+                duration_secs,
+                fps,
+                interlaced.map(i64::from),
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_job_analysis(
+        &self,
+        job_id: &str,
+        cq: i32,
+        predicted_vmaf: Option<f64>,
+        predicted_savings_pct: Option<f64>,
+    ) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE queue_jobs
+             SET determined_cq = ?2, predicted_vmaf = ?3,
+                 predicted_savings_pct = ?4, updated_at = ?5
+             WHERE id = ?1",
+            params![job_id, cq, predicted_vmaf, predicted_savings_pct, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_job_status(
+        &self,
+        job_id: &str,
+        status: QueueStatus,
+        progress_pct: f64,
+        staging: Option<StagingLocation>,
+        error: Option<&str>,
+    ) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE queue_jobs
+             SET status = ?2, progress_pct = ?3, staging_location = COALESCE(?4, staging_location),
+                 error_message = ?5, updated_at = ?6
+             WHERE id = ?1",
+            params![
+                job_id,
+                status.as_str(),
+                progress_pct,
+                staging.map(StagingLocation::as_str),
+                error,
+                now,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_queue_job(&self, job_id: &str) -> Result<bool, AppError> {
+        let conn = self.lock()?;
+        let deleted = conn.execute(
+            "DELETE FROM queue_jobs
+             WHERE id = ?1
+               AND status NOT IN ('analyzing', 'staging', 'encoding', 'verifying', 'copyingBack')",
+            params![job_id],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    /// Entfernt einen Job nach Worker-Abschluss unabhängig vom aktiven Zwischenstatus.
+    /// Darf nur verwendet werden, nachdem das Ergebnis bereits in `job_history`/`skip_list` liegt.
+    pub fn complete_and_remove_queue_job(&self, job_id: &str) -> Result<bool, AppError> {
+        let conn = self.lock()?;
+        let deleted = conn.execute("DELETE FROM queue_jobs WHERE id = ?1", params![job_id])?;
+        Ok(deleted > 0)
+    }
+
+    /// Entfernt mehrere ausgewählte Jobs, schützt aber aktiv laufende Jobs.
+    pub fn remove_queue_jobs(&self, job_ids: &[String]) -> Result<usize, AppError> {
+        if job_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut total_deleted = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "DELETE FROM queue_jobs
+                 WHERE id = ?1
+                   AND status NOT IN ('analyzing', 'staging', 'encoding', 'verifying', 'copyingBack')",
+            )?;
+            for id in job_ids {
+                total_deleted += stmt.execute(params![id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(total_deleted)
+    }
+
+    /// Leert die gesamte Warteschlange bis auf aktiv laufende Jobs.
+    pub fn clear_queue(&self) -> Result<usize, AppError> {
+        let conn = self.lock()?;
+        let deleted = conn.execute(
+            "DELETE FROM queue_jobs
+             WHERE status NOT IN ('analyzing', 'staging', 'encoding', 'verifying', 'copyingBack')",
+            [],
+        )?;
+        Ok(deleted)
+    }
+
+    pub fn add_skip_entry(&self, entry: &SkipListEntry) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO skip_list (
+                source_path, file_name, file_size_bytes, file_mtime,
+                reason, predicted_savings_pct, details, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(source_path) DO UPDATE SET
+                file_name = excluded.file_name,
+                file_size_bytes = excluded.file_size_bytes,
+                file_mtime = excluded.file_mtime,
+                reason = excluded.reason,
+                predicted_savings_pct = excluded.predicted_savings_pct,
+                details = excluded.details,
+                created_at = excluded.created_at",
+            params![
+                entry.source_path,
+                entry.file_name,
+                entry.file_size_bytes,
+                entry.file_mtime,
+                entry.reason.as_str(),
+                entry.predicted_savings_pct,
+                entry.details,
+                entry.created_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fügt viele Merklisten-Einträge gebündelt in einer einzigen SQLite-Transaktion ein.
+    pub fn add_skip_entries_batch(&self, entries: &[SkipListEntry]) -> Result<usize, AppError> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO skip_list (
+                    source_path, file_name, file_size_bytes, file_mtime,
+                    reason, predicted_savings_pct, details, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(source_path) DO UPDATE SET
+                    file_name = excluded.file_name,
+                    file_size_bytes = excluded.file_size_bytes,
+                    file_mtime = excluded.file_mtime,
+                    reason = excluded.reason,
+                    predicted_savings_pct = excluded.predicted_savings_pct,
+                    details = excluded.details,
+                    created_at = excluded.created_at",
+            )?;
+            for entry in entries {
+                count += stmt.execute(params![
+                    entry.source_path,
+                    entry.file_name,
+                    entry.file_size_bytes,
+                    entry.file_mtime,
+                    entry.reason.as_str(),
+                    entry.predicted_savings_pct,
+                    entry.details,
+                    entry.created_at,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Lädt die gesamte Merkliste in einer SQL-Abfrage für schnellen O(1)-Scan-Abgleich.
+    pub fn load_skip_list_index(&self) -> Result<HashMap<String, (i64, Option<i64>)>, AppError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare("SELECT source_path, file_size_bytes, file_mtime FROM skip_list")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?),
+            ))
+        })?;
+        let mut map = HashMap::new();
+        for row in rows {
+            let (path, meta) = row?;
+            map.insert(path, meta);
+        }
+        Ok(map)
+    }
+
+    /// Prüft, ob eine Datei unverändert (gleiche Größe & Änderungszeit) auf der Merkliste steht.
+    pub fn is_in_skip_list(
+        &self,
+        source_path: &str,
+        file_size_bytes: i64,
+        file_mtime: Option<i64>,
+    ) -> Result<Option<SkipListEntry>, AppError> {
+        let conn = self.lock()?;
+        let row: Option<SkipListEntry> = conn
+            .query_row(
+                "SELECT source_path, file_name, file_size_bytes, file_mtime,
+                        reason, predicted_savings_pct, details, created_at
+                 FROM skip_list
+                 WHERE source_path = ?1",
+                params![source_path],
+                |row| {
+                    let reason_raw: String = row.get(4)?;
+                    Ok(SkipListEntry {
+                        source_path: row.get(0)?,
+                        file_name: row.get(1)?,
+                        file_size_bytes: row.get(2)?,
+                        file_mtime: row.get(3)?,
+                        reason: SkipReason::from_db(&reason_raw),
+                        predicted_savings_pct: row.get(5)?,
+                        details: row.get(6)?,
+                        created_at: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+
+        Ok(row.filter(|entry| {
+            let same_size = entry.file_size_bytes == file_size_bytes;
+            let same_mtime = match (entry.file_mtime, file_mtime) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            };
+            same_size && same_mtime
+        }))
+    }
+
+    pub fn remove_skip_entry(&self, source_path: &str) -> Result<bool, AppError> {
+        let conn = self.lock()?;
+        let deleted = conn.execute(
+            "DELETE FROM skip_list WHERE source_path = ?1",
+            params![source_path],
+        )?;
+        Ok(deleted > 0)
+    }
+
+    pub fn clear_skip_list(&self) -> Result<usize, AppError> {
+        let conn = self.lock()?;
+        let deleted = conn.execute("DELETE FROM skip_list", [])?;
+        Ok(deleted)
+    }
+
+    /// Speichert einen Verlaufseintrag und aktualisiert `app_stats` atomar in einer Transaktion.
+    pub fn record_job_history(&self, entry: &JobHistoryEntry) -> Result<(), AppError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        tx.execute(
+            "INSERT OR REPLACE INTO job_history (
+                id, source_path, output_path, file_name, old_size_bytes,
+                new_size_bytes, savings_bytes, savings_pct, determined_cq,
+                quality_metric, quality_score, encoder_profile, duration_secs,
+                status, error_log, finished_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16
+             )",
+            params![
+                entry.id,
+                entry.source_path,
+                entry.output_path,
+                entry.file_name,
+                entry.old_size_bytes,
+                entry.new_size_bytes,
+                entry.savings_bytes,
+                entry.savings_pct,
+                entry.determined_cq,
+                entry.quality_metric,
+                entry.quality_score,
+                entry.encoder_profile,
+                entry.duration_secs,
+                entry.status.as_str(),
+                entry.error_log,
+                entry.finished_at,
+            ],
+        )?;
+
+        let replaced_inc = i64::from(entry.status == HistoryStatus::Replaced);
+        let skipped_inc = i64::from(entry.status == HistoryStatus::Skipped);
+        let failed_inc = i64::from(entry.status == HistoryStatus::Failed);
+        let saved_inc = entry.savings_bytes.max(0);
+        let now = Utc::now().to_rfc3339();
+
+        tx.execute(
+            "UPDATE app_stats SET
+                total_processed = total_processed + 1,
+                total_replaced = total_replaced + ?1,
+                total_skipped = total_skipped + ?2,
+                total_failed = total_failed + ?3,
+                total_saved_bytes = total_saved_bytes + ?4,
+                total_encode_secs = total_encode_secs + ?5,
+                updated_at = ?6
+             WHERE id = 1",
+            params![
+                replaced_inc,
+                skipped_inc,
+                failed_inc,
+                saved_inc,
+                entry.duration_secs.max(0.0),
+                now,
+            ],
+        )?;
+
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Setzt unterbrochene Jobs (nach Absturz oder Abbruch) sauber auf `pending` zurück.
+    pub fn reset_interrupted_jobs(&self) -> Result<usize, AppError> {
+        let conn = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        let affected = conn.execute(
+            "UPDATE queue_jobs
+             SET status = 'pending', progress_pct = 0.0, current_fps = NULL,
+                 eta_secs = NULL, staging_location = NULL, updated_at = ?1
+             WHERE status IN ('analyzing', 'staging', 'encoding', 'verifying', 'copyingBack')",
+            params![now],
+        )?;
+        Ok(affected)
+    }
+
+    /// Setzt alle fehlgeschlagenen Jobs auf `pending` zurück.
+    pub fn retry_failed_jobs(&self) -> Result<usize, AppError> {
+        let conn = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        let updated = conn.execute(
+            "UPDATE queue_jobs
+             SET status = 'pending', progress_pct = 0.0, error_message = NULL,
+                 current_fps = NULL, eta_secs = NULL, updated_at = ?1
+             WHERE status = 'failed'",
+            params![now],
+        )?;
+        Ok(updated)
+    }
+
+    /// Liefert den nächsten ausstehenden Job, der nicht in `exclude_ids` liegt.
+    pub fn get_next_pending_job(&self, exclude_ids: &[String]) -> Result<Option<QueueJob>, AppError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, source_path, file_name, folder_group, source_size_bytes,
+                    priority, sort_order, status, width, height, codec, bitrate,
+                    duration_secs, fps, interlaced, determined_cq, predicted_vmaf,
+                    predicted_savings_pct, staging_location, progress_pct, current_fps,
+                    eta_secs, error_message, created_at, updated_at
+             FROM queue_jobs
+             WHERE status = 'pending'
+             ORDER BY priority DESC, sort_order ASC, created_at ASC",
+        )?;
+
+        let mut rows = stmt.query_map([], row_to_queue_job)?;
+        while let Some(res) = rows.next() {
+            let job = res?;
+            if !exclude_ids.iter().any(|id| id == &job.id) {
+                return Ok(Some(job));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn update_job_priority(&self, job_id: &str, priority: i32) -> Result<bool, AppError> {
+        let conn = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        let updated = conn.execute(
+            "UPDATE queue_jobs SET priority = ?2, updated_at = ?3 WHERE id = ?1",
+            params![job_id, priority, now],
+        )?;
+        Ok(updated > 0)
+    }
+
+    /// Verschiebt einen `pending`-Job innerhalb seiner Prioritätsgruppe nach oben (`up`) oder unten (`down`).
+    pub fn move_queue_job(&self, job_id: &str, direction: &str) -> Result<bool, AppError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let mut stmt = tx.prepare(
+            "SELECT id, sort_order
+             FROM queue_jobs
+             WHERE status = 'pending'
+             ORDER BY priority DESC, sort_order ASC, created_at ASC",
+        )?;
+        let items: Vec<(String, i64)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+
+        let Some(pos) = items.iter().position(|(id, _)| id == job_id) else {
+            return Ok(false);
+        };
+
+        let swap_idx = match direction {
+            "up" if pos > 0 => pos - 1,
+            "down" if pos + 1 < items.len() => pos + 1,
+            _ => return Ok(false),
+        };
+
+        let (id_a, order_a) = (&items[pos].0, items[pos].1);
+        let (id_b, order_b) = (&items[swap_idx].0, items[swap_idx].1);
+        let (new_a, new_b) = if order_a == order_b {
+            if pos < swap_idx {
+                (order_a + 1, order_b)
+            } else {
+                (order_a.saturating_sub(1), order_b + 1)
+            }
+        } else {
+            (order_b, order_a)
+        };
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE queue_jobs SET sort_order = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id_a, new_a, now],
+        )?;
+        tx.execute(
+            "UPDATE queue_jobs SET sort_order = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id_b, new_b, now],
+        )?;
+
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Entfernt abgeschlossene/übersprungene sowie verwaiste Geister-Jobs aus `queue_jobs`
+    /// (z. B. wenn ein bereits in `skip_list` bzw. `job_history` verbuchter Job noch auf `analyzing` stand).
+    pub fn prune_finished_queue_jobs(&self) -> Result<usize, AppError> {
+        let conn = self.lock()?;
+        let deleted = conn.execute(
+            "DELETE FROM queue_jobs
+             WHERE status IN ('completed', 'skipped')
+                OR (
+                    status IN ('analyzing', 'staging', 'encoding', 'verifying', 'copyingBack')
+                    AND (
+                        EXISTS (
+                            SELECT 1 FROM skip_list s
+                            WHERE s.source_path = queue_jobs.source_path
+                        )
+                        OR EXISTS (
+                            SELECT 1 FROM job_history h
+                            WHERE h.source_path = queue_jobs.source_path
+                              AND h.status IN ('replaced', 'dryRunSaved', 'skipped')
+                              AND h.finished_at >= queue_jobs.created_at
+                        )
+                    )
+                )",
+            [],
+        )?;
+        Ok(deleted)
+    }
+
+    /// Markiert einen Job manuell als übersprungen, trägt ihn in Verlauf & Merkliste ein und
+    /// entfernt ihn aus der verbleibenden Warteschlange.
+    pub fn skip_queue_job(&self, job_id: &str) -> Result<bool, AppError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let row: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT source_path, file_name, source_size_bytes FROM queue_jobs WHERE id = ?1",
+                params![job_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let Some((source_path, file_name, size)) = row else {
+            return Ok(false);
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let history_id = Uuid::new_v4().to_string();
+        tx.execute("DELETE FROM queue_jobs WHERE id = ?1", params![job_id])?;
+        tx.execute(
+            "INSERT INTO skip_list (source_path, file_name, file_size_bytes, file_mtime, reason, predicted_savings_pct, details, created_at)
+             VALUES (?1, ?2, ?3, NULL, 'manualSkip', NULL, 'Manuell übersprungen', ?4)
+             ON CONFLICT(source_path) DO UPDATE SET reason = 'manualSkip', created_at = excluded.created_at",
+            params![source_path, file_name, size, now],
+        )?;
+        tx.execute(
+            "INSERT INTO job_history (
+                id, source_path, output_path, file_name, old_size_bytes,
+                new_size_bytes, savings_bytes, savings_pct, determined_cq,
+                quality_metric, quality_score, encoder_profile, duration_secs,
+                status, error_log, finished_at
+             ) VALUES (
+                ?1, ?2, NULL, ?3, ?4,
+                NULL, 0, NULL, NULL,
+                NULL, NULL, NULL, 0.0,
+                'skipped', 'Manuell in der Warteschlange übersprungen', ?5
+             )",
+            params![history_id, source_path, file_name, size, now],
+        )?;
+        tx.execute(
+            "UPDATE app_stats SET
+                total_processed = total_processed + 1,
+                total_skipped = total_skipped + 1,
+                updated_at = ?1
+             WHERE id = 1",
+            params![now],
+        )?;
+
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Setzt einen fehlgeschlagenen oder übersprungenen Job erneut auf `pending`.
+    pub fn retry_queue_job(&self, job_id: &str) -> Result<bool, AppError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let source_path: Option<String> = tx
+            .query_row(
+                "SELECT source_path FROM queue_jobs WHERE id = ?1",
+                params![job_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let Some(src) = source_path else {
+            return Ok(false);
+        };
+
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE queue_jobs
+             SET status = 'pending', progress_pct = 0.0, error_message = NULL,
+                 current_fps = NULL, eta_secs = NULL, updated_at = ?2
+             WHERE id = ?1",
+            params![job_id, now],
+        )?;
+        tx.execute("DELETE FROM skip_list WHERE source_path = ?1", params![src])?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Setzt mehrere ausgewählte fehlgeschlagene/übersprungene Jobs zurück auf `pending`.
+    pub fn retry_queue_jobs(&self, job_ids: &[String]) -> Result<usize, AppError> {
+        if job_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        let mut reset_count = 0usize;
+
+        for job_id in job_ids {
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT source_path, status FROM queue_jobs WHERE id = ?1",
+                    params![job_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+
+            if let Some((src, status)) = row
+                && (status == "failed" || status == "skipped")
+            {
+                let updated = tx.execute(
+                    "UPDATE queue_jobs
+                     SET status = 'pending', progress_pct = 0.0, error_message = NULL,
+                         current_fps = NULL, eta_secs = NULL, updated_at = ?2
+                     WHERE id = ?1",
+                    params![job_id, now],
+                )?;
+                tx.execute("DELETE FROM skip_list WHERE source_path = ?1", params![src])?;
+                reset_count += updated;
+            }
+        }
+
+        tx.commit()?;
+        Ok(reset_count)
+    }
+
+    /// Leert den gesamten Verlauf und setzt die kumulierten Statistik-Zähler zurück.
+    pub fn clear_history(&self) -> Result<usize, AppError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let deleted = tx.execute("DELETE FROM job_history", [])?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "UPDATE app_stats SET
+                total_processed = 0,
+                total_replaced = 0,
+                total_skipped = 0,
+                total_failed = 0,
+                total_saved_bytes = 0,
+                total_encode_secs = 0.0,
+                updated_at = ?1
+             WHERE id = 1",
+            params![now],
+        )?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+}
+
+fn row_to_queue_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueJob> {
+    let status_raw: String = row.get(7)?;
+    let interlaced_raw: Option<i64> = row.get(14)?;
+    let staging_raw: Option<String> = row.get(18)?;
+
+    Ok(QueueJob {
+        id: row.get(0)?,
+        source_path: row.get(1)?,
+        file_name: row.get(2)?,
+        folder_group: row.get(3)?,
+        source_size_bytes: row.get(4)?,
+        priority: row.get(5)?,
+        sort_order: row.get(6)?,
+        status: QueueStatus::from_db(&status_raw),
+        width: row.get(8)?,
+        height: row.get(9)?,
+        codec: row.get(10)?,
+        bitrate: row.get(11)?,
+        duration_secs: row.get(12)?,
+        fps: row.get(13)?,
+        interlaced: interlaced_raw.map(|v| v != 0),
+        determined_cq: row.get(15)?,
+        predicted_vmaf: row.get(16)?,
+        predicted_savings_pct: row.get(17)?,
+        staging_location: staging_raw.as_deref().and_then(StagingLocation::from_db),
+        progress_pct: row.get(19)?,
+        current_fps: row.get(20)?,
+        eta_secs: row.get(21)?,
+        error_message: row.get(22)?,
+        created_at: row.get(23)?,
+        updated_at: row.get(24)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{EncoderProfile, QualityMetric};
+
+    #[test]
+    fn init_schema_and_default_settings() {
+        let db = Database::open_in_memory().expect("In-Memory-DB sollte starten");
+        let settings = db.get_settings().expect("Standard-Einstellungen lesbar");
+
+        assert!(settings.dry_run, "Testmodus muss ab Werk aktiv sein");
+        assert!(!settings.replace_originals);
+        assert_eq!(settings.max_workers_4k, 2);
+        assert_eq!(settings.max_workers_hd, 4);
+        assert!((settings.vmaf_target - 95.5).abs() < f64::EPSILON);
+        assert_eq!(settings.aq_strength, 8);
+        assert_eq!(settings.encoder_profile, EncoderProfile::Uhq);
+        assert_eq!(settings.quality_metric, QualityMetric::Vmaf);
+    }
+
+    #[test]
+    fn settings_roundtrip() {
+        let db = Database::open_in_memory().expect("In-Memory-DB sollte starten");
+        let mut updated = db.get_settings().expect("Settings lesen");
+        updated.dry_run = false;
+        updated.replace_originals = true;
+        updated.vmaf_target = 96.0;
+        updated.min_savings_percent = 15.0;
+        updated.encoder_profile = EncoderProfile::Hq;
+        updated.max_workers_hd = 3;
+
+        db.save_settings(&updated).expect("Settings speichern");
+        let reloaded = db.get_settings().expect("Settings erneut lesen");
+        assert_eq!(reloaded, updated);
+    }
+
+    #[test]
+    fn dashboard_summary_empty() {
+        let db = Database::open_in_memory().expect("In-Memory-DB sollte starten");
+        let summary = db
+            .get_dashboard_summary()
+            .expect("Dashboard-Zusammenfassung lesbar");
+
+        assert_eq!(summary.pending_count, 0);
+        assert_eq!(summary.active_count, 0);
+        assert_eq!(summary.completed_count, 0);
+        assert_eq!(summary.skipped_count, 0);
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.total_saved_bytes, 0);
+        assert!(summary.dry_run);
+        assert!(db.list_queue_jobs().expect("Queue lesbar").is_empty());
+        assert!(db.list_history(100).expect("History lesbar").is_empty());
+        assert!(db.list_skip_entries().expect("Skip-Liste lesbar").is_empty());
+    }
+
+    #[test]
+    fn enqueue_and_deduplicate_job() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        let now = Utc::now().to_rfc3339();
+        let job = QueueJob {
+            id: "job-1".to_string(),
+            source_path: r"\\NAS\Filme\Test.mkv".to_string(),
+            file_name: "Test.mkv".to_string(),
+            folder_group: r"\\NAS\Filme".to_string(),
+            source_size_bytes: 2_000_000_000,
+            priority: 0,
+            sort_order: 0,
+            status: QueueStatus::Pending,
+            width: Some(1920),
+            height: Some(1080),
+            codec: Some("h264".to_string()),
+            bitrate: Some(8_000_000),
+            duration_secs: Some(3600.0),
+            fps: Some(24.0),
+            interlaced: Some(false),
+            determined_cq: None,
+            predicted_vmaf: None,
+            predicted_savings_pct: None,
+            staging_location: None,
+            progress_pct: 0.0,
+            current_fps: None,
+            eta_secs: None,
+            error_message: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+
+        assert!(db.enqueue_job(&job).expect("Erstes Einfügen"));
+        let mut dup = job.clone();
+        dup.id = "job-2".to_string();
+        assert!(!db.enqueue_job(&dup).expect("Duplikat wird ignoriert"));
+
+        let list = db.list_queue_jobs().expect("Liste");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].sort_order, 1);
+    }
+
+    #[test]
+    fn skip_list_cache_invalidation_on_size_change() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        let path = r"\\NAS\Filme\Kurz.mkv";
+        db.add_skip_entry(&SkipListEntry {
+            source_path: path.to_string(),
+            file_name: "Kurz.mkv".to_string(),
+            file_size_bytes: 500_000,
+            file_mtime: Some(1_700_000_000),
+            reason: SkipReason::LowSavings,
+            predicted_savings_pct: Some(5.0),
+            details: None,
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .expect("Skip-Eintrag speichern");
+
+        assert!(
+            db.is_in_skip_list(path, 500_000, Some(1_700_000_000))
+                .expect("Query")
+                .is_some()
+        );
+        assert!(
+            db.is_in_skip_list(path, 600_000, Some(1_700_000_000))
+                .expect("Query nach Größenänderung")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn record_job_history_updates_app_stats() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        db.record_job_history(&JobHistoryEntry {
+            id: "hist-1".to_string(),
+            source_path: r"\\NAS\Filme\A.mp4".to_string(),
+            output_path: Some(r"\\NAS\Filme\A.mkv".to_string()),
+            file_name: "A.mp4".to_string(),
+            old_size_bytes: 1_000_000,
+            new_size_bytes: Some(400_000),
+            savings_bytes: 600_000,
+            savings_pct: Some(60.0),
+            determined_cq: Some(28),
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: Some(95.8),
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 42.5,
+            status: HistoryStatus::Replaced,
+            error_log: None,
+            finished_at: Utc::now().to_rfc3339(),
+        })
+        .expect("History speichern");
+
+        let summary = db.get_dashboard_summary().expect("Summary");
+        assert_eq!(summary.total_saved_bytes, 600_000);
+        assert!((summary.total_encode_secs - 42.5).abs() < 0.001);
+        assert_eq!(db.list_history(10).expect("History lesen").len(), 1);
+    }
+
+    fn make_test_job(id: &str, path: &str, status: QueueStatus) -> QueueJob {
+        let now = Utc::now().to_rfc3339();
+        QueueJob {
+            id: id.to_string(),
+            source_path: path.to_string(),
+            file_name: path.rsplit('\\').next().unwrap_or(path).to_string(),
+            folder_group: r"\\NAS\Filme".to_string(),
+            source_size_bytes: 1_000_000,
+            priority: 0,
+            sort_order: 0,
+            status,
+            width: Some(1920),
+            height: Some(1080),
+            codec: Some("h264".to_string()),
+            bitrate: None,
+            duration_secs: Some(120.0),
+            fps: Some(24.0),
+            interlaced: Some(false),
+            determined_cq: None,
+            predicted_vmaf: None,
+            predicted_savings_pct: None,
+            staging_location: None,
+            progress_pct: 50.0,
+            current_fps: Some(110.0),
+            eta_secs: Some(30),
+            error_message: None,
+            created_at: now.clone(),
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn reset_interrupted_jobs_restores_pending() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        db.enqueue_job(&make_test_job(
+            "j1",
+            r"\\NAS\Filme\1.mkv",
+            QueueStatus::Encoding,
+        ))
+        .unwrap();
+        db.enqueue_job(&make_test_job(
+            "j2",
+            r"\\NAS\Filme\2.mkv",
+            QueueStatus::Completed,
+        ))
+        .unwrap();
+
+        let reset = db.reset_interrupted_jobs().expect("Reset");
+        assert_eq!(reset, 1);
+
+        let next = db
+            .get_next_pending_job(&[])
+            .expect("Next pending")
+            .expect("j1 muss wieder pending sein");
+        assert_eq!(next.id, "j1");
+        assert!((next.progress_pct - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn move_and_prioritize_queue_jobs() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        db.enqueue_job(&make_test_job("j1", r"\\NAS\Filme\a.mkv", QueueStatus::Pending))
+            .unwrap();
+        db.enqueue_job(&make_test_job("j2", r"\\NAS\Filme\b.mkv", QueueStatus::Pending))
+            .unwrap();
+
+        assert!(db.move_queue_job("j2", "up").unwrap());
+        let first = db.get_next_pending_job(&[]).unwrap().unwrap();
+        assert_eq!(first.id, "j2");
+
+        assert!(db.update_job_priority("j1", 10).unwrap());
+        let prioritized = db.get_next_pending_job(&[]).unwrap().unwrap();
+        assert_eq!(prioritized.id, "j1");
+    }
+
+    #[test]
+    fn skip_and_retry_queue_job() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        db.enqueue_job(&make_test_job("j1", r"\\NAS\Filme\x.mkv", QueueStatus::Pending))
+            .unwrap();
+
+        assert!(db.skip_queue_job("j1").unwrap());
+        assert!(db.get_next_pending_job(&[]).unwrap().is_none());
+        assert!(db.list_queue_jobs().unwrap().is_empty());
+        assert_eq!(db.list_skip_entries().unwrap().len(), 1);
+        assert_eq!(db.list_history(10).unwrap().len(), 1);
+
+        db.enqueue_job(&make_test_job("j2", r"\\NAS\Filme\fail.mkv", QueueStatus::Failed))
+            .unwrap();
+        assert!(db.retry_queue_job("j2").unwrap());
+        assert_eq!(db.get_next_pending_job(&[]).unwrap().unwrap().id, "j2");
+    }
+
+    #[test]
+    fn complete_and_remove_queue_job_deletes_active_status_while_remove_protects_it() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        db.enqueue_job(&make_test_job("j1", r"\\NAS\Filme\a.mkv", QueueStatus::Analyzing))
+            .unwrap();
+        db.enqueue_job(&make_test_job("j2", r"\\NAS\Filme\b.mkv", QueueStatus::CopyingBack))
+            .unwrap();
+
+        // Manuelles Entfernen über die UI schützt aktive Jobs weiterhin:
+        assert!(!db.remove_queue_job("j1").unwrap());
+        assert!(!db.remove_queue_job("j2").unwrap());
+        assert_eq!(db.list_queue_jobs().unwrap().len(), 2);
+
+        // Worker-Abschluss löscht sie zuverlässig aus queue_jobs:
+        assert!(db.complete_and_remove_queue_job("j1").unwrap());
+        assert!(db.complete_and_remove_queue_job("j2").unwrap());
+        assert!(db.list_queue_jobs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn prune_finished_and_dashboard_counts_from_history() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        db.enqueue_job(&make_test_job("j1", r"\\NAS\Filme\p.mkv", QueueStatus::Pending))
+            .unwrap();
+        db.enqueue_job(&make_test_job("j2", r"\\NAS\Filme\f.mkv", QueueStatus::Failed))
+            .unwrap();
+        db.enqueue_job(&make_test_job("j3", r"\\NAS\Filme\c.mkv", QueueStatus::Completed))
+            .unwrap();
+        db.enqueue_job(&make_test_job("j4", r"\\NAS\Filme\s.mkv", QueueStatus::Skipped))
+            .unwrap();
+        // Simulierter Alt-Geistereintrag: noch auf `analyzing`, obwohl Ergebnis bereits verbucht ist
+        db.enqueue_job(&make_test_job("j5", r"\\NAS\Filme\ghost.mkv", QueueStatus::Analyzing))
+            .unwrap();
+
+        db.record_job_history(&JobHistoryEntry {
+            id: "h-ok".to_string(),
+            source_path: r"\\NAS\Filme\c.mkv".to_string(),
+            output_path: Some(r"\\NAS\Filme\c.av1.mkv".to_string()),
+            file_name: "c.mkv".to_string(),
+            old_size_bytes: 2_000_000,
+            new_size_bytes: Some(900_000),
+            savings_bytes: 1_100_000,
+            savings_pct: Some(55.0),
+            determined_cq: Some(30),
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: Some(95.6),
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 15.0,
+            status: HistoryStatus::Replaced,
+            error_log: None,
+            finished_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        db.record_job_history(&JobHistoryEntry {
+            id: "h-skip".to_string(),
+            source_path: r"\\NAS\Filme\s.mkv".to_string(),
+            output_path: None,
+            file_name: "s.mkv".to_string(),
+            old_size_bytes: 500_000,
+            new_size_bytes: None,
+            savings_bytes: 0,
+            savings_pct: Some(-4.0),
+            determined_cq: None,
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: None,
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 4.0,
+            status: HistoryStatus::Skipped,
+            error_log: Some("Übersprungen".to_string()),
+            finished_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+        db.add_skip_entry(&SkipListEntry {
+            source_path: r"\\NAS\Filme\ghost.mkv".to_string(),
+            file_name: "ghost.mkv".to_string(),
+            file_size_bytes: 1_000_000,
+            file_mtime: None,
+            reason: SkipReason::LowSavings,
+            predicted_savings_pct: Some(-5.0),
+            details: Some("Übersprungen".to_string()),
+            created_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+
+        assert_eq!(db.prune_finished_queue_jobs().expect("Prune"), 3);
+        let remaining = db.list_queue_jobs().expect("Remaining");
+        assert_eq!(remaining.len(), 2);
+
+        let summary = db.get_dashboard_summary().expect("Summary");
+        assert_eq!(summary.pending_count, 1);
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.completed_count, 1);
+        assert_eq!(summary.skipped_count, 1);
+    }
+
+    #[test]
+    fn remove_selected_and_clear_queue_protects_active_jobs() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        db.enqueue_job(&make_test_job("j1", r"\\NAS\Filme\1.mkv", QueueStatus::Pending))
+            .unwrap();
+        db.enqueue_job(&make_test_job("j2", r"\\NAS\Filme\2.mkv", QueueStatus::Failed))
+            .unwrap();
+        db.enqueue_job(&make_test_job("j3", r"\\NAS\Filme\3.mkv", QueueStatus::Encoding))
+            .unwrap();
+
+        let removed = db
+            .remove_queue_jobs(&["j1".to_string(), "j3".to_string()])
+            .expect("Bulk-Delete");
+        assert_eq!(removed, 1);
+
+        let cleared = db.clear_queue().expect("Clear-Queue");
+        assert_eq!(cleared, 1);
+
+        let remaining = db.list_queue_jobs().expect("Liste");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "j3");
+
+        db.enqueue_job(&make_test_job("j4", r"\\NAS\Filme\4.mkv", QueueStatus::Failed))
+            .unwrap();
+        assert_eq!(db.retry_failed_jobs().unwrap(), 1);
+        assert_eq!(
+            db.get_next_pending_job(&[]).unwrap().unwrap().id,
+            "j4"
+        );
+    }
+
+    #[test]
+    fn retry_selected_jobs_and_clear_history() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        db.enqueue_job(&make_test_job("j1", r"\\NAS\Filme\1.mkv", QueueStatus::Failed))
+            .unwrap();
+        db.enqueue_job(&make_test_job("j2", r"\\NAS\Filme\2.mkv", QueueStatus::Skipped))
+            .unwrap();
+        db.enqueue_job(&make_test_job("j3", r"\\NAS\Filme\3.mkv", QueueStatus::Encoding))
+            .unwrap();
+
+        let retried = db
+            .retry_queue_jobs(&["j1".to_string(), "j2".to_string(), "j3".to_string()])
+            .expect("Bulk-Retry");
+        assert_eq!(retried, 2);
+
+        db.record_job_history(&JobHistoryEntry {
+            id: "h1".to_string(),
+            source_path: r"\\NAS\Filme\1.mkv".to_string(),
+            output_path: Some(r"\\NAS\Filme\1.av1.mkv".to_string()),
+            file_name: "1.mkv".to_string(),
+            old_size_bytes: 2_000_000,
+            new_size_bytes: Some(800_000),
+            savings_bytes: 1_200_000,
+            savings_pct: Some(60.0),
+            determined_cq: Some(30),
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: Some(95.6),
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 20.0,
+            status: HistoryStatus::DryRunSaved,
+            error_log: None,
+            finished_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+
+        assert_eq!(db.clear_history().expect("Clear-History"), 1);
+        assert!(db.list_history(50).unwrap().is_empty());
+        assert_eq!(db.get_dashboard_summary().unwrap().total_saved_bytes, 0);
+    }
+
+    #[test]
+    fn enqueue_jobs_batch_deduplicates_and_orders() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        let jobs = vec![
+            make_test_job("b1", r"\\NAS\Filme\a.mkv", QueueStatus::Pending),
+            make_test_job("b2", r"\\NAS\Filme\b.mkv", QueueStatus::Pending),
+            make_test_job("b3", r"\\NAS\Filme\a.mkv", QueueStatus::Pending), // Duplikat
+            make_test_job("b4", r"\\NAS\Filme\c.mkv", QueueStatus::Pending),
+        ];
+
+        let (enqueued, already) = db.enqueue_jobs_batch(&jobs).expect("Batch-Insert");
+        assert_eq!(enqueued, 3);
+        assert_eq!(already, 1);
+
+        let listed = db.list_queue_jobs().expect("Liste");
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].sort_order, 1);
+        assert_eq!(listed[1].sort_order, 2);
+        assert_eq!(listed[2].sort_order, 3);
+    }
+
+    #[test]
+    fn skip_list_index_and_batch_insert() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        let now = Utc::now().to_rfc3339();
+        let entries = vec![
+            SkipListEntry {
+                source_path: r"\\NAS\Filme\a.mkv".to_string(),
+                file_name: "a.mkv".to_string(),
+                file_size_bytes: 1234,
+                file_mtime: Some(500),
+                reason: SkipReason::NameCollision,
+                predicted_savings_pct: None,
+                details: None,
+                created_at: now.clone(),
+            },
+            SkipListEntry {
+                source_path: r"\\NAS\Filme\b.mkv".to_string(),
+                file_name: "b.mkv".to_string(),
+                file_size_bytes: 5678,
+                file_mtime: None,
+                reason: SkipReason::LowSavings,
+                predicted_savings_pct: Some(2.0),
+                details: Some("zu gering".to_string()),
+                created_at: now,
+            },
+        ];
+
+        assert_eq!(db.add_skip_entries_batch(&entries).unwrap(), 2);
+        let index = db.load_skip_list_index().unwrap();
+        assert_eq!(index.len(), 2);
+        assert_eq!(index.get(r"\\NAS\Filme\a.mkv"), Some(&(1234, Some(500))));
+        assert_eq!(index.get(r"\\NAS\Filme\b.mkv"), Some(&(5678, None)));
+
+        db.enqueue_job(&make_test_job("p1", r"\\NAS\Filme\p1.mkv", QueueStatus::Pending))
+            .unwrap();
+        assert_eq!(db.count_pending_jobs().unwrap(), 1);
+    }
+}

@@ -1,0 +1,421 @@
+@import "tailwindcss";
+
+:root {
+  /* Rohe Farbtokens: sachliche Windows-11-Workstation-Palette */
+  --mp-canvas-light: #f3f3f3;
+  --mp-canvas-dark: #18181b;
+  --mp-surface-light: #ffffff;
+  --mp-surface-dark: #202024;
+  --mp-surface-subtle-light: #fafafa;
+  --mp-surface-subtle-dark: #27272b;
+  --mp-surface-hover-light: #ededf0;
+  --mp-surface-hover-dark: #2e2e34;
+  --mp-border-light: #e2e2e5;
+  --mp-border-dark: #323238;
+  --mp-text-light: #18181b;
+  --mp-text-dark: #f4f4f5;
+  --mp-text-muted-light: #52525b;
+  --mp-text-muted-dark: #a1a1aa;
+
+  /* Eine dezente Akzentfarbe: Stahlblau */
+  --mp-accent-light: #245c99;
+  --mp-accent-dark: #5a9ad6;
+  --mp-accent-fg-light: #ffffff;
+  --mp-accent-fg-dark: #0f172a;
+  --mp-accent-soft-light: #e8f0f8;
+  --mp-accent-soft-dark: #1e2d3d;
+
+  /* Klare Statusfarben */
+  --mp-status-ok-light: #15803d;
+  --mp-status-ok-dark: #4ade80;
+  --mp-status-ok-bg-light: #ecfdf5;
+  --mp-status-ok-bg-dark: #142a1e;
+
+  --mp-status-warn-light: #b45309;
+  --mp-status-warn-dark: #fbbf24;
+  --mp-status-warn-bg-light: #fffbeb;
+  --mp-status-warn-bg-dark: #2b2112;
+
+  --mp-status-err-light: #b91c1c;
+  --mp-status-err-dark: #f87171;
+  --mp-status-err-bg-light: #fef2f2;
+  --mp-status-err-bg-dark: #2d1719;
+
+  --mp-scroll-track-light: #ececee;
+  --mp-scroll-track-dark: #1e1e22;
+  --mp-scroll-thumb-light: #a1a1aa;
+  --mp-scroll-thumb-dark: #52525b;
+
+  /* Standard (Light + Fallback für ältere WebViews ohne light-dark()) */
+  --mp-canvas: var(--mp-canvas-light);
+  --mp-surface: var(--mp-surface-light);
+  --mp-surface-subtle: var(--mp-surface-subtle-light);
+  --mp-surface-hover: var(--mp-surface-hover-light);
+  --mp-border: var(--mp-border-light);
+  --mp-text: var(--mp-text-light);
+  --mp-text-muted: var(--mp-text-muted-light);
+  --mp-accent: var(--mp-accent-light);
+  --mp-accent-fg: var(--mp-accent-fg-light);
+  --mp-accent-soft: var(--mp-accent-soft-light);
+  --mp-status-ok: var(--mp-status-ok-light);
+  --mp-status-ok-bg: var(--mp-status-ok-bg-light);
+  --mp-status-warn: var(--mp-status-warn-light);
+  --mp-status-warn-bg: var(--mp-status-warn-bg-light);
+  --mp-status-err: var(--mp-status-err-light);
+  --mp-status-err-bg: var(--mp-status-err-bg-light);
+  --mp-scroll-track: var(--mp-scroll-track-light);
+  --mp-scroll-thumb: var(--mp-scroll-thumb-light);
+
+  color-scheme: light dark;
+  accent-color: var(--mp-accent);
+  scrollbar-color: var(--mp-scroll-thumb) var(--mp-scroll-track);
+  font-family: "Segoe UI Variable", "Segoe UI", system-ui, -apple-system, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --mp-canvas: var(--mp-canvas-dark);
+    --mp-surface: var(--mp-surface-dark);
+    --mp-surface-subtle: var(--mp-surface-subtle-dark);
+    --mp-surface-hover: var(--mp-surface-hover-dark);
+    --mp-border: var(--mp-border-dark);
+    --mp-text: var(--mp-text-dark);
+    --mp-text-muted: var(--mp-text-muted-dark);
+    --mp-accent: var(--mp-accent-dark);
+    --mp-accent-fg: var(--mp-accent-fg-dark);
+    --mp-accent-soft: var(--mp-accent-soft-dark);
+    --mp-status-ok: var(--mp-status-ok-dark);
+    --mp-status-ok-bg: var(--mp-status-ok-bg-dark);
+    --mp-status-warn: var(--mp-status-warn-dark);
+    --mp-status-warn-bg: var(--mp-status-warn-bg-dark);
+    --mp-status-err: var(--mp-status-err-dark);
+    --mp-status-err-bg: var(--mp-status-err-bg-dark);
+    --mp-scroll-track: var(--mp-scroll-track-dark);
+    --mp-scroll-thumb: var(--mp-scroll-thumb-dark);
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  :root {
+    --mp-canvas: light-dark(var(--mp-canvas-light), var(--mp-canvas-dark));
+    --mp-surface: light-dark(var(--mp-surface-light), var(--mp-surface-dark));
+    --mp-surface-subtle: light-dark(
+      var(--mp-surface-subtle-light),
+      var(--mp-surface-subtle-dark)
+    );
+    --mp-surface-hover: light-dark(
+      var(--mp-surface-hover-light),
+      var(--mp-surface-hover-dark)
+    );
+    --mp-border: light-dark(var(--mp-border-light), var(--mp-border-dark));
+    --mp-text: light-dark(var(--mp-text-light), var(--mp-text-dark));
+    --mp-text-muted: light-dark(var(--mp-text-muted-light), var(--mp-text-muted-dark));
+    --mp-accent: light-dark(var(--mp-accent-light), var(--mp-accent-dark));
+    --mp-accent-fg: light-dark(var(--mp-accent-fg-light), var(--mp-accent-fg-dark));
+    --mp-accent-soft: light-dark(var(--mp-accent-soft-light), var(--mp-accent-soft-dark));
+    --mp-status-ok: light-dark(var(--mp-status-ok-light), var(--mp-status-ok-dark));
+    --mp-status-ok-bg: light-dark(
+      var(--mp-status-ok-bg-light),
+      var(--mp-status-ok-bg-dark)
+    );
+    --mp-status-warn: light-dark(var(--mp-status-warn-light), var(--mp-status-warn-dark));
+    --mp-status-warn-bg: light-dark(
+      var(--mp-status-warn-bg-light),
+      var(--mp-status-warn-bg-dark)
+    );
+    --mp-status-err: light-dark(var(--mp-status-err-light), var(--mp-status-err-dark));
+    --mp-status-err-bg: light-dark(
+      var(--mp-status-err-bg-light),
+      var(--mp-status-err-bg-dark)
+    );
+    --mp-scroll-track: light-dark(
+      var(--mp-scroll-track-light),
+      var(--mp-scroll-track-dark)
+    );
+    --mp-scroll-thumb: light-dark(
+      var(--mp-scroll-thumb-light),
+      var(--mp-scroll-thumb-dark)
+    );
+  }
+}
+
+html[data-theme="light"] {
+  color-scheme: light;
+}
+
+html[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+@supports not (scrollbar-color: auto) {
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: var(--mp-scroll-thumb);
+  }
+
+  *::-webkit-scrollbar-track {
+    background: var(--mp-scroll-track);
+  }
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background-color: var(--mp-canvas);
+  color: var(--mp-text);
+  font-size: 13px;
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Gemeinsame Workstation-Form- & Button-Klassen */
+.mp-input {
+  width: 100%;
+  border-radius: 4px;
+  border: 1px solid var(--mp-border);
+  background-color: var(--mp-surface-subtle);
+  color: var(--mp-text);
+  padding: 5px 8px;
+  font-size: 12px;
+  outline: none;
+}
+
+.mp-input:focus {
+  border-color: var(--mp-accent);
+}
+
+.mp-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 4px;
+  border: 1px solid var(--mp-border);
+  background-color: var(--mp-surface-subtle);
+  color: var(--mp-text);
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mp-btn:hover:not(:disabled) {
+  background-color: var(--mp-surface-hover);
+}
+
+.mp-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.mp-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background-color: var(--mp-accent);
+  color: var(--mp-accent-fg);
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mp-btn-primary:hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.mp-btn-primary:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.mp-btn-danger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 4px;
+  border: 1px solid var(--mp-border);
+  background-color: var(--mp-status-err-bg);
+  color: var(--mp-status-err);
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mp-btn-danger:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.mp-btn-danger:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.mp-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  padding: 4px;
+  color: var(--mp-text-muted);
+  cursor: pointer;
+}
+
+.mp-icon-btn:hover:not(:disabled) {
+  background-color: var(--mp-surface-hover);
+  color: var(--mp-text);
+}
+
+.mp-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* Sortierbare Tabellen-Köpfe nach Barrierefreiheits-Standard */
+th:has(> button.mp-th-sort-btn) {
+  padding: 0;
+}
+
+button.mp-th-sort-btn {
+  display: inline-flex;
+  width: 100%;
+  min-height: 28px;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  text-align: left;
+}
+
+button.mp-th-sort-btn:hover {
+  color: var(--mp-text);
+}
+
+button.mp-th-sort-btn:focus-visible {
+  outline: 2px solid var(--mp-accent);
+  outline-offset: -2px;
+}
+
+th[aria-sort] > button.mp-th-sort-btn {
+  color: var(--mp-text);
+}
+
+/* Native <dialog> Modals */
+dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--mp-border);
+  border-radius: 6px;
+  background-color: var(--mp-surface);
+  color: var(--mp-text);
+  max-width: min(620px, calc(100vw - 32px));
+  width: 100%;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgba(0, 0, 0, 0.45);
+}
+
+@keyframes mp-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.mp-progress-indeterminate {
+  width: 35%;
+  animation: mp-indeterminate 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mp-progress-indeterminate {
+    width: 100%;
+    animation: none;
+    opacity: 0.65;
+  }
+}
+
+/* Barrierefreie Toggletips / Tooltips */
+.mp-helptip-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--mp-text-muted);
+  cursor: pointer;
+}
+
+.mp-helptip-btn:hover,
+.mp-helptip-btn:is(:interest-source, .interest-source) {
+  background-color: var(--mp-surface-hover);
+  color: var(--mp-accent);
+}
+
+.mp-helptip-btn:focus-visible {
+  outline: 2px solid var(--mp-accent);
+  outline-offset: 1px;
+  color: var(--mp-accent);
+}
+
+[interestfor] {
+  --interest-delay-start: 0.15s;
+  interest-delay-start: var(--interest-delay-start);
+  --interest-delay-end: 0.1s;
+  interest-delay-end: var(--interest-delay-end);
+}
+
+form:has([interestfor]:is(:interest-source, .interest-source)) [interestfor] {
+  --interest-delay-start: 0s;
+}
+
+.mp-tooltip[popover] {
+  max-width: 280px;
+  border: 1px solid var(--mp-border);
+  border-radius: 5px;
+  background-color: var(--mp-surface);
+  color: var(--mp-text);
+  padding: 8px 10px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.2);
+}
+
+@supports (position-area: block-start) {
+  .mp-tooltip[popover] {
+    inset: auto;
+    margin: 0 0 6px 0;
+    position-area: block-start span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}

@@ -1,0 +1,182 @@
+use crate::models::{AppSettings, EncoderProfile};
+
+/// Auflösungs-Klasse für den VRAM-Schutz im Scheduler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionTier {
+    Uhd4k,
+    HdOrSmaller,
+}
+
+impl ResolutionTier {
+    pub fn from_dimensions(width: Option<i32>, height: Option<i32>) -> Self {
+        match (width, height) {
+            (Some(w), _) if w >= 3840 => Self::Uhd4k,
+            (_, Some(h)) if h >= 2160 => Self::Uhd4k,
+            _ => Self::HdOrSmaller,
+        }
+    }
+}
+
+/// Kompakter Steckbrief eines aktuell laufenden Workers für die Dispatch-Entscheidung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveWorkerSummary {
+    pub tier: ResolutionTier,
+}
+
+/// VRAM-Sicherheitsreserve (1,5 GiB), die frei bleiben muss, bevor ein weiterer Worker startet.
+pub const VRAM_SAFETY_HEADROOM_BYTES: u64 = 1_536 * 1024 * 1024;
+
+/// Geschätzter VRAM-Bedarf pro Encode-Worker je nach Auflösung und Encoder-Profil.
+pub fn estimated_vram_bytes(tier: ResolutionTier, profile: EncoderProfile) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    match (tier, profile) {
+        (ResolutionTier::Uhd4k, EncoderProfile::Uhq) => 5_500 * MIB,
+        (ResolutionTier::Uhd4k, EncoderProfile::Hq) => 4_000 * MIB,
+        (ResolutionTier::HdOrSmaller, EncoderProfile::Uhq) => 2_500 * MIB,
+        (ResolutionTier::HdOrSmaller, EncoderProfile::Hq) => 1_800 * MIB,
+    }
+}
+
+/// Entscheidet, ob ein neuer Job der Klasse `next_tier` neben `active` gestartet werden darf.
+///
+/// Regeln:
+/// - Bei 4K-Material (oder sobald ein 4K-Job aktiv ist) gilt `max_workers_4k` (Standard: 2).
+/// - Bei <= 1080p gilt `max_workers_hd` (Standard: 3–4).
+/// - Läuft noch kein Worker, darf der erste Job immer starten (garantierter Fortschritt).
+/// - Bei weiteren Workern wird zusätzlich der freie NVML-VRAM inkl. Sicherheitsreserve geprüft.
+pub fn can_dispatch_job(
+    next_tier: ResolutionTier,
+    active: &[ActiveWorkerSummary],
+    free_vram_bytes: Option<u64>,
+    settings: &AppSettings,
+) -> bool {
+    let any_4k_active = active.iter().any(|w| w.tier == ResolutionTier::Uhd4k);
+    let max_slots = if next_tier == ResolutionTier::Uhd4k || any_4k_active {
+        usize::from(settings.max_workers_4k.max(1))
+    } else {
+        usize::from(settings.max_workers_hd.max(1))
+    };
+
+    if active.len() >= max_slots {
+        return false;
+    }
+
+    if active.is_empty() {
+        return true;
+    }
+
+    if let Some(free) = free_vram_bytes {
+        let needed =
+            estimated_vram_bytes(next_tier, settings.encoder_profile) + VRAM_SAFETY_HEADROOM_BYTES;
+        if free < needed {
+            return false;
+        }
+    }
+
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn enforces_4k_worker_cap() {
+        let settings = AppSettings::default(); // max_workers_4k = 2
+        let active = vec![
+            ActiveWorkerSummary {
+                tier: ResolutionTier::Uhd4k,
+            },
+            ActiveWorkerSummary {
+                tier: ResolutionTier::Uhd4k,
+            },
+        ];
+
+        assert!(!can_dispatch_job(
+            ResolutionTier::Uhd4k,
+            &active,
+            Some(12 * GIB),
+            &settings
+        ));
+    }
+
+    #[test]
+    fn enforces_hd_worker_cap() {
+        let settings = AppSettings::default(); // max_workers_hd = 4
+        let active_three = vec![
+            ActiveWorkerSummary {
+                tier: ResolutionTier::HdOrSmaller,
+            };
+            3
+        ];
+        assert!(can_dispatch_job(
+            ResolutionTier::HdOrSmaller,
+            &active_three,
+            Some(10 * GIB),
+            &settings
+        ));
+
+        let active_four = vec![
+            ActiveWorkerSummary {
+                tier: ResolutionTier::HdOrSmaller,
+            };
+            4
+        ];
+        assert!(!can_dispatch_job(
+            ResolutionTier::HdOrSmaller,
+            &active_four,
+            Some(10 * GIB),
+            &settings
+        ));
+    }
+
+    #[test]
+    fn protects_active_4k_from_hd_oversubscription() {
+        let settings = AppSettings::default(); // max_workers_4k = 2
+        let active = vec![
+            ActiveWorkerSummary {
+                tier: ResolutionTier::Uhd4k,
+            },
+            ActiveWorkerSummary {
+                tier: ResolutionTier::HdOrSmaller,
+            },
+        ];
+        assert!(!can_dispatch_job(
+            ResolutionTier::HdOrSmaller,
+            &active,
+            Some(12 * GIB),
+            &settings
+        ));
+    }
+
+    #[test]
+    fn enforces_vram_headroom_guard() {
+        let settings = AppSettings::default();
+        // Erster Worker darf immer starten
+        assert!(can_dispatch_job(
+            ResolutionTier::Uhd4k,
+            &[],
+            Some(2 * GIB),
+            &settings
+        ));
+
+        // Zweiter 4K-UHQ-Worker braucht ~5.5 GiB + 1.5 GiB Reserve = ~7.0 GiB
+        let one_active = vec![ActiveWorkerSummary {
+            tier: ResolutionTier::Uhd4k,
+        }];
+        assert!(!can_dispatch_job(
+            ResolutionTier::Uhd4k,
+            &one_active,
+            Some(5 * GIB),
+            &settings
+        ));
+        assert!(can_dispatch_job(
+            ResolutionTier::Uhd4k,
+            &one_active,
+            Some(8 * GIB),
+            &settings
+        ));
+    }
+}

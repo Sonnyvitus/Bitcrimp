@@ -1,0 +1,738 @@
+//! Medien-Engine (Phase 2): Scanner, Analyse, Staging, Encoding und Safe-Replace.
+
+pub mod ab_av1;
+pub mod ffprobe;
+pub mod idet;
+pub mod nas_lock;
+pub mod safe_replace;
+pub mod scanner;
+pub mod staging;
+pub mod tools;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use chrono::Utc;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use crate::db::Database;
+use crate::error::AppError;
+use crate::media::ab_av1::CrfSearchOutcome;
+use crate::media::nas_lock::NasIoLock;
+use crate::media::staging::StagingManager;
+use crate::models::{
+    AppLanguage, AppSettings, HistoryStatus, JobHistoryEntry, QualityMetric, QueueJob, QueueStatus,
+    SkipListEntry, SkipReason, StagingLocation,
+};
+
+/// Live-Fortschrittsupdate eines Workers während der Pipeline.
+#[derive(Debug, Clone)]
+pub struct WorkerProgressUpdate {
+    pub step: QueueStatus,
+    pub progress_pct: f64,
+    pub stage_progress_pct: Option<f64>,
+    pub stage_detail: Option<String>,
+    pub staging_location: Option<StagingLocation>,
+    pub determined_cq: Option<i32>,
+    pub fps: Option<f64>,
+    pub eta_secs: Option<i64>,
+}
+
+/// Ergebnis einer vollständigen Einzelvideo-Verarbeitung.
+#[derive(Debug, Clone)]
+pub enum JobProcessResult {
+    Completed {
+        final_path: String,
+        savings_bytes: i64,
+        savings_pct: f64,
+        cq: i32,
+        quality_score: Option<f64>,
+    },
+    SkippedLowSavings {
+        predicted_savings_pct: Option<f64>,
+        reason: String,
+    },
+}
+
+fn format_decimal(value: f64, decimals: usize, language: AppLanguage) -> String {
+    let raw = format!("{value:.decimals$}");
+    match language {
+        AppLanguage::De => raw.replace('.', ","),
+        AppLanguage::En => raw,
+    }
+}
+
+fn format_percent(value: f64, language: AppLanguage) -> String {
+    if (value - value.round()).abs() < 0.05 {
+        format!("{:.0}", value.round())
+    } else {
+        format_decimal(value, 1, language)
+    }
+}
+
+/// Erzeugt eine sofort verständliche Begründung in der gewählten Sprache (`de`/`en`), warum ein
+/// Video nach der Stichproben-Analyse zum Schutz des Originals übersprungen wird (kein Fehler).
+pub fn format_insufficient_savings_reason(
+    settings: &AppSettings,
+    predicted_savings_pct: Option<f64>,
+) -> String {
+    let (metric_label, metric_target) = match settings.quality_metric {
+        QualityMetric::Vmaf => ("VMAF", format_decimal(settings.vmaf_target, 1, settings.language)),
+        QualityMetric::Xpsnr => ("XPSNR", format_decimal(settings.xpsnr_target, 1, settings.language)),
+    };
+    let min_savings = format_percent(settings.min_savings_percent.max(0.0), settings.language);
+
+    match settings.language {
+        AppLanguage::De => match predicted_savings_pct {
+            Some(pct) if pct < 0.0 => {
+                let growth = format_decimal(pct.abs(), 1, AppLanguage::De);
+                format!(
+                    "Kein Fehler – Video wurde zum Schutz übersprungen: Um dein Qualitätsziel ({metric_label} {metric_target}) zu halten, wäre die neue Datei ca. {growth} % größer als das Original. Original bleibt unverändert."
+                )
+            }
+            Some(pct) => {
+                let savings = format_decimal(pct, 1, AppLanguage::De);
+                format!(
+                    "Kein Fehler – Video wurde zum Schutz übersprungen: Um dein Qualitätsziel ({metric_label} {metric_target}) zu halten, wären nur ca. {savings} % Platzersparnis möglich (Minimum: {min_savings} %). Original bleibt unverändert."
+                )
+            }
+            None => format!(
+                "Kein Fehler – Video wurde zum Schutz übersprungen: Dein Qualitätsziel ({metric_label} {metric_target}) ließ sich nicht mit mindestens {min_savings} % Platzersparnis erreichen. Original bleibt unverändert."
+            ),
+        },
+        AppLanguage::En => match predicted_savings_pct {
+            Some(pct) if pct < 0.0 => {
+                let growth = format_decimal(pct.abs(), 1, AppLanguage::En);
+                format!(
+                    "Not an error – video skipped to protect the original: To meet your quality target ({metric_label} {metric_target}), the encoded file would be approx. {growth}% larger than the original. Original remains untouched."
+                )
+            }
+            Some(pct) => {
+                let savings = format_decimal(pct, 1, AppLanguage::En);
+                format!(
+                    "Not an error – video skipped to protect the original: To meet your quality target ({metric_label} {metric_target}), only approx. {savings}% savings would be possible (minimum: {min_savings}%). Original remains untouched."
+                )
+            }
+            None => format!(
+                "Not an error – video skipped to protect the original: Your quality target ({metric_label} {metric_target}) could not be reached with at least {min_savings}% space savings. Original remains untouched."
+            ),
+        },
+    }
+}
+
+fn format_bytes_compact(bytes: u64, language: AppLanguage) -> String {
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{} GB", format_decimal(b / GIB, 2, language))
+    } else {
+        let mb = (b / MIB).round() as u64;
+        format!("{mb} MB")
+    }
+}
+
+fn estimate_transfer_eta_secs(copied: u64, total: u64, elapsed_secs: f64) -> Option<i64> {
+    if copied > 0 && total > copied && elapsed_secs >= 1.0 {
+        let rate = copied as f64 / elapsed_secs;
+        if rate > 0.0 {
+            return Some((((total - copied) as f64) / rate).round() as i64);
+        }
+    }
+    None
+}
+
+fn format_copy_detail(copied: u64, total: u64, language: AppLanguage) -> String {
+    let pct = if total > 0 {
+        ((copied as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let copied_str = format_bytes_compact(copied, language);
+    let total_str = format_bytes_compact(total, language);
+    match language {
+        AppLanguage::De => format!("{copied_str} / {total_str} ({:.0} %)", pct),
+        AppLanguage::En => format!("{copied_str} / {total_str} ({:.0}%)", pct),
+    }
+}
+
+fn format_crf_search_detail(
+    progress: &ab_av1::CrfSearchProgress,
+    settings: &AppSettings,
+) -> String {
+    let sample_num = if progress.latest_sample.is_some() {
+        progress.completed_samples.max(1)
+    } else {
+        progress.completed_samples + 1
+    };
+
+    if let Some(sample) = progress.latest_sample.as_ref() {
+        let cq = sample.crf.round() as i32;
+        let metric_info = match (settings.quality_metric, sample.vmaf, sample.xpsnr) {
+            (QualityMetric::Vmaf, Some(v), _) => {
+                format!("VMAF {}", format_decimal(v, 1, settings.language))
+            }
+            (QualityMetric::Xpsnr, _, Some(x)) => {
+                format!("XPSNR {}", format_decimal(x, 1, settings.language))
+            }
+            _ => settings.quality_metric.as_str().to_uppercase(),
+        };
+        let savings_pct = (100.0 - sample.predicted_encode_percent).clamp(-200.0, 100.0);
+        let savings_text = if savings_pct < 0.0 {
+            match settings.language {
+                AppLanguage::De => {
+                    format!("+{} % größer", format_decimal(savings_pct.abs(), 1, AppLanguage::De))
+                }
+                AppLanguage::En => {
+                    format!("+{}% larger", format_decimal(savings_pct.abs(), 1, AppLanguage::En))
+                }
+            }
+        } else {
+            match settings.language {
+                AppLanguage::De => {
+                    format!("ca. {} % Ersparnis", format_decimal(savings_pct, 0, AppLanguage::De))
+                }
+                AppLanguage::En => {
+                    format!("~{}% saved", format_decimal(savings_pct, 0, AppLanguage::En))
+                }
+            }
+        };
+
+        return match settings.language {
+            AppLanguage::De => format!(
+                "Stichprobe #{sample_num} · CQ {cq} · {metric_info} · {savings_text}"
+            ),
+            AppLanguage::En => format!(
+                "Sample #{sample_num} · CQ {cq} · {metric_info} · {savings_text}"
+            ),
+        };
+    }
+
+    match (settings.language, progress.sample_pct) {
+        (AppLanguage::De, Some(pct)) => {
+            format!("Stichprobe #{sample_num} läuft ({:.0} %)...", pct.clamp(0.0, 100.0))
+        }
+        (AppLanguage::De, None) => format!("Starte Stichprobe #{sample_num}..."),
+        (AppLanguage::En, Some(pct)) => {
+            format!("Sample #{sample_num} running ({:.0}%)...", pct.clamp(0.0, 100.0))
+        }
+        (AppLanguage::En, None) => format!("Starting sample #{sample_num}..."),
+    }
+}
+
+fn ensure_not_cancelled(cancel_rx: &watch::Receiver<bool>) -> Result<(), AppError> {
+    if *cancel_rx.borrow() {
+        Err(AppError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+/// Führt die vollständige Pipeline für einen einzelnen `QueueJob` abbrechbar und mit Live-Updates aus.
+#[allow(clippy::too_many_arguments)]
+pub async fn process_single_job_with_control<F>(
+    job: &QueueJob,
+    db: &Database,
+    nas_lock: &NasIoLock,
+    staging: &Arc<StagingManager>,
+    settings: &AppSettings,
+    precomputed_probe: Option<ffprobe::ProbeResult>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    on_update: F,
+) -> Result<JobProcessResult, AppError>
+where
+    F: Fn(WorkerProgressUpdate) + Send + Sync + Clone + 'static,
+{
+    ensure_not_cancelled(cancel_rx)?;
+
+    let started = Instant::now();
+    let tools = tools::resolve_tools(settings)?;
+    let source_path = Path::new(&job.source_path);
+
+    if !source_path.exists() {
+        return Err(AppError::NotFound(format!(
+            "Quelldatei '{}' nicht gefunden",
+            source_path.display()
+        )));
+    }
+
+    let lang = settings.language;
+
+    // Basis-Probe sicherstellen, falls der Job noch nicht Just-in-Time geprüft wurde.
+    let probe = match precomputed_probe {
+        Some(p) => p,
+        None => {
+            on_update(WorkerProgressUpdate {
+                step: QueueStatus::Staging,
+                progress_pct: 1.0,
+                stage_progress_pct: Some(0.0),
+                stage_detail: Some(match lang {
+                    AppLanguage::De => "Lese Video-Metadaten (ffprobe)...".to_string(),
+                    AppLanguage::En => "Reading video metadata (ffprobe)...".to_string(),
+                }),
+                staging_location: None,
+                determined_cq: None,
+                fps: None,
+                eta_secs: None,
+            });
+            let _guard = nas_lock.acquire().await;
+            ffprobe::probe_file(&tools.ffprobe, source_path).await?
+        }
+    };
+    ensure_not_cancelled(cancel_rx)?;
+
+    // 1. Datei holen: RAM-Disk- / SSD-Platz reservieren & Datei vom NAS vorladen (0% -> 15%)
+    let estimated_out = (probe.file_size_bytes as f64 * 0.75) as u64;
+    let lease = staging.allocate_job_dir(&job.id, probe.file_size_bytes, estimated_out, settings)?;
+    let staging_loc = lease.location();
+
+    db.update_job_status(
+        &job.id,
+        QueueStatus::Staging,
+        2.0,
+        Some(staging_loc),
+        None,
+    )?;
+    on_update(WorkerProgressUpdate {
+        step: QueueStatus::Staging,
+        progress_pct: 2.0,
+        stage_progress_pct: Some(0.0),
+        stage_detail: Some(match lang {
+            AppLanguage::De => "Warte auf NAS-Lesezugriff...".to_string(),
+            AppLanguage::En => "Waiting for NAS read lock...".to_string(),
+        }),
+        staging_location: Some(staging_loc),
+        determined_cq: None,
+        fps: None,
+        eta_secs: None,
+    });
+
+    let staged_input = lease.staged_input_path(&job.file_name);
+    let stage_started = Instant::now();
+    let on_stage_progress = on_update.clone();
+    nas_lock
+        .copy_from_nas_with_progress(
+            source_path.to_path_buf(),
+            staged_input.clone(),
+            move |copied, total| {
+                let stage_pct = if total > 0 {
+                    ((copied as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let eta_secs =
+                    estimate_transfer_eta_secs(copied, total, stage_started.elapsed().as_secs_f64());
+                on_stage_progress(WorkerProgressUpdate {
+                    step: QueueStatus::Staging,
+                    progress_pct: 2.0 + stage_pct * 0.13,
+                    stage_progress_pct: Some(stage_pct),
+                    stage_detail: Some(format_copy_detail(copied, total, lang)),
+                    staging_location: Some(staging_loc),
+                    determined_cq: None,
+                    fps: None,
+                    eta_secs,
+                });
+            },
+        )
+        .await?;
+    ensure_not_cancelled(cancel_rx)?;
+
+    // 2. Analyse: Halbbild-Check (lokal) & individuelle CQ-Stichproben via ab-av1 (15% -> 38%)
+    db.update_job_status(&job.id, QueueStatus::Analyzing, 16.0, None, None)?;
+    on_update(WorkerProgressUpdate {
+        step: QueueStatus::Analyzing,
+        progress_pct: 16.0,
+        stage_progress_pct: Some(4.0),
+        stage_detail: Some(match lang {
+            AppLanguage::De => "Halbbild-Prüfung (idet) läuft...".to_string(),
+            AppLanguage::En => "Running interlace detection (idet)...".to_string(),
+        }),
+        staging_location: Some(staging_loc),
+        determined_cq: None,
+        fps: None,
+        eta_secs: None,
+    });
+
+    let idet_res = idet::detect_interlacing(
+        &tools.ffmpeg,
+        &staged_input,
+        probe.width,
+        probe.height,
+        probe.duration_secs,
+    )
+    .await?;
+    ensure_not_cancelled(cancel_rx)?;
+
+    db.update_job_probe(
+        &job.id,
+        probe.width,
+        probe.height,
+        &probe.video_codec,
+        probe.bitrate,
+        probe.duration_secs,
+        probe.fps,
+        Some(idet_res.interlaced),
+    )?;
+
+    on_update(WorkerProgressUpdate {
+        step: QueueStatus::Analyzing,
+        progress_pct: 18.0,
+        stage_progress_pct: Some(10.0),
+        stage_detail: Some(match lang {
+            AppLanguage::De => "Starte Stichproben-Suche (ab-av1)...".to_string(),
+            AppLanguage::En => "Starting sample search (ab-av1)...".to_string(),
+        }),
+        staging_location: Some(staging_loc),
+        determined_cq: None,
+        fps: None,
+        eta_secs: None,
+    });
+
+    let sample_dir = lease.ab_av1_temp_dir();
+    std::fs::create_dir_all(&sample_dir)?;
+
+    let on_analyze_progress = on_update.clone();
+    let settings_for_analyze = settings.clone();
+    let analyze_started = Instant::now();
+    let search = ab_av1::run_crf_search_cancellable_with_progress(
+        &tools.ab_av1,
+        &staged_input,
+        &sample_dir,
+        settings,
+        idet_res.interlaced,
+        Some(&probe),
+        cancel_rx,
+        move |prog| {
+            let search_pct =
+                ab_av1::estimate_crf_search_progress_pct(prog.completed_samples, prog.sample_pct);
+            let stage_pct = (10.0 + search_pct * 0.90).clamp(10.0, 98.0);
+            let overall_pct = 18.0 + (stage_pct * 0.20);
+            let analyze_elapsed = analyze_started.elapsed().as_secs_f64();
+            let eta_secs = if search_pct >= 5.0 && analyze_elapsed >= 3.0 {
+                ab_av1::estimate_eta_secs(Some(search_pct), analyze_elapsed, None, None, 0.0)
+            } else {
+                None
+            };
+            on_analyze_progress(WorkerProgressUpdate {
+                step: QueueStatus::Analyzing,
+                progress_pct: overall_pct,
+                stage_progress_pct: Some(stage_pct),
+                stage_detail: Some(format_crf_search_detail(&prog, &settings_for_analyze)),
+                staging_location: Some(staging_loc),
+                determined_cq: prog.latest_sample.as_ref().map(|s| s.crf.round() as i32),
+                fps: prog.fps,
+                eta_secs,
+            });
+        },
+    )
+    .await?;
+
+    let best = match search {
+        CrfSearchOutcome::Found(found) => found,
+        CrfSearchOutcome::InsufficientSavings {
+            predicted_savings_pct,
+            ..
+        } => {
+            lease.remove_staged_input(&staged_input);
+            let _ = lease.cleanup();
+
+            let reason_message = format_insufficient_savings_reason(settings, predicted_savings_pct);
+            let now = Utc::now().to_rfc3339();
+            db.add_skip_entry(&SkipListEntry {
+                source_path: job.source_path.clone(),
+                file_name: job.file_name.clone(),
+                file_size_bytes: probe.file_size_bytes as i64,
+                file_mtime: None,
+                reason: SkipReason::LowSavings,
+                predicted_savings_pct,
+                details: Some(reason_message.clone()),
+                created_at: now.clone(),
+            })?;
+            db.record_job_history(&JobHistoryEntry {
+                id: Uuid::new_v4().to_string(),
+                source_path: job.source_path.clone(),
+                output_path: None,
+                file_name: job.file_name.clone(),
+                old_size_bytes: probe.file_size_bytes as i64,
+                new_size_bytes: None,
+                savings_bytes: 0,
+                savings_pct: predicted_savings_pct,
+                determined_cq: None,
+                quality_metric: Some(settings.quality_metric.as_str().to_string()),
+                quality_score: None,
+                encoder_profile: Some(settings.encoder_profile.as_str().to_string()),
+                duration_secs: started.elapsed().as_secs_f64(),
+                status: HistoryStatus::Skipped,
+                error_log: Some(reason_message.clone()),
+                finished_at: now,
+            })?;
+            let _ = db.complete_and_remove_queue_job(&job.id)?;
+
+            return Ok(JobProcessResult::SkippedLowSavings {
+                predicted_savings_pct,
+                reason: reason_message,
+            });
+        }
+    };
+
+    let cq_rounded = best.best.crf.round() as i32;
+    let quality_score = best.best.vmaf.or(best.best.xpsnr);
+    db.update_job_analysis(
+        &job.id,
+        cq_rounded,
+        quality_score,
+        Some(best.predicted_savings_pct),
+    )?;
+
+    // 3. Finales Encoding (38% -> 86%)
+    let encode_detail = match lang {
+        AppLanguage::De => format!("AV1 10-Bit Encode (CQ {cq_rounded})"),
+        AppLanguage::En => format!("AV1 10-bit Encode (CQ {cq_rounded})"),
+    };
+    let initial_eta = (best.best.predicted_encode_seconds > 0.5)
+        .then(|| best.best.predicted_encode_seconds.round() as i64);
+    db.update_job_status(&job.id, QueueStatus::Encoding, 38.0, None, None)?;
+    on_update(WorkerProgressUpdate {
+        step: QueueStatus::Encoding,
+        progress_pct: 38.0,
+        stage_progress_pct: Some(0.0),
+        stage_detail: Some(encode_detail.clone()),
+        staging_location: Some(staging_loc),
+        determined_cq: Some(cq_rounded),
+        fps: None,
+        eta_secs: initial_eta,
+    });
+
+    let stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output");
+    let staged_output = lease.staged_output_path(stem);
+
+    let encode_started = Instant::now();
+    let video_fps = probe.fps;
+    let total_duration = probe.duration_secs;
+    let on_encode_progress = on_update.clone();
+    ab_av1::run_encode_cancellable(
+        &tools.ab_av1,
+        &staged_input,
+        &staged_output,
+        best.best.crf,
+        probe.duration_secs,
+        settings,
+        idet_res.interlaced,
+        Some(&probe),
+        cancel_rx,
+        move |prog| {
+            let stage_pct = prog.progress_pct.map(|p| p.clamp(0.0, 100.0));
+            let mapped_pct = stage_pct.map(|p| 38.0 + (p * 0.48)).unwrap_or(42.0);
+            let eta_secs = prog
+                .eta_secs
+                .or_else(|| {
+                    ab_av1::estimate_eta_secs(
+                        stage_pct,
+                        encode_started.elapsed().as_secs_f64(),
+                        prog.fps,
+                        video_fps,
+                        total_duration,
+                    )
+                })
+                .or(initial_eta);
+            on_encode_progress(WorkerProgressUpdate {
+                step: QueueStatus::Encoding,
+                progress_pct: mapped_pct,
+                stage_progress_pct: stage_pct,
+                stage_detail: Some(encode_detail.clone()),
+                staging_location: Some(staging_loc),
+                determined_cq: Some(cq_rounded),
+                fps: prog.fps,
+                eta_secs,
+            });
+        },
+    )
+    .await?;
+
+    // Lokale Quellkopie sofort nach abgeschlossenem Encode entfernen
+    lease.remove_staged_input(&staged_input);
+    ensure_not_cancelled(cancel_rx)?;
+
+    // 4. Verifizierung (Laufzeit & Größenschutz, 86% -> 91%)
+    db.update_job_status(&job.id, QueueStatus::Verifying, 86.0, None, None)?;
+    on_update(WorkerProgressUpdate {
+        step: QueueStatus::Verifying,
+        progress_pct: 86.0,
+        stage_progress_pct: None,
+        stage_detail: Some(match lang {
+            AppLanguage::De => "Prüfe AV1-Stream, Laufzeit & Dateigröße...".to_string(),
+            AppLanguage::En => "Verifying AV1 stream, duration & size...".to_string(),
+        }),
+        staging_location: Some(staging_loc),
+        determined_cq: Some(cq_rounded),
+        fps: None,
+        eta_secs: None,
+    });
+
+    let verify_report = safe_replace::verify_encoded_file(
+        &tools.ffprobe,
+        &probe,
+        &staged_output,
+        settings.min_savings_percent,
+    )
+    .await?;
+    ensure_not_cancelled(cancel_rx)?;
+
+    // 5. NAS-Kopie & Dry-Run / Safe-Replace (91% -> 100%)
+    db.update_job_status(&job.id, QueueStatus::CopyingBack, 91.0, None, None)?;
+    on_update(WorkerProgressUpdate {
+        step: QueueStatus::CopyingBack,
+        progress_pct: 91.0,
+        stage_progress_pct: Some(0.0),
+        stage_detail: Some(match lang {
+            AppLanguage::De => "Warte auf NAS-Schreibzugriff...".to_string(),
+            AppLanguage::En => "Waiting for NAS write lock...".to_string(),
+        }),
+        staging_location: Some(staging_loc),
+        determined_cq: Some(cq_rounded),
+        fps: None,
+        eta_secs: None,
+    });
+
+    let copy_back_started = Instant::now();
+    let on_copy_back = on_update.clone();
+    let finalized = safe_replace::finalize_output_with_progress(
+        nas_lock,
+        source_path,
+        &staged_output,
+        probe.file_size_bytes,
+        &job.id,
+        settings,
+        move |copied, total| {
+            let stage_pct = if total > 0 {
+                ((copied as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+            let eta_secs =
+                estimate_transfer_eta_secs(copied, total, copy_back_started.elapsed().as_secs_f64());
+            on_copy_back(WorkerProgressUpdate {
+                step: QueueStatus::CopyingBack,
+                progress_pct: 91.0 + stage_pct * 0.08,
+                stage_progress_pct: Some(stage_pct),
+                stage_detail: Some(format_copy_detail(copied, total, lang)),
+                staging_location: Some(staging_loc),
+                determined_cq: Some(cq_rounded),
+                fps: None,
+                eta_secs,
+            });
+        },
+    )
+    .await?;
+
+    let _ = lease.cleanup();
+
+    let elapsed = started.elapsed().as_secs_f64();
+    let final_path_str = finalized.final_path.to_string_lossy().into_owned();
+    let now = Utc::now().to_rfc3339();
+
+    db.record_job_history(&JobHistoryEntry {
+        id: Uuid::new_v4().to_string(),
+        source_path: job.source_path.clone(),
+        output_path: Some(final_path_str.clone()),
+        file_name: job.file_name.clone(),
+        old_size_bytes: probe.file_size_bytes as i64,
+        new_size_bytes: Some(verify_report.output_size_bytes as i64),
+        savings_bytes: finalized.savings_bytes,
+        savings_pct: Some(finalized.savings_pct),
+        determined_cq: Some(cq_rounded),
+        quality_metric: Some(settings.quality_metric.as_str().to_string()),
+        quality_score,
+        encoder_profile: Some(settings.encoder_profile.as_str().to_string()),
+        duration_secs: elapsed,
+        status: finalized.status,
+        error_log: None,
+        finished_at: now,
+    })?;
+    let _ = db.complete_and_remove_queue_job(&job.id)?;
+
+    Ok(JobProcessResult::Completed {
+        final_path: final_path_str,
+        savings_bytes: finalized.savings_bytes,
+        savings_pct: finalized.savings_pct,
+        cq: cq_rounded,
+        quality_score,
+    })
+}
+
+/// Bequemer Wrapper für Einzelausführung ohne externen Abbruchkanal.
+pub async fn process_single_job(
+    job: &QueueJob,
+    db: &Database,
+    nas_lock: &NasIoLock,
+    staging: &Arc<StagingManager>,
+    settings: &AppSettings,
+) -> Result<JobProcessResult, AppError> {
+    let (_tx, mut rx) = watch::channel(false);
+    process_single_job_with_control(job, db, nas_lock, staging, settings, None, &mut rx, |_| {}).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_negative_savings_as_friendly_german_protection_message() {
+        let mut settings = AppSettings::default();
+        settings.quality_metric = QualityMetric::Vmaf;
+        settings.vmaf_target = 95.5;
+        settings.min_savings_percent = 12.0;
+
+        let msg = format_insufficient_savings_reason(&settings, Some(-4.83));
+        assert!(msg.starts_with("Kein Fehler – Video wurde zum Schutz übersprungen:"));
+        assert!(msg.contains("VMAF 95,5"));
+        assert!(msg.contains("ca. 4,8 % größer als das Original"));
+    }
+
+    #[test]
+    fn formats_positive_below_minimum_savings_in_german() {
+        let mut settings = AppSettings::default();
+        settings.quality_metric = QualityMetric::Vmaf;
+        settings.vmaf_target = 95.5;
+        settings.min_savings_percent = 12.0;
+
+        let msg = format_insufficient_savings_reason(&settings, Some(3.41));
+        assert!(msg.contains("nur ca. 3,4 % Platzersparnis möglich"));
+        assert!(msg.contains("Minimum: 12 %"));
+    }
+
+    #[test]
+    fn formats_unknown_savings_with_xpsnr_target_in_german() {
+        let mut settings = AppSettings::default();
+        settings.quality_metric = QualityMetric::Xpsnr;
+        settings.xpsnr_target = 42.0;
+        settings.min_savings_percent = 15.0;
+
+        let msg = format_insufficient_savings_reason(&settings, None);
+        assert!(msg.contains("XPSNR 42,0"));
+        assert!(msg.contains("mindestens 15 % Platzersparnis"));
+    }
+
+    #[test]
+    fn formats_insufficient_savings_reason_in_english() {
+        let mut settings = AppSettings::default();
+        settings.language = AppLanguage::En;
+        settings.quality_metric = QualityMetric::Vmaf;
+        settings.vmaf_target = 95.5;
+        settings.min_savings_percent = 12.0;
+
+        let msg_neg = format_insufficient_savings_reason(&settings, Some(-4.83));
+        assert!(msg_neg.starts_with("Not an error – video skipped to protect the original:"));
+        assert!(msg_neg.contains("VMAF 95.5"));
+        assert!(msg_neg.contains("approx. 4.8% larger"));
+
+        let msg_pos = format_insufficient_savings_reason(&settings, Some(3.41));
+        assert!(msg_pos.contains("only approx. 3.4% savings"));
+        assert!(msg_pos.contains("minimum: 12%"));
+    }
+}

@@ -1,0 +1,411 @@
+use std::collections::HashMap;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::AppError;
+use crate::media::tools::silent_command;
+
+/// Ausgelesene Tonspur-Information aus `ffprobe`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioStreamInfo {
+    pub index: usize,
+    pub codec: String,
+    pub channels: Option<i32>,
+    #[serde(default)]
+    pub bitrate: Option<i64>,
+    pub language: Option<String>,
+}
+
+/// Strukturierte Mediendaten aus dem `ffprobe`-Schnellscan.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeResult {
+    pub path: String,
+    pub file_size_bytes: u64,
+    pub duration_secs: f64,
+    pub bitrate: Option<i64>,
+    pub width: i32,
+    pub height: i32,
+    pub video_codec: String,
+    pub pix_fmt: Option<String>,
+    pub fps: Option<f64>,
+    pub audio_streams: Vec<AudioStreamInfo>,
+    pub subtitle_count: usize,
+    pub is_hdr: bool,
+    #[serde(default)]
+    pub color_primaries: Option<String>,
+    #[serde(default)]
+    pub color_transfer: Option<String>,
+    #[serde(default)]
+    pub color_space: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFfprobeOutput {
+    #[serde(default)]
+    streams: Vec<RawStream>,
+    format: Option<RawFormat>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawStream {
+    index: Option<usize>,
+    codec_type: Option<String>,
+    codec_name: Option<String>,
+    width: Option<i32>,
+    height: Option<i32>,
+    pix_fmt: Option<String>,
+    avg_frame_rate: Option<String>,
+    r_frame_rate: Option<String>,
+    bit_rate: Option<String>,
+    channels: Option<i32>,
+    color_transfer: Option<String>,
+    color_primaries: Option<String>,
+    color_space: Option<String>,
+    disposition: Option<RawDisposition>,
+    #[serde(default)]
+    tags: HashMap<String, String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawDisposition {
+    attached_pic: Option<i32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawFormat {
+    duration: Option<String>,
+    bit_rate: Option<String>,
+    size: Option<String>,
+}
+
+fn normalize_color_tag(raw: Option<&str>) -> Option<String> {
+    raw.map(|v| v.trim().to_ascii_lowercase())
+        .filter(|v| !v.is_empty() && v != "unknown")
+}
+
+fn parse_fraction(raw: &str) -> Option<f64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "0/0" {
+        return None;
+    }
+    if let Some((num_s, den_s)) = trimmed.split_once('/') {
+        let num: f64 = num_s.parse().ok()?;
+        let den: f64 = den_s.parse().ok()?;
+        if den <= 0.0 || num <= 0.0 {
+            return None;
+        }
+        Some(num / den)
+    } else {
+        let val: f64 = trimmed.parse().ok()?;
+        (val > 0.0).then_some(val)
+    }
+}
+
+/// Parst die JSON-Ausgabe von `ffprobe` in ein typisiertes `ProbeResult`.
+pub fn parse_ffprobe_json(
+    json_str: &str,
+    path: &Path,
+    file_size_bytes: u64,
+) -> Result<ProbeResult, AppError> {
+    let raw: RawFfprobeOutput = serde_json::from_str(json_str)?;
+
+    let video_stream = raw
+        .streams
+        .iter()
+        .find(|s| {
+            s.codec_type.as_deref() == Some("video")
+                && s.disposition
+                    .as_ref()
+                    .and_then(|d| d.attached_pic)
+                    .unwrap_or(0)
+                    == 0
+        })
+        .ok_or_else(|| {
+            AppError::InvalidConfig(format!(
+                "Keine gültige Videospur in '{}' gefunden",
+                path.display()
+            ))
+        })?;
+
+    let width = video_stream.width.unwrap_or(0);
+    let height = video_stream.height.unwrap_or(0);
+    if width <= 0 || height <= 0 {
+        return Err(AppError::InvalidConfig(format!(
+            "Ungültige Video-Auflösung ({width}x{height}) in '{}'",
+            path.display()
+        )));
+    }
+
+    let video_codec = video_stream
+        .codec_name
+        .clone()
+        .unwrap_or_else(|| "unknown".to_string())
+        .to_ascii_lowercase();
+
+    let fps = video_stream
+        .avg_frame_rate
+        .as_deref()
+        .and_then(parse_fraction)
+        .or_else(|| video_stream.r_frame_rate.as_deref().and_then(parse_fraction));
+
+    let format_duration = raw
+        .format
+        .as_ref()
+        .and_then(|f| f.duration.as_deref())
+        .and_then(|d| d.parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    let bitrate = raw
+        .format
+        .as_ref()
+        .and_then(|f| f.bit_rate.as_deref())
+        .and_then(|b| b.parse::<i64>().ok())
+        .or_else(|| {
+            video_stream
+                .bit_rate
+                .as_deref()
+                .and_then(|b| b.parse::<i64>().ok())
+        });
+
+    let effective_size = if file_size_bytes > 0 {
+        file_size_bytes
+    } else {
+        raw.format
+            .as_ref()
+            .and_then(|f| f.size.as_deref())
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+
+    let color_transfer = normalize_color_tag(video_stream.color_transfer.as_deref());
+    let color_primaries = normalize_color_tag(video_stream.color_primaries.as_deref());
+    let color_space = normalize_color_tag(video_stream.color_space.as_deref());
+    let is_hdr = matches!(
+        color_transfer.as_deref(),
+        Some("smpte2084" | "arib-std-b67")
+    ) || color_primaries.as_deref() == Some("bt2020");
+
+    let mut audio_streams = Vec::new();
+    let mut subtitle_count = 0usize;
+
+    for (fallback_idx, stream) in raw.streams.iter().enumerate() {
+        match stream.codec_type.as_deref() {
+            Some("audio") => {
+                let lang = stream
+                    .tags
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("language"))
+                    .map(|(_, v)| v.clone());
+                let audio_bitrate = stream
+                    .bit_rate
+                    .as_deref()
+                    .and_then(|b| b.parse::<i64>().ok());
+                audio_streams.push(AudioStreamInfo {
+                    index: stream.index.unwrap_or(fallback_idx),
+                    codec: stream
+                        .codec_name
+                        .clone()
+                        .unwrap_or_else(|| "unknown".to_string()),
+                    channels: stream.channels,
+                    bitrate: audio_bitrate,
+                    language: lang,
+                });
+            }
+            Some("subtitle") => subtitle_count += 1,
+            _ => {}
+        }
+    }
+
+    Ok(ProbeResult {
+        path: path.to_string_lossy().into_owned(),
+        file_size_bytes: effective_size,
+        duration_secs: format_duration,
+        bitrate,
+        width,
+        height,
+        video_codec,
+        pix_fmt: video_stream.pix_fmt.clone(),
+        fps,
+        audio_streams,
+        subtitle_count,
+        is_hdr,
+        color_primaries,
+        color_transfer,
+        color_space,
+    })
+}
+
+fn format_ffprobe_failure_message(path: &Path, stderr: &str, exit_code: Option<i32>) -> String {
+    let trimmed = stderr.trim();
+    if !trimmed.is_empty() {
+        format!("ffprobe fehlgeschlagen für '{}': {}", path.display(), trimmed)
+    } else {
+        let code_label = exit_code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "unbekannt".to_string());
+        format!(
+            "ffprobe fehlgeschlagen für '{}': Exit-Code {}",
+            path.display(),
+            code_label
+        )
+    }
+}
+
+/// Führt einen schnellen `ffprobe`-Scan auf `path` aus.
+pub async fn probe_file(ffprobe_bin: &Path, path: &Path) -> Result<ProbeResult, AppError> {
+    let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+
+    let output = silent_command(ffprobe_bin)
+        .args([
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-show_format",
+            "-show_streams",
+        ])
+        .arg(path)
+        .output()
+        .await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(AppError::Internal(format_ffprobe_failure_message(
+            path,
+            &stderr,
+            output.status.code(),
+        )));
+    }
+
+    let json_str = String::from_utf8_lossy(&output.stdout);
+    parse_ffprobe_json(&json_str, path, file_size_bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_1080p_h264_probe_json() {
+        let json = r#"{
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080,
+                    "pix_fmt": "yuv420p",
+                    "avg_frame_rate": "24000/1001"
+                },
+                {
+                    "index": 1,
+                    "codec_type": "audio",
+                    "codec_name": "dts",
+                    "channels": 6,
+                    "bit_rate": "1536000",
+                    "tags": { "language": "ger" }
+                },
+                {
+                    "index": 2,
+                    "codec_type": "subtitle",
+                    "codec_name": "subrip"
+                }
+            ],
+            "format": {
+                "duration": "5420.125",
+                "bit_rate": "12500000",
+                "size": "8468945000"
+            }
+        }"#;
+
+        let res = parse_ffprobe_json(json, Path::new(r"\\NAS\Filme\Test.mkv"), 8_468_945_000)
+            .expect("Probe-JSON sollte gültig sein");
+
+        assert_eq!(res.width, 1920);
+        assert_eq!(res.height, 1080);
+        assert_eq!(res.video_codec, "h264");
+        assert!(!res.is_hdr);
+        assert!((res.duration_secs - 5420.125).abs() < 0.001);
+        assert!((res.fps.unwrap() - 23.976).abs() < 0.01);
+        assert_eq!(res.audio_streams.len(), 1);
+        assert_eq!(res.audio_streams[0].bitrate, Some(1_536_000));
+        assert_eq!(res.audio_streams[0].language.as_deref(), Some("ger"));
+        assert_eq!(res.subtitle_count, 1);
+    }
+
+    #[test]
+    fn detects_4k_hdr_and_skips_attached_cover() {
+        let json = r#"{
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "mjpeg",
+                    "width": 600,
+                    "height": 900,
+                    "disposition": { "attached_pic": 1 }
+                },
+                {
+                    "index": 1,
+                    "codec_type": "video",
+                    "codec_name": "hevc",
+                    "width": 3840,
+                    "height": 2160,
+                    "pix_fmt": "yuv420p10le",
+                    "color_transfer": "smpte2084",
+                    "color_primaries": "bt2020",
+                    "color_space": "bt2020nc",
+                    "avg_frame_rate": "24/1"
+                }
+            ],
+            "format": { "duration": "120.0" }
+        }"#;
+
+        let res = parse_ffprobe_json(json, Path::new("movie.mkv"), 1024).expect("4K HDR JSON");
+        assert_eq!(res.video_codec, "hevc");
+        assert_eq!(res.width, 3840);
+        assert!(res.is_hdr);
+        assert_eq!(res.color_primaries.as_deref(), Some("bt2020"));
+        assert_eq!(res.color_transfer.as_deref(), Some("smpte2084"));
+        assert_eq!(res.color_space.as_deref(), Some("bt2020nc"));
+    }
+
+    #[test]
+    fn errors_when_no_video_stream_present() {
+        let json = r#"{ "streams": [{ "index": 0, "codec_type": "audio", "codec_name": "aac" }], "format": {} }"#;
+        let err = parse_ffprobe_json(json, Path::new("audio_only.m4a"), 512)
+            .expect_err("Ohne Videospur muss Fehler kommen");
+        assert!(err.to_string().contains("Videospur"));
+    }
+
+    #[test]
+    fn formats_ffprobe_failure_message_with_and_without_stderr() {
+        let path = Path::new(r"Z:\media\broken.mkv");
+
+        let with_stderr = format_ffprobe_failure_message(
+            path,
+            "  File ended prematurely at pos. 575\n",
+            Some(1),
+        );
+        assert_eq!(
+            with_stderr,
+            r"ffprobe fehlgeschlagen für 'Z:\media\broken.mkv': File ended prematurely at pos. 575"
+        );
+
+        let without_stderr_code = format_ffprobe_failure_message(path, "   \n", Some(1));
+        assert_eq!(
+            without_stderr_code,
+            r"ffprobe fehlgeschlagen für 'Z:\media\broken.mkv': Exit-Code 1"
+        );
+
+        let without_stderr_none = format_ffprobe_failure_message(path, "", None);
+        assert_eq!(
+            without_stderr_none,
+            r"ffprobe fehlgeschlagen für 'Z:\media\broken.mkv': Exit-Code unbekannt"
+        );
+    }
+}

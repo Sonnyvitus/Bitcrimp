@@ -1,0 +1,173 @@
+use std::path::Path;
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::error::AppError;
+use crate::media::tools::silent_command;
+
+/// Ergebnis der automatischen Interlace-Erkennung via FFmpeg `idet`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IdetResult {
+    pub interlaced: bool,
+    pub skipped_4k: bool,
+    pub tff: u64,
+    pub bff: u64,
+    pub progressive: u64,
+    pub undetermined: u64,
+}
+
+/// Prüft, ob die Auflösung 4K oder höher ist (Deinterlacing wird dort übersprungen).
+pub fn is_4k_or_above(width: i32, height: i32) -> bool {
+    width >= 3840 || height >= 2160
+}
+
+fn idet_multi_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"Multi frame detection:\s*TFF:\s*(\d+)\s+BFF:\s*(\d+)\s+Progressive:\s*(\d+)\s+Undetermined:\s*(\d+)",
+        )
+        .expect("Gültige Multi-Regex")
+    })
+}
+
+fn idet_single_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"Single frame detection:\s*TFF:\s*(\d+)\s+BFF:\s*(\d+)\s+Progressive:\s*(\d+)\s+Undetermined:\s*(\d+)",
+        )
+        .expect("Gültige Single-Regex")
+    })
+}
+
+/// Parst die `idet`-Statistik aus FFmpeg-`stderr`.
+pub fn parse_idet_output(stderr: &str) -> IdetResult {
+    let caps = idet_multi_regex()
+        .captures(stderr)
+        .or_else(|| idet_single_regex().captures(stderr));
+
+    if let Some(c) = caps {
+        let tff: u64 = c[1].parse().unwrap_or(0);
+        let bff: u64 = c[2].parse().unwrap_or(0);
+        let progressive: u64 = c[3].parse().unwrap_or(0);
+        let undetermined: u64 = c[4].parse().unwrap_or(0);
+
+        let interlaced_frames = tff + bff;
+        let decided = interlaced_frames + progressive;
+        let interlaced = decided >= 20 && interlaced_frames > progressive;
+
+        IdetResult {
+            interlaced,
+            skipped_4k: false,
+            tff,
+            bff,
+            progressive,
+            undetermined,
+        }
+    } else {
+        IdetResult {
+            interlaced: false,
+            skipped_4k: false,
+            tff: 0,
+            bff: 0,
+            progressive: 0,
+            undetermined: 0,
+        }
+    }
+}
+
+/// Führt bei Videos unter 4K einen kurzen `idet`-Scan durch.
+pub async fn detect_interlacing(
+    ffmpeg_bin: &Path,
+    input: &Path,
+    width: i32,
+    height: i32,
+    duration_secs: f64,
+) -> Result<IdetResult, AppError> {
+    if is_4k_or_above(width, height) {
+        return Ok(IdetResult {
+            interlaced: false,
+            skipped_4k: true,
+            tff: 0,
+            bff: 0,
+            progressive: 0,
+            undetermined: 0,
+        });
+    }
+
+    let mut cmd = silent_command(ffmpeg_bin);
+    cmd.args(["-hide_banner", "-nostdin"]);
+
+    if duration_secs > 60.0 {
+        let seek_secs = (duration_secs * 0.2).min(120.0);
+        cmd.args(["-ss", &format!("{seek_secs:.1}")]);
+    }
+
+    let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+
+    let output = cmd
+        .arg("-i")
+        .arg(input)
+        .args([
+            "-vf",
+            "idet",
+            "-frames:v",
+            "400",
+            "-an",
+            "-sn",
+            "-dn",
+            "-f",
+            "null",
+            null_sink,
+        ])
+        .output()
+        .await?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(AppError::Internal(format!(
+            "FFmpeg idet-Scan fehlgeschlagen für '{}': {}",
+            input.display(),
+            stderr.trim()
+        )));
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Ok(parse_idet_output(&stderr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skips_4k_and_detects_resolutions() {
+        assert!(is_4k_or_above(3840, 2160));
+        assert!(is_4k_or_above(4096, 1716));
+        assert!(!is_4k_or_above(1920, 1080));
+        assert!(!is_4k_or_above(2560, 1440));
+    }
+
+    #[test]
+    fn parses_progressive_and_interlaced_idet() {
+        let prog_log = "[Parsed_idet_0 @ 000001] Repeated Fields: Neither: 398 Top: 1 Bottom: 1\n\
+                        [Parsed_idet_0 @ 000001] Single frame detection: TFF: 2 BFF: 0 Progressive: 390 Undetermined: 8\n\
+                        [Parsed_idet_0 @ 000001] Multi frame detection: TFF: 1 BFF: 0 Progressive: 396 Undetermined: 3";
+        let res_prog = parse_idet_output(prog_log);
+        assert!(!res_prog.interlaced);
+        assert_eq!(res_prog.progressive, 396);
+
+        let tff_log = "[Parsed_idet_0 @ 000001] Multi frame detection: TFF: 340 BFF: 2 Progressive: 45 Undetermined: 13";
+        let res_tff = parse_idet_output(tff_log);
+        assert!(res_tff.interlaced);
+        assert_eq!(res_tff.tff, 340);
+
+        let unclear_log = "[Parsed_idet_0 @ 000001] Multi frame detection: TFF: 6 BFF: 2 Progressive: 4 Undetermined: 388";
+        let res_unclear = parse_idet_output(unclear_log);
+        assert!(!res_unclear.interlaced);
+    }
+}

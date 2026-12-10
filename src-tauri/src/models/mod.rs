@@ -1,0 +1,471 @@
+use serde::{Deserialize, Serialize};
+
+/// Basis-Informationen zur laufenden Anwendung.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppInfo {
+    pub name: String,
+    pub version: String,
+    pub db_path: String,
+    pub platform: String,
+    pub dry_run: bool,
+}
+
+/// Wählbares NVENC-AV1-Encoder-Profil.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum EncoderProfile {
+    #[default]
+    Uhq,
+    Hq,
+}
+
+impl EncoderProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Uhq => "uhq",
+            Self::Hq => "hq",
+        }
+    }
+}
+
+/// Qualitätsmetrik für `ab-av1 crf-search`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum QualityMetric {
+    #[default]
+    Vmaf,
+    Xpsnr,
+}
+
+impl QualityMetric {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Vmaf => "vmaf",
+            Self::Xpsnr => "xpsnr",
+        }
+    }
+}
+
+/// Audio-Verarbeitungsmodus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AudioMode {
+    #[default]
+    Auto,
+    Opus96,
+    Passthrough,
+}
+
+/// Surround-Verhalten im Smart-Audio-Modus (bei >= 5 Kanälen, z. B. 5.1 / 7.1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SmartAudioSurround {
+    #[default]
+    Copy,
+    Opus,
+}
+
+/// Geschwindigkeit / Genauigkeit der `ab-av1 crf-search`-Stichprobenanalyse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SearchSpeed {
+    Fast,
+    #[default]
+    Balanced,
+    Thorough,
+}
+
+/// UI- & Meldungssprache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum AppLanguage {
+    #[default]
+    De,
+    En,
+}
+
+/// Erscheinungsbild (folgt standardmäßig dem Windows-Theme).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Persistente Anwendungseinstellungen (gespeichert in SQLite).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AppSettings {
+    /// Sicherheitsnetz: Im Testmodus werden Originale niemals gelöscht.
+    pub dry_run: bool,
+    /// Originale erst ersetzen, wenn explizit aktiviert.
+    pub replace_originals: bool,
+    /// Optionaler Zielordner für Testmodus-Ausgaben (leer = neben Original).
+    pub dry_run_output_dir: String,
+    /// Bevorzugter RAM-Disk-Pfad für schnelles Vorladen.
+    pub ramdisk_path: String,
+    /// Automatischer SSD-Fallback, wenn RAM-Disk-Platz nicht reicht.
+    pub ssd_fallback_path: String,
+    /// Sicherheitsreserve auf der RAM-Disk in MB.
+    pub ramdisk_reserve_mb: u64,
+    /// Pfad zu `ffmpeg.exe` (leer = automatische Suche / Tool-Manager).
+    pub ffmpeg_path: String,
+    /// Pfad zu `ffprobe.exe` (leer = automatische Suche / Tool-Manager).
+    pub ffprobe_path: String,
+    /// Pfad zu `ab-av1.exe` (leer = automatische Suche / Tool-Manager).
+    pub ab_av1_path: String,
+    /// Zielmetrik für automatische CQ-Suche.
+    pub quality_metric: QualityMetric,
+    /// Zielwert für VMAF (z. B. 95.5).
+    pub vmaf_target: f64,
+    /// Zielwert für XPSNR (z. B. 42.0).
+    pub xpsnr_target: f64,
+    /// Abbruchschwelle bei zu geringer Ersparnis in Prozent.
+    pub min_savings_percent: f64,
+    /// NVENC-Qualitätsprofil (`uhq` = p7/uhq, `hq` = p6/hq).
+    pub encoder_profile: EncoderProfile,
+    /// Adaptive Quantization Stärke (`aq-strength`, Standard 8).
+    pub aq_strength: u8,
+    /// Tonspur-Behandlung.
+    pub audio_mode: AudioMode,
+    /// Surround-Verhalten im Smart-Audio-Modus (`copy` = 5.1/7.1 unverändert, `opus` = Opus 256k/320k).
+    pub smart_audio_surround: SmartAudioSurround,
+    /// HDR10-/HLG-/BT.2020-Farbraum-Metadaten automatisch im Encode erhalten.
+    pub preserve_hdr_metadata: bool,
+    /// Geschwindigkeit / Genauigkeit der `ab-av1 crf-search`-Stichprobenanalyse.
+    pub search_speed: SearchSpeed,
+    /// Benutzeroberflächen-Sprache (`de` oder `en`).
+    pub language: AppLanguage,
+    /// Codecs, die beim Scan übersprungen werden.
+    pub skip_codecs: Vec<String>,
+    /// Maximale parallele Worker bei 4K-Material (VRAM-Schutz).
+    pub max_workers_4k: u8,
+    /// Maximale parallele Worker bei <= 1080p.
+    pub max_workers_hd: u8,
+    /// Beim Start automatisch nach App-Updates auf GitHub suchen.
+    pub auto_check_updates: bool,
+    /// UI-Farbschema.
+    pub theme: ThemePreference,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            dry_run: true,
+            replace_originals: false,
+            dry_run_output_dir: String::new(),
+            ramdisk_path: r"R:\Temp_Encode".to_string(),
+            ssd_fallback_path: r"C:\Temp_Encode".to_string(),
+            ramdisk_reserve_mb: 1024,
+            ffmpeg_path: String::new(),
+            ffprobe_path: String::new(),
+            ab_av1_path: String::new(),
+            quality_metric: QualityMetric::Vmaf,
+            vmaf_target: 95.5,
+            xpsnr_target: 42.0,
+            min_savings_percent: 12.0,
+            encoder_profile: EncoderProfile::Uhq,
+            aq_strength: 8,
+            audio_mode: AudioMode::Auto,
+            smart_audio_surround: SmartAudioSurround::Copy,
+            preserve_hdr_metadata: true,
+            search_speed: SearchSpeed::Balanced,
+            language: AppLanguage::De,
+            skip_codecs: vec!["av1".to_string(), "hevc".to_string()],
+            max_workers_4k: 2,
+            max_workers_hd: 4,
+            auto_check_updates: true,
+            theme: ThemePreference::System,
+        }
+    }
+}
+
+/// Status eines Jobs in der Warteschlange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QueueStatus {
+    Pending,
+    Analyzing,
+    Staging,
+    Encoding,
+    Verifying,
+    CopyingBack,
+    Paused,
+    Completed,
+    Skipped,
+    Failed,
+}
+
+impl QueueStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Analyzing => "analyzing",
+            Self::Staging => "staging",
+            Self::Encoding => "encoding",
+            Self::Verifying => "verifying",
+            Self::CopyingBack => "copyingBack",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "pending" => Self::Pending,
+            "analyzing" => Self::Analyzing,
+            "staging" => Self::Staging,
+            "encoding" => Self::Encoding,
+            "verifying" => Self::Verifying,
+            "copyingBack" => Self::CopyingBack,
+            "paused" => Self::Paused,
+            "completed" => Self::Completed,
+            "skipped" => Self::Skipped,
+            "failed" => Self::Failed,
+            _ => Self::Pending,
+        }
+    }
+}
+
+/// Ablageort der temporären Arbeitskopie.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StagingLocation {
+    Ram,
+    Ssd,
+}
+
+impl StagingLocation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ram => "ram",
+            Self::Ssd => "ssd",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Option<Self> {
+        match value {
+            "ram" => Some(Self::Ram),
+            "ssd" => Some(Self::Ssd),
+            _ => None,
+        }
+    }
+}
+
+/// Ein einzelner Medien-Job in der Warteschlange.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueJob {
+    pub id: String,
+    pub source_path: String,
+    pub file_name: String,
+    pub folder_group: String,
+    pub source_size_bytes: i64,
+    pub priority: i32,
+    pub sort_order: i64,
+    pub status: QueueStatus,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub codec: Option<String>,
+    pub bitrate: Option<i64>,
+    pub duration_secs: Option<f64>,
+    pub fps: Option<f64>,
+    pub interlaced: Option<bool>,
+    pub determined_cq: Option<i32>,
+    pub predicted_vmaf: Option<f64>,
+    pub predicted_savings_pct: Option<f64>,
+    pub staging_location: Option<StagingLocation>,
+    pub progress_pct: f64,
+    pub current_fps: Option<f64>,
+    pub eta_secs: Option<i64>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Ergebnisstatus eines abgeschlossenen Jobs im Verlauf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HistoryStatus {
+    Replaced,
+    DryRunSaved,
+    Skipped,
+    Failed,
+}
+
+impl HistoryStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Replaced => "replaced",
+            Self::DryRunSaved => "dryRunSaved",
+            Self::Skipped => "skipped",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "replaced" => Self::Replaced,
+            "dryRunSaved" => Self::DryRunSaved,
+            "skipped" => Self::Skipped,
+            "failed" => Self::Failed,
+            _ => Self::Failed,
+        }
+    }
+}
+
+/// Eintrag in der Verlaufs- und Statistik-Tabelle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JobHistoryEntry {
+    pub id: String,
+    pub source_path: String,
+    pub output_path: Option<String>,
+    pub file_name: String,
+    pub old_size_bytes: i64,
+    pub new_size_bytes: Option<i64>,
+    pub savings_bytes: i64,
+    pub savings_pct: Option<f64>,
+    pub determined_cq: Option<i32>,
+    pub quality_metric: Option<String>,
+    pub quality_score: Option<f64>,
+    pub encoder_profile: Option<String>,
+    pub duration_secs: f64,
+    pub status: HistoryStatus,
+    pub error_log: Option<String>,
+    pub finished_at: String,
+}
+
+/// Grund für den Eintrag einer Datei auf der Merkliste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SkipReason {
+    AlreadyTargetCodec,
+    LowSavings,
+    NameCollision,
+    DiscStructure,
+    ManualSkip,
+    VerificationFailed,
+}
+
+impl SkipReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AlreadyTargetCodec => "alreadyTargetCodec",
+            Self::LowSavings => "lowSavings",
+            Self::NameCollision => "nameCollision",
+            Self::DiscStructure => "discStructure",
+            Self::ManualSkip => "manualSkip",
+            Self::VerificationFailed => "verificationFailed",
+        }
+    }
+
+    pub fn from_db(value: &str) -> Self {
+        match value {
+            "alreadyTargetCodec" => Self::AlreadyTargetCodec,
+            "lowSavings" => Self::LowSavings,
+            "nameCollision" => Self::NameCollision,
+            "discStructure" => Self::DiscStructure,
+            "manualSkip" => Self::ManualSkip,
+            "verificationFailed" => Self::VerificationFailed,
+            _ => Self::LowSavings,
+        }
+    }
+}
+
+/// Eintrag in der Merkliste („Übersprungen / Behalten“).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkipListEntry {
+    pub source_path: String,
+    pub file_name: String,
+    pub file_size_bytes: i64,
+    pub file_mtime: Option<i64>,
+    pub reason: SkipReason,
+    pub predicted_savings_pct: Option<f64>,
+    pub details: Option<String>,
+    pub created_at: String,
+}
+
+/// Aggregierte Kennzahlen für das Dashboard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DashboardSummary {
+    pub pending_count: i64,
+    pub active_count: i64,
+    pub completed_count: i64,
+    pub skipped_count: i64,
+    pub failed_count: i64,
+    pub total_saved_bytes: i64,
+    pub total_encode_secs: f64,
+    pub dry_run: bool,
+}
+
+/// Live-Hardware-Metriken (NVML + sysinfo).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct HardwareSnapshot {
+    pub gpu_name: Option<String>,
+    pub gpu_encode_pct: Option<f64>,
+    pub vram_used_bytes: Option<u64>,
+    pub vram_total_bytes: Option<u64>,
+    pub gpu_temp_c: Option<u32>,
+    pub cpu_usage_pct: f64,
+    pub ram_used_bytes: u64,
+    pub ram_total_bytes: u64,
+    pub ramdisk_used_bytes: Option<u64>,
+    pub ramdisk_total_bytes: Option<u64>,
+}
+
+/// Betriebsstatus des dynamischen Worker-Schedulers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum SchedulerState {
+    #[default]
+    Idle,
+    Running,
+    Paused,
+    StoppingAfterCurrent,
+    ShuttingDown,
+}
+
+/// Live-Status eines einzelnen aktiven Worker-Slots.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveWorkerSnapshot {
+    pub slot_id: usize,
+    pub job_id: String,
+    pub file_name: String,
+    pub staging_location: Option<StagingLocation>,
+    pub width: Option<i32>,
+    pub height: Option<i32>,
+    pub determined_cq: Option<i32>,
+    pub quality_metric: String,
+    pub quality_target: f64,
+    pub step: QueueStatus,
+    pub progress_pct: f64,
+    pub stage_progress_pct: Option<f64>,
+    pub stage_detail: Option<String>,
+    pub fps: Option<f64>,
+    pub eta_secs: Option<i64>,
+}
+
+/// Vollständiger Live-Schnappschuss für Dashboard-Telemetrie.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SchedulerSnapshot {
+    pub state: SchedulerState,
+    pub session_elapsed_secs: u64,
+    pub session_completed_count: u64,
+    pub total_fps: f64,
+    pub files_per_hour: f64,
+    pub estimated_remaining_secs: Option<u64>,
+    pub active_workers: Vec<ActiveWorkerSnapshot>,
+    pub hardware: HardwareSnapshot,
+    pub nas_io_busy: bool,
+}
