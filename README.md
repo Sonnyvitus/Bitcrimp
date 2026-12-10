@@ -1,37 +1,109 @@
+<div align="center">
+
+<img src="src-tauri/icons/128x128.png" alt="Bitcrimp Logo" width="96" height="96" />
+
 # Bitcrimp
 
-Intelligenter AV1-Hardware-Transcoder für Windows auf Basis von Tauri 2, NVIDIA NVENC (`av1_nvenc`) und [`ab-av1`](https://github.com/alexheretic/ab-av1).
+**Intelligenter Video-Transcoder für Windows — maximale Platzersparnis bei geprüfter Bildqualität.**
 
-Bitcrimp analysiert Videodateien gezielt per Stichproben (`ab-av1 crf-search`), wählt automatisch den passenden CQ-Wert für das konfigurierte Qualitätsziel (VMAF/XPSNR) und überspringt Videos, bei denen keine sinnvolle Ersparnis möglich ist.
+[![Latest Release](https://img.shields.io/github/v/release/Sonnyvitus/Bitcrimp?style=for-the-badge&color=2563eb&label=Release)](https://github.com/Sonnyvitus/Bitcrimp/releases/latest)
+[![License](https://img.shields.io/badge/License-Apache--2.0-16a34a?style=for-the-badge)](LICENSE)
+[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0ea5e9?style=for-the-badge&logo=windows)](https://github.com/Sonnyvitus/Bitcrimp/releases/latest)
+[![Stack](https://img.shields.io/badge/Tauri%202-Rust%20%2B%20React-f59e0b?style=for-the-badge&logo=tauri)](https://tauri.app/)
 
-## Features
+[![Codecs](https://img.shields.io/badge/Codecs-AV1%20%C2%B7%20HEVC%20%C2%B7%20H.264-6366f1?style=flat-square)](#hardware--codec-matrix)
+[![Backends](https://img.shields.io/badge/Hardware-NVIDIA%20NVENC%20%C2%B7%20Intel%20QSV%20%C2%B7%20AMD%20AMF%20%C2%B7%20CPU-10b981?style=flat-square)](#hardware--codec-matrix)
+[![Quality](https://img.shields.io/badge/Qualit%C3%A4t-VMAF%20%2F%20XPSNR%20Zielsuche-ec4899?style=flat-square)](#warum-bitcrimp)
 
-- **Hardware-Transcoding mit AV1 NVENC:** 10-Bit-AV1-Kodierung auf NVIDIA-GPUs inklusive automatischer Übernahme von HDR10-/HLG-/BT.2020-Farbraummetadaten.
-- **Intelligente Stichproben-Analyse:** Wählbare Suchmodi (`Ausgewogen`, `Schnell`, `Gründlich`) und automatischer Schutz gegen zu kleine oder unrentable Encodes (mit dauerhafter Merkliste).
-- **Live-Dashboard & Scheduler:** 5-Schritte-Worker-Ansicht (`1. Holen` → `2. Analyse` → `3. Kodieren` → `4. Prüfen` → `5. NAS`), sekündliche GPU-/VRAM-/CPU-/RAM-Telemetrie und dynamische Worker-Steuerung.
-- **RAM-Disk- & NAS-Workflow:** Optionale Auslagerung auf RAM-Disk oder SSD-Fallback, serialisierte NAS-I/O-Sperre und sicheres Ersetzen von Originaldateien.
-- **Integrierter Tool-Manager:** Ein-Klick-Download und Entpacken aktueller Windows-Builds von `ab-av1` und `ffmpeg`/`ffprobe` direkt aus der App.
-- **Zweisprachige Windows-11-Oberfläche:** Deutsch und Englisch (`DE` / `EN`) umschaltbar, inklusive automatischem Update-Check über GitHub Releases.
+[Installation](#-installation--schnellstart) · [Hardware & Codecs](#hardware--codec-matrix) · [Ablauf](#%EF%B8%8F-so-arbeitet-bitcrimp) · [Features](#-features) · [Entwicklung](#%EF%B8%8F-entwicklung--build)
 
-## Systemvoraussetzungen
+</div>
+
+---
+
+## 🎯 Warum Bitcrimp?
+
+Klassische Transcoder nutzen oft einen festen CQ-/CRF-Wert — manche Filme werden dadurch unnötig groß, andere verlieren sichtbar Details. **Bitcrimp** dreht den Spieß um:
+
+- **Qualität zuerst:** [`ab-av1`](https://github.com/alexheretic/ab-av1) prüft per kurzer Stichproben-Suche (`crf-search`) automatisch den sparsamsten CQ-/CRF-Wert, der dein gewünschtes **VMAF**- oder **XPSNR**-Qualitätsziel noch hält.
+- **Originale schützen:** Lohnt sich ein Encode nicht (z. B. weniger als 12 % Ersparnis oder größere Datei), bricht Bitcrimp nach der Voranalyse sofort ab und merkt sich die Datei auf der Merkliste.
+- **Universelle Hardware:** Ob **NVIDIA**, **Intel**, **AMD** oder reine **CPU** — im Modus *Automatisch* erkennt Bitcrimp per kurzem Hardware-Check selbst, welcher Encoder auf deinem PC funktioniert, und wählt den schnellsten passenden Pfad.
+
+> [!TIP]
+> **Sicher starten im Testmodus:** Ab Werk ist der **Testmodus (Dry-Run)** aktiv. Dabei bleiben alle Originaldateien unangetastet; neue Dateien landen zunächst als `.<codec>.<format>` (z. B. `.av1.mkv` oder `.hevc.mp4`) daneben oder in einem separaten Testordner.
+
+---
+
+## <a id="hardware--codec-matrix"></a>🖥️ Hardware- & Codec-Matrix
+
+Wähle deinen gewünschten Ziel-Codec (`AV1`, `HEVC`, `H.264`) und überlasse die Hardware-Auswahl auf Wunsch der Automatik (**NVENC → Intel QSV → AMD AMF → CPU**):
+
+| Hardware / Backend | AV1 | HEVC (H.265) | H.264 (AVC) | Typische Presets & Extras |
+|---|---|---|---|---|
+| **NVIDIA (NVENC)** | `av1_nvenc` *(RTX 40/50)* | `hevc_nvenc` *(GTX 10+ / RTX)* | `h264_nvenc` | `p7`/`p6`, `tune=uhq`/`hq`, `multipass=fullres`, `spatial-aq`, `rc-lookahead=32` |
+| **Intel (Quick Sync / Arc)** | `av1_qsv` *(Arc / Core Ultra)* | `hevc_qsv` | `h264_qsv` | `slow`/`medium`, `extbrc=1`, `look_ahead_depth=32` |
+| **AMD (AMF / Radeon)** | `av1_amf` *(RX 7000+)* | `hevc_amf` | `h264_amf` | `quality`/`balanced`, 10-Bit für AV1 & HEVC |
+| **CPU (Software)** | `libsvtav1` | `libx265` | `libx264` | Läuft auf jedem PC (`4`/`6` bzw. `slow`/`medium`, gedrosselter Worker-Schutz) |
+
+- **10-Bit & HDR-Erhalt:** Bei `AV1` und `HEVC` wird automatisch mit `yuv420p10le` kodiert; erkannte HDR10-, HLG- und BT.2020-Metadaten bleiben auf Wunsch erhalten.
+- **MKV oder MP4:** Wähle zwischen `MKV` (Standard, für alle Ton- & Untertitelspuren) und `MP4` (maximale Geräte-Kompatibilität inkl. `faststart`, `hvc1`-Tag bei HEVC und sicherer Untertitel-Konvertierung).
+- **Kein NVIDIA AV1 nötig:** Wer z. B. eine ältere GTX/RTX-Karte ohne AV1-NVENC besitzt, wählt einfach **HEVC** mit Hardware-Beschleunigung oder **AV1 per CPU (`libsvtav1`)**.
+
+---
+
+## ⚙️ So arbeitet Bitcrimp
+
+```mermaid
+flowchart LR
+    A["1. Schnell-Scan<br/>(Ordner / NAS)"] --> B["2. Just-in-Time ffprobe<br/>& RAM-Disk-Staging"]
+    B --> C["3. Container-Fix<br/>(Cover & Legacy-Remux)"]
+    C --> D["4. idet + ab-av1<br/>Stichproben-Suche"]
+    D -->|Ersparnis zu gering| S["Merkliste<br/>(Original geschützt)"]
+    D -->|Optimaler CQ/CRF| E["5. GPU/CPU-Encode<br/>+ Smart Audio + HDR"]
+    E --> F["6. Verifizierung<br/>(Laufzeit, Größe, Byte-Check)"]
+    F --> G["Dry-Run oder<br/>Safe-Replace aufs NAS"]
+```
+
+---
+
+## ✨ Features
+
+| Bereich | Highlights |
+|---|---|
+| **Intelligente Automatik** | Stichproben-Analyse (`Ausgewogen`, `Schnell`, `Gründlich`), automatisches Deinterlacing (`idet` → `bwdif` unter 4K), Smart Audio (`Auto` → Opus/Passthrough), **optionaler Sprachfilter** für Tonspuren & Untertitel und `aresample=async=1` gegen fehlerhafte Audio-Timestamps. |
+| **Container- & Fehler-Schutz** | Entfernt eingebettete Vorschaubilder (`attached_pic`) und packt Legacy-Container (`.wmv`, `.asf`, `.avi`, `.flv`, `.mpg`, `.mpeg`, `.vob`) vor `ab-av1` verlustfrei nach MKV um. |
+| **Live-Dashboard** | 5-Schritte-Worker-Leiste (`1. Holen` → `2. Analyse` → `3. Kodieren` → `4. Prüfen` → `5. NAS`), sekündliche GPU-/VRAM-/CPU-/RAM-Telemetrie und dynamisches Worker-Limit. |
+| **NAS- & RAM-Disk-Workflow** | Atomares Vorladen auf RAM-Disk mit automatischem SSD-Fallback, serialisierter NAS-I/O-Sperre und Byte-genauer Prüfung vor dem Ersetzen. |
+| **Warteschlange & Verlauf** | Drag-&-Drop-Ordnerscan ohne Wartezeit, durchsuch-/sortierbarer Verlauf mit Log-Anzeige, Explorer-Sprung und **Neustart fehlgeschlagener Videos** direkt aus dem Verlauf. |
+| **Tool-Manager & Updates** | Ein-Klick-Download von `ab-av1` und `ffmpeg`/`ffprobe`, umschaltbare Oberfläche (**DE / EN**, Hell/Dunkel) und signierter GitHub-Auto-Updater. |
+
+---
+
+## 🚀 Installation & Schnellstart
+
+### Systemvoraussetzungen
 
 - **Betriebssystem:** Windows 10 oder Windows 11 (64-Bit)
-- **GPU:** NVIDIA-Grafikkarte mit AV1-NVENC-Encoder (RTX 40- oder RTX 50-Serie) und aktuellem Treiber
-- **Externe Tools:** `ab-av1`, `ffmpeg` und `ffprobe` (können direkt in den Bitcrimp-Einstellungen per Klick heruntergeladen werden)
+- **Hardware:** NVIDIA-, Intel- oder AMD-GPU (oder beliebige CPU für Software-Encoding)
+- **Medien-Tools:** `ab-av1`, `ffmpeg` und `ffprobe` (direkt in den Einstellungen per Klick ladbar)
 
-## Installation
+### Einrichtung in 3 Schritten
 
-1. Unter [Releases](https://github.com/Sonnyvitus/Bitcrimp/releases/latest) den Windows-Installer (`Bitcrimp_*_x64-setup.exe`) herunterladen.
-2. Den Installer ausführen (Installation erfolgt für den aktuellen Benutzer, kein Administrator-Passwort nötig).
-3. Beim ersten Start in den **Einstellungen** unter **Tools** bei Bedarf `ab-av1` und `ffmpeg` herunterladen.
+1. Unter [**Releases**](https://github.com/Sonnyvitus/Bitcrimp/releases/latest) den Installer `Bitcrimp_*_x64-setup.exe` herunterladen und ausführen (Benutzerinstallation ohne Admin-Passwort).
+2. In den **Einstellungen** unter **Externe Medien-Tools** bei Bedarf `ab-av1` und `FFmpeg` herunterladen und per **Hardware neu prüfen** die erkannten Encoder ansehen.
+3. Ziel-Codec (Standard: `AV1`) sowie Backend (`Automatisch`) prüfen, Medienordner zur Warteschlange hinzufügen und zunächst im **Testmodus** starten.
 
-### Auto-Updater
+> [!NOTE]
+> **Auto-Updater:** Neue Versionen erscheinen über GitHub Releases inklusive signierter `latest.json`. Bitcrimp prüft beim Start auf Updates und installiert sie auf Wunsch direkt aus der App.
 
-Neue Releases werden über GitHub Releases inklusive signierter `latest.json` bereitgestellt. Bitcrimp prüft beim Start auf verfügbare Updates und kann neue Versionen direkt aus der App installieren.
+---
 
-## Entwicklung & Build
+## 🛠️ Entwicklung & Build
 
-Voraussetzungen: Node.js (ab v20.19 / v22.12), Rust-Toolchain (`stable`) und die Tauri-Windows-Voraussetzungen (WebView2, MSVC Build Tools).
+<details>
+<summary>Befehle für lokale Entwicklung, Tests und NSIS-Installer anzeigen</summary>
+
+Voraussetzungen: **Node.js** (ab v20.19 / v22.12), **Rust-Toolchain** (`stable`) sowie die Tauri-Windows-Abhängigkeiten (WebView2 & MSVC Build Tools).
 
 ```powershell
 # Abhängigkeiten installieren
@@ -40,23 +112,27 @@ npm install
 # Entwicklungsmodus starten
 npm run tauri dev
 
-# Frontend bauen
+# Frontend prüfen & bauen
 npm run build
 
-# Rust-Tests ausführen
+# Rust-Unit-Tests ausführen
 cargo test --manifest-path src-tauri/Cargo.toml
 
-# Windows-NSIS-Installer bauen
+# Signierten Windows-NSIS-Installer bauen
 npx tauri build --bundles nsis
 ```
 
-## Haftungsausschluss & Hinweise zu Drittanbietern
+</details>
+
+---
+
+## ⚖️ Haftungsausschluss & Hinweise zu Drittanbietern
 
 - **Nutzung auf eigene Gefahr:** Bitcrimp wird kostenlos „wie besehen“ (*AS IS*) ohne jegliche Gewährleistung oder Haftung für Datenverlust, beschädigte Dateien oder sonstige Schäden bereitgestellt (Details siehe [LICENSE](LICENSE), Abschnitte 7 und 8).
 - **Empfehlung vor dem Einsatz:** Nutzen Sie vor dem Aktivieren der Option „Originale ersetzen“ zunächst den standardmäßig aktiven Testmodus (Dry-Run) und legen Sie Backups wichtiger Videodateien an.
 - **Externe Tools:** `ab-av1`, `FFmpeg` und `ffprobe` sind nicht im Bitcrimp-Repository oder Installer enthalten. Sie werden erst auf Wunsch des Nutzers direkt von den offiziellen Quellen heruntergeladen und unterliegen den jeweiligen Lizenzen ihrer Autoren.
-- **Markenhinweis:** Genannte Produktnamen und Marken (z. B. *Windows*, *NVIDIA*, *NVENC*) sind Eigentum der jeweiligen Rechteinhaber; es besteht keine Verbindung oder offizielle Partnerschaft.
+- **Markenhinweis:** Genannte Produktnamen und Marken (z. B. *Windows*, *NVIDIA*, *NVENC*, *Intel*, *Quick Sync*, *AMD*, *Radeon*) sind Eigentum der jeweiligen Rechteinhaber; es besteht keine Verbindung oder offizielle Partnerschaft.
 
-## Lizenz
+## 📄 Lizenz
 
 Dieses Projekt steht unter der [Apache-2.0-Lizenz](LICENSE).

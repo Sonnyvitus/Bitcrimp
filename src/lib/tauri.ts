@@ -5,6 +5,7 @@ import type {
   AppSettings,
   CleanupReport,
   DashboardSummary,
+  EncoderCapabilities,
   HardwareSnapshot,
   JobHistoryEntry,
   QueueJob,
@@ -30,10 +31,15 @@ const DEFAULT_SETTINGS_FALLBACK: AppSettings = {
   vmafTarget: 95.5,
   xpsnrTarget: 42.0,
   minSavingsPercent: 12.0,
+  videoCodec: "av1",
+  encoderBackend: "auto",
+  outputFormat: "mkv",
   encoderProfile: "uhq",
   aqStrength: 8,
   audioMode: "auto",
   smartAudioSurround: "copy",
+  keepAudioLanguages: [],
+  keepSubtitleLanguages: [],
   preserveHdrMetadata: true,
   searchSpeed: "balanced",
   language: "de",
@@ -148,6 +154,20 @@ export async function checkTools(): Promise<ToolsStatus> {
   return invoke<ToolsStatus>("check_tools");
 }
 
+export async function detectEncoders(
+  forceRefresh = false
+): Promise<EncoderCapabilities> {
+  if (!isTauriRuntime()) {
+    return {
+      encoders: [],
+      resolvedEncoder: "libsvtav1",
+      resolvedBackend: "cpu",
+      resolvedAvailable: false,
+    };
+  }
+  return invoke<EncoderCapabilities>("detect_encoders", { forceRefresh });
+}
+
 export async function downloadTool(toolName: string): Promise<ToolDownloadResult> {
   if (!isTauriRuntime()) {
     throw new Error("Tool-Download erfordert das Tauri-Backend.");
@@ -211,6 +231,16 @@ export async function retryQueueJobs(jobIds: string[]): Promise<number> {
 export async function retryFailedJobs(): Promise<number> {
   if (!isTauriRuntime()) return 0;
   return invoke<number>("retry_failed_jobs");
+}
+
+export async function retryHistoryEntry(historyId: string): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  return invoke<boolean>("retry_history_entry", { historyId });
+}
+
+export async function retryFailedHistoryEntries(): Promise<number> {
+  if (!isTauriRuntime()) return 0;
+  return invoke<number>("retry_failed_history_entries");
 }
 
 export async function removeSkipEntry(sourcePath: string): Promise<boolean> {

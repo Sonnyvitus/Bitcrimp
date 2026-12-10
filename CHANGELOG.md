@@ -2,6 +2,19 @@
 
 Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
+## [Unreleased]
+
+### Hinzugefügt
+- **Optionaler Sprachfilter für Tonspuren & Untertitel (`models/mod.rs`, `media/ffprobe.rs`, `media/preprocess.rs`, `media/mod.rs`, `views/SettingsView.tsx`, `views/PipelineView.tsx`):** Über `keepAudioLanguages` und `keepSubtitleLanguages` (mit Schnell-Buttons in den Einstellungen) lassen sich unerwünschte Tonspuren und Untertitel vorab verlustfrei herausfiltern (inkl. `none` für alle Untertitel entfernen und Stumm-Schutz, falls keine Audiosprache passt).
+- **Wählbares Ziel-Containerformat `.mkv` / `.mp4` (`models/mod.rs`, `media/ffprobe.rs`, `media/ab_av1.rs`, `media/staging.rs`, `media/safe_replace.rs`, `media/scanner.rs`, `views/SettingsView.tsx`, `views/PipelineView.tsx`):** Nutzer können jetzt zwischen `MKV (Matroska)` und `MP4` wählen. Bei `MP4` setzt Bitcrimp automatisch `movflags=+faststart`, bei HEVC `tag:v=hvc1`, wandelt Text-Untertitel in `mov_text` und lässt nicht-MP4-kompatible Bild-Untertitel (PGS/VobSub/DVB) sicher aus.
+- **In-App-Changelog-Ansicht (`lib/changelog.ts`, `components/ChangelogModal.tsx`, `Sidebar.tsx`, `SettingsView.tsx`, `App.tsx`):** Neue „Was ist neu – Changelog“-Ansicht direkt über die Seitenleiste (neben der Version) oder unter „App-Info & GitHub-Updates“, inklusive Anzeige der Release-Notes zu verfügbaren GitHub-Updates.
+- **Universelle GPU- & Codec-Unterstützung (`models/mod.rs`, `media/encoders.rs`, `media/ab_av1.rs`, `media/mod.rs`, `media/staging.rs`, `media/safe_replace.rs`, `scheduler/policy.rs`, `commands/mod.rs`, `views/SettingsView.tsx`, `views/PipelineView.tsx`):** Bitcrimp läuft jetzt auch ohne NVIDIA-AV1-Karte auf NVIDIA (`nvenc`), Intel (`qsv`), AMD (`amf`) sowie per CPU-Software (`libsvtav1`, `libx265`, `libx264`). Ziel-Codec (`AV1`, `HEVC`, `H.264`) und Backend (`Automatisch`, `NVIDIA`, `Intel`, `AMD`, `CPU`) sind frei wählbar — inklusive parallelem FFmpeg-Hardware-Check (`detect_encoders`), dynamischen CRF/CQ-Suchbereichen für VMAF/XPSNR und automatischer CPU-Worker-Begrenzung.
+- **Überarbeitete GitHub-Hauptseite (`README.md`):** Modernes Layout mit zentriertem Header, Status-Badges, Hardware-/Codec-Matrix, Mermaid-Pipeline-Diagramm, kompakter Feature-Tabelle und klappbarem Entwickler-Bereich.
+- **Fehlgeschlagene Videos aus dem Verlauf neu starten (`db/mod.rs`, `commands/mod.rs`, `lib.rs`, `lib/tauri.ts`, `App.tsx`, `views/HistoryView.tsx`):** Im Verlauf lassen sich fehlgeschlagene Videos jetzt direkt per Klick pro Zeile (`retry_history_entry`) oder gesammelt über „Fehler neu starten“ im Header (`retry_failed_history_entries`) wieder in die Warteschlange einreihen (inkl. Entfernen aus der Merkliste) und bei ruhendem Scheduler automatisch starten.
+
+### Behoben
+- **Eingebettete Vorschaubilder (`attached_pic`), Legacy-Container & `libopus` `Non-monotonic DTS` (`media/ffprobe.rs`, `media/staging.rs`, `media/preprocess.rs`, `media/ab_av1.rs`, `media/mod.rs`):** `ffprobe` erfasst nun den echten Videostream-Index (`video_stream_index`) sowie eingebettete Cover (`has_attached_pic`); betroffene Dateien und Legacy-Container (`.wmv`, `.asf`, `.avi`, `.flv`, `.mpg`, `.mpeg`, `.vob`) werden vor `ab-av1` verlustfrei mit `-fflags +genpts` nach MKV bereinigt (inkl. Untertitel-SRT-Fallback), und alle `libopus`-Encodes nutzen `af=aresample=async=1` gegen rückwärts springende Audio-Timestamps.
+
 ## [1.0.0] – 2026-12-10
 
 Erstes öffentliches Release mit Windows-NSIS-Installer (`Bitcrimp_1.0.0_x64-setup.exe`), signierten GitHub-Auto-Updates (`latest.json`) und automatischer GitHub-Release-Pipeline.

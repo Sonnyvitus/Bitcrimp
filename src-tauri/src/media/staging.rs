@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
-use crate::models::{AppSettings, StagingLocation};
+use crate::models::{AppSettings, OutputFormat, StagingLocation, VideoCodec};
 
 const JOB_DIR_PREFIX: &str = "mp_job_";
 
@@ -288,8 +288,18 @@ impl StagingLease {
         self.job_dir.join(format!("src_{file_name}"))
     }
 
-    pub fn staged_output_path(&self, file_stem: &str) -> PathBuf {
-        self.job_dir.join(format!("{file_stem}.av1.mkv"))
+    pub fn staged_clean_input_path(&self, file_stem: &str) -> PathBuf {
+        self.job_dir.join(format!("clean_{file_stem}.mkv"))
+    }
+
+    pub fn staged_output_path(
+        &self,
+        file_stem: &str,
+        codec: VideoCodec,
+        format: OutputFormat,
+    ) -> PathBuf {
+        self.job_dir
+            .join(format!("{file_stem}.{}.{}", codec.as_str(), format.extension()))
     }
 
     pub fn ab_av1_temp_dir(&self) -> PathBuf {

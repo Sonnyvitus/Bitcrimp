@@ -38,6 +38,8 @@ interface HistoryViewProps {
   onRemoveSkipEntry: (sourcePath: string) => Promise<void>;
   onClearSkipList: () => Promise<void>;
   onClearHistory: () => Promise<void>;
+  onRetryHistoryEntry: (historyId: string) => Promise<void>;
+  onRetryFailedHistory: () => Promise<void>;
   onRevealPath: (path: string) => Promise<void>;
 }
 
@@ -113,6 +115,8 @@ export function HistoryView({
   onRemoveSkipEntry,
   onClearSkipList,
   onClearHistory,
+  onRetryHistoryEntry,
+  onRetryFailedHistory,
   onRevealPath,
 }: HistoryViewProps) {
   const { lang, pick } = useI18n();
@@ -272,6 +276,21 @@ export function HistoryView({
               {pick("Merkliste", "Skip List")} ({skipList.length})
             </button>
           </div>
+
+          {tab === "history" && stats.failed > 0 && (
+            <button
+              type="button"
+              onClick={() => void onRetryFailedHistory()}
+              className="mp-btn"
+              title={pick(
+                "Alle fehlgeschlagenen Videos erneut einreihen und starten",
+                "Re-enqueue and restart all failed videos"
+              )}
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              {pick("Fehler neu starten", "Retry Failed")} ({stats.failed})
+            </button>
+          )}
 
           {tab === "history" && history.length > 0 && (
             <button
@@ -632,6 +651,19 @@ export function HistoryView({
                           >
                             <FolderOpen className="h-3.5 w-3.5" />
                           </button>
+                          {item.status === "failed" && (
+                            <button
+                              type="button"
+                              onClick={() => void onRetryHistoryEntry(item.id)}
+                              className="mp-icon-btn"
+                              title={pick(
+                                "Fehlgeschlagenes Video neu starten",
+                                "Restart failed video"
+                              )}
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                            </button>
+                          )}
                           {item.errorLog && (
                             <button
                               type="button"

@@ -10,6 +10,7 @@ import {
   Info,
   RefreshCw,
   Save,
+  ScrollText,
   SlidersHorizontal,
   Trash2,
   Workflow,
@@ -21,6 +22,7 @@ import { useI18n } from "../lib/i18n";
 import {
   checkTools,
   cleanupTempFiles,
+  detectEncoders,
   downloadTool,
   isTauriRuntime,
 } from "../lib/tauri";
@@ -29,12 +31,17 @@ import type {
   AppLanguage,
   AppSettings,
   AudioMode,
+  EncoderBackend,
+  EncoderCapabilities,
+  EncoderProbeInfo,
   EncoderProfile,
+  OutputFormat,
   QualityMetric,
   SearchSpeed,
   SmartAudioSurround,
   ThemePreference,
   ToolsStatus,
+  VideoCodec,
 } from "../types/bitcrimp";
 
 interface SettingsViewProps {
@@ -42,6 +49,7 @@ interface SettingsViewProps {
   settings: AppSettings;
   onSave: (updated: AppSettings) => Promise<void>;
   onOpenPipeline: () => void;
+  onOpenChangelog: () => void;
   pendingUpdate: Update | null;
   updateStatusText: string | null;
   checkingUpdate: boolean;
@@ -56,6 +64,7 @@ export function SettingsView({
   settings,
   onSave,
   onOpenPipeline,
+  onOpenChangelog,
   pendingUpdate,
   updateStatusText,
   checkingUpdate,
@@ -69,12 +78,20 @@ export function SettingsView({
   const [skipCodecsInput, setSkipCodecsInput] = useState(
     settings.skipCodecs.join(", ")
   );
+  const [keepAudioLangsInput, setKeepAudioLangsInput] = useState(
+    settings.keepAudioLanguages.join(", ")
+  );
+  const [keepSubtitleLangsInput, setKeepSubtitleLangsInput] = useState(
+    settings.keepSubtitleLanguages.join(", ")
+  );
   const [saving, setSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false);
 
   const [toolsStatus, setToolsStatus] = useState<ToolsStatus | null>(null);
   const [checkingTools, setCheckingTools] = useState(false);
+  const [encoderCaps, setEncoderCaps] = useState<EncoderCapabilities | null>(null);
+  const [checkingEncoders, setCheckingEncoders] = useState(false);
   const [downloadingTool, setDownloadingTool] = useState<string | null>(null);
   const [toolMessage, setToolMessage] = useState<string | null>(null);
   const [cleanupMessage, setCleanupMessage] = useState<string | null>(null);
@@ -82,10 +99,13 @@ export function SettingsView({
   useEffect(() => {
     setDraft(settings);
     setSkipCodecsInput(settings.skipCodecs.join(", "));
+    setKeepAudioLangsInput(settings.keepAudioLanguages.join(", "));
+    setKeepSubtitleLangsInput(settings.keepSubtitleLanguages.join(", "));
   }, [settings]);
 
   useEffect(() => {
     void refreshTools();
+    void refreshEncoders(false);
   }, []);
 
   async function refreshTools() {
@@ -95,6 +115,18 @@ export function SettingsView({
       setToolsStatus(status);
     } finally {
       setCheckingTools(false);
+    }
+  }
+
+  async function refreshEncoders(forceRefresh: boolean) {
+    setCheckingEncoders(true);
+    try {
+      const caps = await detectEncoders(forceRefresh);
+      setEncoderCaps(caps);
+    } catch {
+      setEncoderCaps(null);
+    } finally {
+      setCheckingEncoders(false);
     }
   }
 
@@ -110,6 +142,7 @@ export function SettingsView({
         )
       );
       await refreshTools();
+      await refreshEncoders(false);
     } catch (err) {
       setToolMessage(
         pick(
@@ -173,10 +206,20 @@ export function SettingsView({
         .split(",")
         .map((c) => c.trim().toLowerCase())
         .filter((c) => c.length > 0);
+      const parsedAudioLangs = keepAudioLangsInput
+        .split(",")
+        .map((c) => c.trim().toLowerCase())
+        .filter((c) => c.length > 0);
+      const parsedSubtitleLangs = keepSubtitleLangsInput
+        .split(",")
+        .map((c) => c.trim().toLowerCase())
+        .filter((c) => c.length > 0);
 
       const saved = {
         ...draft,
         skipCodecs: parsedCodecs.length > 0 ? parsedCodecs : ["av1", "hevc"],
+        keepAudioLanguages: parsedAudioLangs,
+        keepSubtitleLanguages: parsedSubtitleLangs,
       };
       await onSave(saved);
       setSaveMessage(
@@ -185,6 +228,7 @@ export function SettingsView({
           : "Einstellungen in SQLite gespeichert."
       );
       await refreshTools();
+      await refreshEncoders(false);
     } catch (err) {
       setSaveMessage(
         pick(
@@ -271,7 +315,7 @@ export function SettingsView({
                   "– Originale werden niemals gelöscht; neue Dateien landen als",
                   "– originals are never deleted; new files are saved as"
                 )}{" "}
-                <code>.av1.mkv</code>{" "}
+                <code>.{draft.videoCodec}.{draft.outputFormat}</code>{" "}
                 {pick(
                   "neben dem Original oder im Test-Ausgabeordner.",
                   "next to the original or in the test output folder."
@@ -281,8 +325,8 @@ export function SettingsView({
             <HelpTip
               label={pick("Testmodus (Dry-Run)", "Dry-Run Mode")}
               text={pick(
-                "Schützt deine Originale: Im Testmodus wird die neue AV1-Datei nur zusätzlich als .av1.mkv gespeichert, damit du Bildqualität und Größe risikofrei prüfen kannst.",
-                "Protects your originals: in Dry-Run mode the new AV1 file is saved alongside as .av1.mkv so you can safely inspect picture quality and size."
+                `Schützt deine Originale: Im Testmodus wird die neue Datei nur zusätzlich als .${draft.videoCodec}.${draft.outputFormat} gespeichert, damit du Bildqualität und Größe risikofrei prüfen kannst.`,
+                `Protects your originals: in Dry-Run mode the new file is saved alongside as .${draft.videoCodec}.${draft.outputFormat} so you can safely inspect picture quality and size.`
               )}
             />
           </div>
@@ -329,8 +373,8 @@ export function SettingsView({
               "Optional Dry-Run output folder (empty = next to original)"
             )}
             tooltip={pick(
-              "Bleibt das Feld leer, landet die Testdatei (.av1.mkv) direkt im selben Ordner wie das Original. Mit Ordnerpfad werden alle Testdateien zentral dort abgelegt.",
-              "When left empty, the test file (.av1.mkv) is placed in the same folder as the original. With a folder path set, all test outputs go there."
+              `Bleibt das Feld leer, landet die Testdatei (.${draft.videoCodec}.${draft.outputFormat}) direkt im selben Ordner wie das Original. Mit Ordnerpfad werden alle Testdateien zentral dort abgelegt.`,
+              `When left empty, the test file (.${draft.videoCodec}.${draft.outputFormat}) is placed in the same folder as the original. With a folder path set, all test outputs go there.`
             )}
           >
             <div className="flex gap-2">
@@ -387,6 +431,108 @@ export function SettingsView({
         </div>
 
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <Field
+            label={pick("Ziel-Codec", "Target Codec")}
+            tooltip={pick(
+              "AV1 spart am meisten Speicherplatz (empfohlen). HEVC (H.265) wird auch von älteren Grafikkarten per Hardware unterstützt; H.264 bietet maximale Geräte-Kompatibilität.",
+              "AV1 delivers the highest space savings (recommended). HEVC (H.265) is hardware-accelerated even on older GPUs; H.264 offers maximum device compatibility."
+            )}
+          >
+            <select
+              value={draft.videoCodec}
+              onChange={(e) =>
+                setDraft({ ...draft, videoCodec: e.target.value as VideoCodec })
+              }
+              className="mp-input"
+            >
+              <option value="av1">
+                {pick(
+                  "AV1 (Empfohlen – beste Ersparnis)",
+                  "AV1 (Recommended – best savings)"
+                )}
+              </option>
+              <option value="hevc">
+                {pick(
+                  "HEVC / H.265 (ideal für ältere GPUs)",
+                  "HEVC / H.265 (great for older GPUs)"
+                )}
+              </option>
+              <option value="h264">
+                {pick(
+                  "H.264 / AVC (maximale Kompatibilität)",
+                  "H.264 / AVC (maximum compatibility)"
+                )}
+              </option>
+            </select>
+          </Field>
+
+          <Field
+            label={pick("Hardware / Encoder", "Hardware / Encoder")}
+            tooltip={pick(
+              "Automatisch (Empfohlen) wählt automatisch die schnellste funktionierende Hardware auf diesem PC (NVIDIA NVENC → Intel QSV → AMD AMF → CPU-Software).",
+              "Auto (Recommended) automatically picks the fastest working encoder on this PC (NVIDIA NVENC → Intel QSV → AMD AMF → CPU software)."
+            )}
+          >
+            <select
+              value={draft.encoderBackend}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  encoderBackend: e.target.value as EncoderBackend,
+                })
+              }
+              className="mp-input"
+            >
+              <option value="auto">
+                {pick(
+                  "Automatisch (Empfohlen – beste verfügbare Hardware)",
+                  "Automatic (Recommended – best available hardware)"
+                )}
+              </option>
+              <option value="nvenc">NVIDIA (NVENC)</option>
+              <option value="qsv">Intel (Quick Sync / Arc)</option>
+              <option value="amf">AMD (AMF / Radeon)</option>
+              <option value="cpu">
+                {pick(
+                  "CPU (Software – libsvtav1 / x265 / x264)",
+                  "CPU (Software – libsvtav1 / x265 / x264)"
+                )}
+              </option>
+            </select>
+          </Field>
+
+          <Field
+            label={pick("Zielformat (Container)", "Output Format (Container)")}
+            tooltip={pick(
+              "MKV (Matroska) unterstützt praktisch alle Tonspuren (inkl. DTS/TrueHD), Kapitel und Untertitel verlustfrei. MP4 bietet maximale Kompatibilität mit Apple, Browsern und Smart-TVs (inkl. faststart & hvc1; Bild-Untertitel wie PGS werden automatisch weggelassen).",
+              "MKV (Matroska) supports almost all audio tracks (including DTS/TrueHD), chapters, and subtitles losslessly. MP4 offers maximum compatibility with Apple devices, browsers, and Smart TVs (adds faststart & hvc1; bitmap subtitles like PGS are automatically omitted)."
+            )}
+          >
+            <select
+              value={draft.outputFormat}
+              onChange={(e) =>
+                setDraft({
+                  ...draft,
+                  outputFormat: e.target.value as OutputFormat,
+                })
+              }
+              className="mp-input"
+            >
+              <option value="mkv">
+                {pick(
+                  "MKV (Matroska – Empfohlen für alle Spuren)",
+                  "MKV (Matroska – Recommended for all tracks)"
+                )}
+              </option>
+              <option value="mp4">
+                {pick(
+                  "MP4 (Maximale Geräte-Kompatibilität)",
+                  "MP4 (Maximum device compatibility)"
+                )}
+              </option>
+            </select>
+          </Field>
+
           <Field
             label={pick("Tonspuren (Audio)", "Audio Tracks")}
             tooltip={pick(
@@ -454,6 +600,91 @@ export function SettingsView({
           </Field>
 
           <Field
+            label={pick(
+              "Tonspuren-Sprachen behalten (leer = alle)",
+              "Keep Audio Languages (empty = all)"
+            )}
+            tooltip={pick(
+              "Filtert fremde Tonspuren vorab heraus (z. B. de, en). Kommagetrennt eingeben (de/ger/deutsch, en/eng, ja/jpn). Schutz: Passt keine Tonspur, bleiben sicherheitshalber alle erhalten.",
+              "Filters out unwanted audio tracks before encoding (e.g. de, en). Enter comma-separated codes. Safety guard: if no audio track matches, all audio tracks are kept."
+            )}
+          >
+            <input
+              type="text"
+              value={keepAudioLangsInput}
+              onChange={(e) => setKeepAudioLangsInput(e.target.value)}
+              placeholder={pick("Alle behalten (z. B. de, en)", "Keep all (e.g. de, en)")}
+              className="mp-input"
+            />
+            <div className="mt-1 flex flex-wrap gap-1">
+              {[
+                { label: pick("Alle", "All"), val: "" },
+                { label: pick("Deutsch", "German"), val: "de" },
+                { label: pick("DE + EN", "DE + EN"), val: "de, en" },
+                { label: pick("Englisch", "English"), val: "en" },
+              ].map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => setKeepAudioLangsInput(preset.val)}
+                  className="rounded border px-1.5 py-0.5 text-[11px] hover:opacity-80"
+                  style={{
+                    backgroundColor: "var(--mp-surface-subtle)",
+                    borderColor: "var(--mp-border)",
+                    color: "var(--mp-text-muted)",
+                  }}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </Field>
+
+          <Field
+            label={pick(
+              "Untertitel-Sprachen behalten (leer = alle)",
+              "Keep Subtitle Languages (empty = all)"
+            )}
+            tooltip={pick(
+              "Behält nur Untertitel in diesen Sprachen (z. B. de, en). Mit „none“ werden alle Untertitel entfernt; leer lässt alle Spuren unverändert.",
+              "Keeps only subtitles in these languages (e.g. de, en). Enter 'none' to remove all subtitles, or leave empty to keep all tracks."
+            )}
+          >
+            <input
+              type="text"
+              value={keepSubtitleLangsInput}
+              onChange={(e) => setKeepSubtitleLangsInput(e.target.value)}
+              placeholder={pick(
+                "Alle behalten (z. B. de, en oder none)",
+                "Keep all (e.g. de, en or none)"
+              )}
+              className="mp-input"
+            />
+            <div className="mt-1 flex flex-wrap gap-1">
+              {[
+                { label: pick("Alle", "All"), val: "" },
+                { label: pick("Deutsch", "German"), val: "de" },
+                { label: pick("DE + EN", "DE + EN"), val: "de, en" },
+                { label: pick("Keine", "None"), val: "none" },
+              ].map((preset) => (
+                <button
+                  key={preset.label}
+                  type="button"
+                  onClick={() => setKeepSubtitleLangsInput(preset.val)}
+                  className="rounded border px-1.5 py-0.5 text-[11px] hover:opacity-80"
+                  style={{
+                    backgroundColor: "var(--mp-surface-subtle)",
+                    borderColor: "var(--mp-border)",
+                    color: "var(--mp-text-muted)",
+                  }}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
+          </Field>
+
+          <Field
             className="sm:col-span-2"
             label={pick("Stichproben-Analyse", "Sample Analysis")}
             tooltip={pick(
@@ -512,8 +743,8 @@ export function SettingsView({
               </strong>{" "}
               <span style={{ color: "var(--mp-text-muted)" }}>
                 {pick(
-                  "– Erkennt HDR-Signale über ffprobe und übergibt exakte Farbraum-Flags an NVENC 10-Bit.",
-                  "– detects HDR via ffprobe and passes exact color space metadata to 10-bit NVENC."
+                  "– Erkennt HDR-Signale über ffprobe und übergibt exakte Farbraum-Flags bei 10-Bit-Codecs (AV1 / HEVC).",
+                  "– detects HDR via ffprobe and passes exact color space metadata on 10-bit codecs (AV1 / HEVC)."
                 )}
               </span>
             </span>
@@ -526,6 +757,14 @@ export function SettingsView({
             )}
           />
         </div>
+
+        <EncoderDetectionBox
+          codec={draft.videoCodec}
+          backend={draft.encoderBackend}
+          capabilities={encoderCaps}
+          checking={checkingEncoders}
+          onRefresh={() => void refreshEncoders(true)}
+        />
       </Section>
 
       {/* Sprache & Erscheinungsbild */}
@@ -904,10 +1143,10 @@ export function SettingsView({
             </Field>
 
             <Field
-              label={pick("NVENC-Profil", "NVENC Profile")}
+              label={pick("Encoder-Profil", "Encoder Profile")}
               tooltip={pick(
-                "UHQ (p7 / uhq) holt die kleinsten Dateien bei maximaler Detailtreue heraus (ideal für 24/7). Schnell (p6 / hq) spart Encode-Zeit bei minimal größeren Dateien.",
-                "UHQ (p7 / uhq) delivers the smallest files at highest detail retention (ideal 24/7). Fast (p6 / hq) saves time with slightly larger files."
+                "Maximale Qualität (UHQ / Slow) holt die kleinsten Dateien bei höchster Detailtreue heraus (ideal für 24/7). Schnell / Ausgewogen (HQ / Medium) spart Encode-Zeit bei minimal größeren Dateien.",
+                "Maximum Quality (UHQ / Slow) delivers the smallest files at highest detail retention (ideal 24/7). Fast / Balanced (HQ / Medium) saves time with slightly larger files."
               )}
             >
               <select
@@ -921,30 +1160,43 @@ export function SettingsView({
                 className="mp-input"
               >
                 <option value="uhq">
-                  {pick("24/7 Maximale Qualität (p7 / uhq)", "24/7 Maximum Quality (p7 / uhq)")}
+                  {pick(
+                    "24/7 Maximale Qualität (UHQ / Slow)",
+                    "24/7 Maximum Quality (UHQ / Slow)"
+                  )}
                 </option>
                 <option value="hq">
-                  {pick("Schnell (p6 / hq)", "Fast (p6 / hq)")}
+                  {pick(
+                    "Schnell / Ausgewogen (HQ / Medium)",
+                    "Fast / Balanced (HQ / Medium)"
+                  )}
                 </option>
               </select>
             </Field>
 
             <Field
-              label={pick("AQ-Stärke (aq-strength)", "AQ Strength (aq-strength)")}
+              label={pick(
+                "AQ-Stärke (nur NVIDIA NVENC)",
+                "AQ Strength (NVIDIA NVENC only)"
+              )}
               tooltip={pick(
-                "Adaptive Quantization (1–15, Standard: 8). Höhere Werte schützen feine Strukturen wie Hauttöne und dunkle Szenen vor Blockbildung.",
-                "Adaptive Quantization (1–15, default: 8). Higher values protect subtle textures like skin tones and dark gradients from blocking."
+                "Adaptive Quantization für NVIDIA NVENC (1–15, Standard: 8). Höhere Werte schützen feine Strukturen wie Hauttöne und dunkle Szenen vor Blockbildung.",
+                "Adaptive Quantization for NVIDIA NVENC (1–15, default: 8). Higher values protect subtle textures like skin tones and dark gradients from blocking."
               )}
             >
               <input
                 type="number"
                 min={1}
                 max={15}
+                disabled={
+                  draft.encoderBackend !== "auto" &&
+                  draft.encoderBackend !== "nvenc"
+                }
                 value={draft.aqStrength}
                 onChange={(e) =>
                   setDraft({ ...draft, aqStrength: Number(e.target.value) || 8 })
                 }
-                className="mp-input tabular-nums"
+                className="mp-input tabular-nums disabled:opacity-50"
               />
             </Field>
 
@@ -1112,6 +1364,15 @@ export function SettingsView({
 
             <button
               type="button"
+              onClick={onOpenChangelog}
+              className="mp-btn"
+            >
+              <ScrollText className="h-3.5 w-3.5" />
+              Changelog
+            </button>
+
+            <button
+              type="button"
               onClick={() => void onCheckUpdates()}
               disabled={checkingUpdate || installingUpdate}
               className="mp-btn"
@@ -1176,8 +1437,8 @@ export function SettingsView({
         open={confirmReplaceOpen}
         title={pick("Ersetzen-Modus wirklich aktivieren?", "Enable Replace Mode?")}
         description={pick(
-          "Im Ersetzen-Modus werden Originaldateien nach erfolgreichem Encoding, Laufzeit- und Größenschutzprüfung sowie exaktem Byte-Vergleich auf dem NAS durch die neue AV1-MKV-Datei ersetzt und anschließend gelöscht.",
-          "In Replace Mode, original files are replaced with the new AV1 MKV and deleted once encoding, duration/size guards, and exact NAS byte-level verification succeed."
+          `Im Ersetzen-Modus werden Originaldateien nach erfolgreichem Encoding, Laufzeit- und Größenschutzprüfung sowie exaktem Byte-Vergleich auf dem NAS durch die neue ${draft.outputFormat.toUpperCase()}-Datei ersetzt und anschließend gelöscht.`,
+          `In Replace Mode, original files are replaced with the new ${draft.outputFormat.toUpperCase()} file and deleted once encoding, duration/size guards, and exact NAS byte-level verification succeed.`
         )}
         confirmLabel={pick("Ersetzen-Modus aktivieren", "Enable Replace Mode")}
         destructive
@@ -1246,6 +1507,184 @@ function Field({
         {tooltip && <HelpTip label={label} text={tooltip} />}
       </div>
       {children}
+    </div>
+  );
+}
+
+const BACKEND_PRIORITY: Exclude<EncoderBackend, "auto">[] = [
+  "nvenc",
+  "qsv",
+  "amf",
+  "cpu",
+];
+
+function fallbackEncoderName(
+  codec: VideoCodec,
+  backend: Exclude<EncoderBackend, "auto">
+): string {
+  if (backend === "cpu") {
+    if (codec === "av1") return "libsvtav1";
+    if (codec === "hevc") return "libx265";
+    return "libx264";
+  }
+  return `${codec}_${backend}`;
+}
+
+function resolvePreviewEncoder(
+  codec: VideoCodec,
+  backend: EncoderBackend,
+  encoders: EncoderProbeInfo[]
+): { encoder: string; backend: Exclude<EncoderBackend, "auto">; available: boolean } {
+  if (backend === "auto") {
+    for (const candidate of BACKEND_PRIORITY) {
+      const match = encoders.find(
+        (e) => e.codec === codec && e.backend === candidate && e.available
+      );
+      if (match) {
+        return {
+          encoder: match.encoder,
+          backend: candidate,
+          available: true,
+        };
+      }
+    }
+    return {
+      encoder: fallbackEncoderName(codec, "cpu"),
+      backend: "cpu",
+      available: false,
+    };
+  }
+
+  const exact = encoders.find((e) => e.codec === codec && e.backend === backend);
+  return {
+    encoder: exact?.encoder ?? fallbackEncoderName(codec, backend),
+    backend,
+    available: exact?.available ?? false,
+  };
+}
+
+function EncoderDetectionBox({
+  codec,
+  backend,
+  capabilities,
+  checking,
+  onRefresh,
+}: {
+  codec: VideoCodec;
+  backend: EncoderBackend;
+  capabilities: EncoderCapabilities | null;
+  checking: boolean;
+  onRefresh: () => void;
+}) {
+  const { pick } = useI18n();
+  const encoders = capabilities?.encoders ?? [];
+  const hasProbes = encoders.length > 0;
+  const preview = resolvePreviewEncoder(codec, backend, encoders);
+  const availableEncoders = encoders.filter((e) => e.available);
+
+  return (
+    <div
+      className="mt-3 rounded border px-3 py-2.5 text-xs"
+      style={{
+        backgroundColor: "var(--mp-surface-subtle)",
+        borderColor: "var(--mp-border)",
+      }}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span style={{ color: "var(--mp-text-muted)" }}>
+            {pick("Aktiver Encoder:", "Active Encoder:")}
+          </span>
+          <code
+            className="rounded border px-1.5 py-0.5 font-mono text-[11px] font-semibold"
+            style={{
+              backgroundColor: "var(--mp-surface)",
+              borderColor: "var(--mp-border)",
+            }}
+          >
+            {preview.encoder}
+          </code>
+          {hasProbes && (
+            <span
+              className="inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium"
+              style={{
+                backgroundColor: preview.available
+                  ? "var(--mp-status-ok-bg)"
+                  : "var(--mp-status-warn-bg)",
+                borderColor: "var(--mp-border)",
+                color: preview.available
+                  ? "var(--mp-status-ok)"
+                  : "var(--mp-status-warn)",
+              }}
+            >
+              {preview.available ? (
+                <CheckCircle2 className="h-3 w-3" />
+              ) : (
+                <AlertTriangle className="h-3 w-3" />
+              )}
+              {preview.available
+                ? pick("Bereit", "Ready")
+                : pick("Nicht unterstützt", "Not supported")}
+            </span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          disabled={checking}
+          onClick={onRefresh}
+          className="mp-btn"
+        >
+          <RefreshCw
+            className={`h-3 w-3 ${checking ? "animate-spin" : ""}`}
+          />
+          {checking
+            ? pick("Prüfe Hardware...", "Checking hardware...")
+            : pick("Hardware neu prüfen", "Re-check Hardware")}
+        </button>
+      </div>
+
+      {hasProbes && !preview.available && (
+        <p
+          className="mt-2 text-[11px]"
+          style={{ color: "var(--mp-status-warn)" }}
+        >
+          {pick(
+            "Diese Kombination wird auf diesem PC aktuell nicht unterstützt. Wähle unter „Hardware / Encoder“ am besten „Automatisch“ oder einen anderen Ziel-Codec (z. B. HEVC / H.264).",
+            "This combination is not supported on this PC. Switch 'Hardware / Encoder' to 'Automatic' or select another target codec (e.g. HEVC / H.264)."
+          )}
+        </p>
+      )}
+
+      {availableEncoders.length > 0 && (
+        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+          <span
+            className="text-[11px]"
+            style={{ color: "var(--mp-text-muted)" }}
+          >
+            {pick("Erkannt:", "Detected:")}
+          </span>
+          {availableEncoders.map((item) => (
+            <span
+              key={item.encoder}
+              className="rounded border px-1.5 py-0.5 font-mono text-[11px]"
+              style={{
+                backgroundColor:
+                  item.encoder === preview.encoder
+                    ? "var(--mp-accent-soft)"
+                    : "var(--mp-surface)",
+                borderColor: "var(--mp-border)",
+                color:
+                  item.encoder === preview.encoder
+                    ? "var(--mp-accent)"
+                    : "var(--mp-text-muted)",
+              }}
+            >
+              {item.encoder}
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

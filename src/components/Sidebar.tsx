@@ -2,6 +2,7 @@ import {
   Activity,
   History,
   ListOrdered,
+  ScrollText,
   Settings,
   ShieldAlert,
   ShieldCheck,
@@ -25,6 +26,7 @@ interface SidebarProps {
   updateAvailable: boolean;
   language: AppLanguage;
   onChangeLanguage: (lang: AppLanguage) => void;
+  onOpenChangelog: () => void;
 }
 
 export function Sidebar({
@@ -37,6 +39,7 @@ export function Sidebar({
   updateAvailable,
   language,
   onChangeLanguage,
+  onOpenChangelog,
 }: SidebarProps) {
   const { lang, pick } = useI18n();
 
@@ -85,7 +88,7 @@ export function Sidebar({
           className="flex items-center justify-between border-b px-4 py-3"
           style={{ borderColor: "var(--mp-border)" }}
         >
-          <div>
+          <div className="min-w-0">
             <div className="text-sm font-semibold tracking-tight">Bitcrimp</div>
             <div
               className="tabular-nums text-[11px]"
@@ -94,6 +97,17 @@ export function Sidebar({
               v{version} · {formatSchedulerState(schedulerState, lang)}
             </div>
           </div>
+          <button
+            type="button"
+            onClick={onOpenChangelog}
+            className="mp-icon-btn shrink-0"
+            title={pick(
+              "Changelog / Was ist neu anzeigen",
+              "Show changelog / What's new"
+            )}
+          >
+            <ScrollText className="h-3.5 w-3.5" />
+          </button>
         </div>
 
         <nav

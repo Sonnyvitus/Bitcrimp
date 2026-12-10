@@ -21,10 +21,27 @@ export function PipelineView({ settings, onOpenSettings }: PipelineViewProps) {
           maximumFractionDigits: 1,
         });
   const maxEncodedPct = Math.max(10, 100 - settings.minSavingsPercent);
+  const codecLabel =
+    settings.videoCodec === "av1"
+      ? "AV1"
+      : settings.videoCodec === "hevc"
+        ? "HEVC"
+        : "H.264";
+  const bitLabel = settings.videoCodec === "h264" ? "8-Bit" : "10-Bit";
+  const backendLabel =
+    settings.encoderBackend === "auto"
+      ? pick("Auto (NVENC → QSV → AMF → CPU)", "Auto (NVENC → QSV → AMF → CPU)")
+      : settings.encoderBackend === "nvenc"
+        ? "NVIDIA NVENC"
+        : settings.encoderBackend === "qsv"
+          ? "Intel QSV"
+          : settings.encoderBackend === "amf"
+            ? "AMD AMF"
+            : "CPU (Software)";
   const profileLabel =
     settings.encoderProfile === "uhq"
-      ? pick("24/7 Maximale Qualität (p7 / uhq)", "24/7 Maximum Quality (p7 / uhq)")
-      : pick("Schnell (p6 / hq)", "Fast (p6 / hq)");
+      ? pick("24/7 Maximale Qualität (UHQ / Slow)", "24/7 Maximum Quality (UHQ / Slow)")
+      : pick("Schnell / Ausgewogen (HQ / Medium)", "Fast / Balanced (HQ / Medium)");
 
   const audioLabel = (() => {
     if (settings.audioMode === "auto") {
@@ -46,6 +63,27 @@ export function PipelineView({ settings, onOpenSettings }: PipelineViewProps) {
   const hdrLabel = settings.preserveHdrMetadata
     ? pick("HDR10 / HLG / BT.2020 automatisch erhalten", "HDR10 / HLG / BT.2020 preserved automatically")
     : pick("HDR-Metadaten-Übergabe deaktiviert", "HDR metadata pass-through disabled");
+
+  const langFilterLabel = (() => {
+    const parts: string[] = [];
+    if (settings.keepAudioLanguages.length > 0) {
+      parts.push(
+        pick(
+          `Audio: ${settings.keepAudioLanguages.join(", ").toUpperCase()}`,
+          `Audio: ${settings.keepAudioLanguages.join(", ").toUpperCase()}`
+        )
+      );
+    }
+    if (settings.keepSubtitleLanguages.length > 0) {
+      parts.push(
+        pick(
+          `Untertitel: ${settings.keepSubtitleLanguages.join(", ").toUpperCase()}`,
+          `Subtitles: ${settings.keepSubtitleLanguages.join(", ").toUpperCase()}`
+        )
+      );
+    }
+    return parts.length > 0 ? ` · ${parts.join(" · ")}` : "";
+  })();
 
   const steps: {
     nr: number;
@@ -106,28 +144,31 @@ export function PipelineView({ settings, onOpenSettings }: PipelineViewProps) {
     },
     {
       nr: 5,
-      title: pick("AV1-Transcode (NVENC 10-Bit)", "AV1 Transcode (NVENC 10-Bit)"),
-      summary: pick(
-        "Erst wenn die Stichprobe genug Ersparnis verspricht, kodiert NVENC das Video in 10-Bit – inklusive Smart Audio und optionalem HDR-Farbraum-Erhalt.",
-        "Only after sample search confirms sufficient savings does NVENC encode the video in 10-bit – including Smart Audio and optional HDR color space preservation."
+      title: pick(
+        `${codecLabel}-Transcode (${backendLabel} · ${bitLabel})`,
+        `${codecLabel} Transcode (${backendLabel} · ${bitLabel})`
       ),
-      activeConfig: `${profileLabel} · aq=${settings.aqStrength} · ${audioLabel}`,
+      summary: pick(
+        "Erst wenn die Stichprobe genug Ersparnis verspricht, kodiert der gewählte Hardware- oder CPU-Encoder das Video – inklusive Smart Audio und optionalem HDR-Farbraum-Erhalt bei 10-Bit.",
+        "Only after sample search confirms sufficient savings does the selected GPU or CPU encoder transcode the video – including Smart Audio and optional 10-bit HDR color preservation."
+      ),
+      activeConfig: `${codecLabel} · ${backendLabel} · ${profileLabel} · ${audioLabel}${langFilterLabel}`,
     },
     {
       nr: 6,
       title: pick("Verifizierung & Auslieferung", "Verification & Delivery"),
       summary: pick(
-        "Prüft fertigen AV1-Stream, Laufzeit (max. 3 % / 5 s Toleranz) und echte Dateigröße. Erst nach bestandenem Check wird die Datei aufs NAS übertragen.",
-        "Checks the finished AV1 stream, duration (max 3% / 5s tolerance), and final file size. Only after passing all checks is the file written to the NAS."
+        `Prüft fertigen ${codecLabel}-Stream, Laufzeit (max. 3 % / 5 s Toleranz) und echte Dateigröße. Erst nach bestandenem Check wird die Datei aufs NAS übertragen.`,
+        `Checks the finished ${codecLabel} stream, duration (max 3% / 5s tolerance), and final file size. Only after passing all checks is the file written to the NAS.`
       ),
       activeConfig: settings.dryRun
         ? pick(
-            "Testmodus aktiv: .av1.mkv (Original bleibt unberührt)",
-            "Dry-Run active: .av1.mkv (original stays untouched)"
+            `Testmodus aktiv: .${settings.videoCodec}.${settings.outputFormat} (Original bleibt unberührt)`,
+            `Dry-Run active: .${settings.videoCodec}.${settings.outputFormat} (original stays untouched)`
           )
         : pick(
-            "Ersetzen aktiv: *_tmp.mkv + Byte-Vergleich -> Original ersetzen",
-            "Replace active: *_tmp.mkv + byte verification -> replace original"
+            `Ersetzen aktiv: *_tmp.${settings.outputFormat} + Byte-Vergleich -> Original ersetzen`,
+            `Replace active: *_tmp.${settings.outputFormat} + byte verification -> replace original`
           ),
     },
   ];

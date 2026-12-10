@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check, type Update } from "@tauri-apps/plugin-updater";
+import { ChangelogModal } from "./components/ChangelogModal";
 import { Sidebar } from "./components/Sidebar";
 import { I18nProvider } from "./lib/i18n";
 import {
@@ -21,7 +22,9 @@ import {
   removeQueueJob,
   removeQueueJobs,
   removeSkipEntry,
+  retryFailedHistoryEntries,
   retryFailedJobs,
+  retryHistoryEntry,
   retryQueueJob,
   retryQueueJobs,
   revealInExplorer,
@@ -96,6 +99,7 @@ export function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgressPct, setUpdateProgressPct] = useState<number | null>(null);
+  const [changelogOpen, setChangelogOpen] = useState(false);
 
   const lastCompletedCountRef = useRef<number>(0);
   const lastSchedulerStateRef = useRef<string>("idle");
@@ -421,6 +425,24 @@ export function App() {
     await refreshAllData();
   }
 
+  async function handleRetryHistoryEntry(historyId: string) {
+    const queued = await retryHistoryEntry(historyId);
+    if (queued && scheduler.state === "idle") {
+      const snap = await startScheduler();
+      setScheduler(snap);
+    }
+    await refreshAllData();
+  }
+
+  async function handleRetryFailedHistory() {
+    const count = await retryFailedHistoryEntries();
+    if (count > 0 && scheduler.state === "idle") {
+      const snap = await startScheduler();
+      setScheduler(snap);
+    }
+    await refreshAllData();
+  }
+
   async function handleRemoveJob(jobId: string) {
     await removeQueueJob(jobId);
     await refreshAllData();
@@ -532,6 +554,7 @@ export function App() {
           updateAvailable={pendingUpdate !== null}
           language={activeLanguage}
           onChangeLanguage={(lang) => void handleToggleLanguage(lang)}
+          onOpenChangelog={() => setChangelogOpen(true)}
         />
 
       <main className="flex-1 overflow-y-auto p-4">
@@ -590,6 +613,8 @@ export function App() {
             onRemoveSkipEntry={handleRemoveSkipEntry}
             onClearSkipList={handleClearSkipList}
             onClearHistory={handleClearHistory}
+            onRetryHistoryEntry={handleRetryHistoryEntry}
+            onRetryFailedHistory={handleRetryFailedHistory}
             onRevealPath={handleRevealPath}
           />
         )}
@@ -607,6 +632,7 @@ export function App() {
             settings={settings}
             onSave={handleSaveSettings}
             onOpenPipeline={() => setSection("pipeline")}
+            onOpenChangelog={() => setChangelogOpen(true)}
             pendingUpdate={pendingUpdate}
             updateStatusText={updateStatusText}
             checkingUpdate={checkingUpdate}
@@ -618,6 +644,12 @@ export function App() {
         )}
       </main>
     </div>
+    <ChangelogModal
+      open={changelogOpen}
+      currentVersion={appInfo?.version ?? "1.0.0"}
+      pendingUpdate={pendingUpdate}
+      onClose={() => setChangelogOpen(false)}
+    />
     </I18nProvider>
   );
 }

@@ -77,10 +77,10 @@ pub fn is_video_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Schließt temporäre Bitcrimp-Dateien (`*_tmp_*.mkv`, `.tmp`, `.part`) vom Scan aus.
+/// Schließt temporäre Bitcrimp-Dateien (`*_tmp_*.mkv`, `*_tmp_*.mp4`, `.tmp`, `.part`) vom Scan aus.
 pub fn is_bitcrimp_temp_file(file_name: &str) -> bool {
     let lower = file_name.to_ascii_lowercase();
-    lower.contains("_tmp_") && lower.ends_with(".mkv")
+    lower.contains("_tmp_") && (lower.ends_with(".mkv") || lower.ends_with(".mp4"))
         || lower.ends_with(".tmp")
         || lower.ends_with(".part")
 }

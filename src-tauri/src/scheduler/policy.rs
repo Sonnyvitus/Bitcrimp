@@ -1,4 +1,4 @@
-use crate::models::{AppSettings, EncoderProfile};
+use crate::models::{AppSettings, EncoderBackend, EncoderProfile};
 
 /// Auflösungs-Klasse für den VRAM-Schutz im Scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,11 +51,20 @@ pub fn can_dispatch_job(
     settings: &AppSettings,
 ) -> bool {
     let any_4k_active = active.iter().any(|w| w.tier == ResolutionTier::Uhd4k);
-    let max_slots = if next_tier == ResolutionTier::Uhd4k || any_4k_active {
+    let mut max_slots = if next_tier == ResolutionTier::Uhd4k || any_4k_active {
         usize::from(settings.max_workers_4k.max(1))
     } else {
         usize::from(settings.max_workers_hd.max(1))
     };
+
+    if settings.encoder_backend == EncoderBackend::Cpu {
+        let cpu_cap = if next_tier == ResolutionTier::Uhd4k || any_4k_active {
+            1
+        } else {
+            2
+        };
+        max_slots = max_slots.min(cpu_cap);
+    }
 
     if active.len() >= max_slots {
         return false;
@@ -176,6 +185,47 @@ mod tests {
             ResolutionTier::Uhd4k,
             &one_active,
             Some(8 * GIB),
+            &settings
+        ));
+    }
+
+    #[test]
+    fn caps_cpu_software_encoding_workers() {
+        let mut settings = AppSettings::default();
+        settings.encoder_backend = EncoderBackend::Cpu;
+        settings.max_workers_4k = 4;
+        settings.max_workers_hd = 6;
+
+        // 4K CPU: max 1 Worker
+        assert!(!can_dispatch_job(
+            ResolutionTier::Uhd4k,
+            &[ActiveWorkerSummary {
+                tier: ResolutionTier::Uhd4k,
+            }],
+            None,
+            &settings
+        ));
+
+        // HD CPU: max 2 Worker
+        let one_hd = vec![ActiveWorkerSummary {
+            tier: ResolutionTier::HdOrSmaller,
+        }];
+        let two_hd = vec![
+            ActiveWorkerSummary {
+                tier: ResolutionTier::HdOrSmaller,
+            };
+            2
+        ];
+        assert!(can_dispatch_job(
+            ResolutionTier::HdOrSmaller,
+            &one_hd,
+            None,
+            &settings
+        ));
+        assert!(!can_dispatch_job(
+            ResolutionTier::HdOrSmaller,
+            &two_hd,
+            None,
             &settings
         ));
     }

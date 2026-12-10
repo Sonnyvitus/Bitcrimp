@@ -6,6 +6,9 @@ export type NavSection =
   | "settings";
 
 export type EncoderProfile = "uhq" | "hq";
+export type VideoCodec = "av1" | "hevc" | "h264";
+export type EncoderBackend = "auto" | "nvenc" | "qsv" | "amf" | "cpu";
+export type OutputFormat = "mkv" | "mp4";
 export type QualityMetric = "vmaf" | "xpsnr";
 export type AudioMode = "auto" | "opus96" | "passthrough";
 export type SmartAudioSurround = "copy" | "opus";
@@ -19,6 +22,20 @@ export interface AppInfo {
   dbPath: string;
   platform: string;
   dryRun: boolean;
+}
+
+export interface EncoderProbeInfo {
+  encoder: string;
+  codec: VideoCodec;
+  backend: EncoderBackend;
+  available: boolean;
+}
+
+export interface EncoderCapabilities {
+  encoders: EncoderProbeInfo[];
+  resolvedEncoder: string;
+  resolvedBackend: EncoderBackend;
+  resolvedAvailable: boolean;
 }
 
 export interface AppSettings {
@@ -35,10 +52,15 @@ export interface AppSettings {
   vmafTarget: number;
   xpsnrTarget: number;
   minSavingsPercent: number;
+  videoCodec: VideoCodec;
+  encoderBackend: EncoderBackend;
+  outputFormat: OutputFormat;
   encoderProfile: EncoderProfile;
   aqStrength: number;
   audioMode: AudioMode;
   smartAudioSurround: SmartAudioSurround;
+  keepAudioLanguages: string[];
+  keepSubtitleLanguages: string[];
   preserveHdrMetadata: boolean;
   searchSpeed: SearchSpeed;
   language: AppLanguage;
@@ -140,6 +162,20 @@ export interface DashboardSummary {
   totalSavedBytes: number;
   totalEncodeSecs: number;
   dryRun: boolean;
+}
+
+export interface EncoderProbeInfo {
+  encoder: string;
+  codec: VideoCodec;
+  backend: EncoderBackend;
+  available: boolean;
+}
+
+export interface EncoderCapabilities {
+  encoders: EncoderProbeInfo[];
+  resolvedEncoder: string;
+  resolvedBackend: EncoderBackend;
+  resolvedAvailable: boolean;
 }
 
 export interface HardwareSnapshot {

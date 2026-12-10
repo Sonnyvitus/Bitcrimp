@@ -6,14 +6,15 @@ use tauri::{Emitter, State};
 
 use crate::db::Database;
 use crate::error::AppError;
+use crate::media::encoders;
 use crate::media::ffprobe::{self, ProbeResult};
 use crate::media::nas_lock::NasIoLock;
 use crate::media::scanner::{self, ScanReport};
 use crate::media::staging::{CleanupReport, StagingManager};
 use crate::media::tools::{self, ToolDownloadResult, ToolsStatus};
 use crate::models::{
-    AppInfo, AppSettings, DashboardSummary, HardwareSnapshot, JobHistoryEntry, QueueJob,
-    SchedulerSnapshot, SkipListEntry,
+    AppInfo, AppSettings, DashboardSummary, EncoderCapabilities, HardwareSnapshot, JobHistoryEntry,
+    QueueJob, SchedulerSnapshot, SkipListEntry,
 };
 use crate::scheduler::SchedulerEngine;
 
@@ -116,6 +117,21 @@ pub async fn get_skip_list(state: State<'_, AppState>) -> Result<Vec<SkipListEnt
 pub async fn check_tools(state: State<'_, AppState>) -> Result<ToolsStatus, AppError> {
     let settings = run_db(&state.db, |db| db.get_settings()).await?;
     Ok(tools::check_tools(&settings).await)
+}
+
+#[tauri::command]
+pub async fn detect_encoders(
+    state: State<'_, AppState>,
+    force_refresh: Option<bool>,
+) -> Result<EncoderCapabilities, AppError> {
+    let settings = run_db(&state.db, |db| db.get_settings()).await?;
+    let resolved_tools = tools::resolve_tools(&settings)?;
+    Ok(encoders::detect_capabilities(
+        &resolved_tools.ffmpeg,
+        &settings,
+        force_refresh.unwrap_or(false),
+    )
+    .await)
 }
 
 #[tauri::command]
@@ -222,6 +238,19 @@ pub async fn retry_queue_jobs(
 #[tauri::command]
 pub async fn retry_failed_jobs(state: State<'_, AppState>) -> Result<usize, AppError> {
     run_db(&state.db, |db| db.retry_failed_jobs()).await
+}
+
+#[tauri::command]
+pub async fn retry_history_entry(
+    state: State<'_, AppState>,
+    history_id: String,
+) -> Result<bool, AppError> {
+    run_db(&state.db, move |db| db.retry_history_entry(&history_id)).await
+}
+
+#[tauri::command]
+pub async fn retry_failed_history_entries(state: State<'_, AppState>) -> Result<usize, AppError> {
+    run_db(&state.db, |db| db.retry_failed_history_entries()).await
 }
 
 #[tauri::command]

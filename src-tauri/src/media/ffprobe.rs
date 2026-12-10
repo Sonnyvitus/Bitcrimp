@@ -18,6 +18,15 @@ pub struct AudioStreamInfo {
     pub language: Option<String>,
 }
 
+/// Ausgelesene Untertitel-Information aus `ffprobe`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtitleStreamInfo {
+    pub index: usize,
+    pub codec: String,
+    pub language: Option<String>,
+}
+
 /// Strukturierte Mediendaten aus dem `ffprobe`-Schnellscan.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -28,11 +37,19 @@ pub struct ProbeResult {
     pub bitrate: Option<i64>,
     pub width: i32,
     pub height: i32,
+    #[serde(default)]
+    pub video_stream_index: usize,
+    #[serde(default)]
+    pub has_attached_pic: bool,
     pub video_codec: String,
     pub pix_fmt: Option<String>,
     pub fps: Option<f64>,
     pub audio_streams: Vec<AudioStreamInfo>,
     pub subtitle_count: usize,
+    #[serde(default)]
+    pub subtitle_streams: Vec<SubtitleStreamInfo>,
+    #[serde(default)]
+    pub has_bitmap_subtitles: bool,
     pub is_hdr: bool,
     #[serde(default)]
     pub color_primaries: Option<String>,
@@ -112,10 +129,20 @@ pub fn parse_ffprobe_json(
 ) -> Result<ProbeResult, AppError> {
     let raw: RawFfprobeOutput = serde_json::from_str(json_str)?;
 
-    let video_stream = raw
+    let has_attached_pic = raw.streams.iter().any(|s| {
+        s.codec_type.as_deref() == Some("video")
+            && s.disposition
+                .as_ref()
+                .and_then(|d| d.attached_pic)
+                .unwrap_or(0)
+                != 0
+    });
+
+    let (fallback_video_idx, video_stream) = raw
         .streams
         .iter()
-        .find(|s| {
+        .enumerate()
+        .find(|(_, s)| {
             s.codec_type.as_deref() == Some("video")
                 && s.disposition
                     .as_ref()
@@ -129,6 +156,7 @@ pub fn parse_ffprobe_json(
                 path.display()
             ))
         })?;
+    let video_stream_index = video_stream.index.unwrap_or(fallback_video_idx);
 
     let width = video_stream.width.unwrap_or(0);
     let height = video_stream.height.unwrap_or(0);
@@ -189,7 +217,9 @@ pub fn parse_ffprobe_json(
     ) || color_primaries.as_deref() == Some("bt2020");
 
     let mut audio_streams = Vec::new();
+    let mut subtitle_streams = Vec::new();
     let mut subtitle_count = 0usize;
+    let mut has_bitmap_subtitles = false;
 
     for (fallback_idx, stream) in raw.streams.iter().enumerate() {
         match stream.codec_type.as_deref() {
@@ -214,7 +244,29 @@ pub fn parse_ffprobe_json(
                     language: lang,
                 });
             }
-            Some("subtitle") => subtitle_count += 1,
+            Some("subtitle") => {
+                subtitle_count += 1;
+                let lang = stream
+                    .tags
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("language"))
+                    .map(|(_, v)| v.clone());
+                let sub_codec = stream
+                    .codec_name
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_string());
+                if matches!(
+                    sub_codec.trim().to_ascii_lowercase().as_str(),
+                    "hdmv_pgs_subtitle" | "dvd_subtitle" | "dvb_subtitle" | "xsub"
+                ) {
+                    has_bitmap_subtitles = true;
+                }
+                subtitle_streams.push(SubtitleStreamInfo {
+                    index: stream.index.unwrap_or(fallback_idx),
+                    codec: sub_codec,
+                    language: lang,
+                });
+            }
             _ => {}
         }
     }
@@ -226,11 +278,15 @@ pub fn parse_ffprobe_json(
         bitrate,
         width,
         height,
+        video_stream_index,
+        has_attached_pic,
         video_codec,
         pix_fmt: video_stream.pix_fmt.clone(),
         fps,
         audio_streams,
         subtitle_count,
+        subtitle_streams,
+        has_bitmap_subtitles,
         is_hdr,
         color_primaries,
         color_transfer,
@@ -327,6 +383,8 @@ mod tests {
 
         assert_eq!(res.width, 1920);
         assert_eq!(res.height, 1080);
+        assert_eq!(res.video_stream_index, 0);
+        assert!(!res.has_attached_pic);
         assert_eq!(res.video_codec, "h264");
         assert!(!res.is_hdr);
         assert!((res.duration_secs - 5420.125).abs() < 0.001);
@@ -335,6 +393,35 @@ mod tests {
         assert_eq!(res.audio_streams[0].bitrate, Some(1_536_000));
         assert_eq!(res.audio_streams[0].language.as_deref(), Some("ger"));
         assert_eq!(res.subtitle_count, 1);
+        assert_eq!(res.subtitle_streams.len(), 1);
+        assert_eq!(res.subtitle_streams[0].index, 2);
+        assert_eq!(res.subtitle_streams[0].codec, "subrip");
+        assert!(!res.has_bitmap_subtitles);
+    }
+
+    #[test]
+    fn detects_bitmap_subtitles_for_mp4_safety() {
+        let json = r#"{
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1920,
+                    "height": 1080
+                },
+                {
+                    "index": 1,
+                    "codec_type": "subtitle",
+                    "codec_name": "hdmv_pgs_subtitle"
+                }
+            ],
+            "format": { "duration": "90.0" }
+        }"#;
+
+        let res = parse_ffprobe_json(json, Path::new("bd.mkv"), 1024).expect("PGS JSON");
+        assert_eq!(res.subtitle_count, 1);
+        assert!(res.has_bitmap_subtitles);
     }
 
     #[test]
@@ -367,6 +454,8 @@ mod tests {
 
         let res = parse_ffprobe_json(json, Path::new("movie.mkv"), 1024).expect("4K HDR JSON");
         assert_eq!(res.video_codec, "hevc");
+        assert_eq!(res.video_stream_index, 1);
+        assert!(res.has_attached_pic);
         assert_eq!(res.width, 3840);
         assert!(res.is_hdr);
         assert_eq!(res.color_primaries.as_deref(), Some("bt2020"));

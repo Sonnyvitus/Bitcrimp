@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::AppError;
 use crate::media::ffprobe::{ProbeResult, probe_file};
 use crate::media::nas_lock::NasIoLock;
-use crate::models::{AppSettings, HistoryStatus};
+use crate::models::{AppSettings, HistoryStatus, VideoCodec};
 
 /// Maximale erlaubte Laufzeitabweichung: 3 % oder mindestens 5 Sekunden.
 pub const MAX_DURATION_DRIFT_PCT: f64 = 0.03;
@@ -96,13 +96,15 @@ pub async fn verify_encoded_file(
     ffprobe_bin: &Path,
     source_probe: &ProbeResult,
     encoded_path: &Path,
+    target_codec: VideoCodec,
     min_savings_pct: f64,
 ) -> Result<VerificationReport, AppError> {
     let out_probe = probe_file(ffprobe_bin, encoded_path).await?;
-    if out_probe.video_codec != "av1" {
+    let expected_codec = target_codec.ffprobe_name();
+    if out_probe.video_codec != expected_codec {
         return Err(AppError::Internal(format!(
-            "Verifizierung fehlgeschlagen: Erwarteter Codec 'av1', gefunden '{}'",
-            out_probe.video_codec
+            "Verifizierung fehlgeschlagen: Erwarteter Codec '{}', gefunden '{}'",
+            expected_codec, out_probe.video_codec
         )));
     }
 
@@ -138,9 +140,11 @@ fn build_dry_run_target(source_path: &Path, settings: &AppSettings) -> Result<Pa
             .to_path_buf()
     };
 
-    let candidate = target_dir.join(format!("{stem}.av1.mkv"));
+    let codec_ext = settings.video_codec.as_str();
+    let container_ext = settings.output_format.extension();
+    let candidate = target_dir.join(format!("{stem}.{codec_ext}.{container_ext}"));
     if candidate == source_path {
-        Ok(target_dir.join(format!("{stem}.bitcrimp.av1.mkv")))
+        Ok(target_dir.join(format!("{stem}.bitcrimp.{codec_ext}.{container_ext}")))
     } else {
         Ok(candidate)
     }
@@ -182,6 +186,7 @@ where
         .and_then(|s| s.to_str())
         .ok_or_else(|| AppError::InvalidConfig("Ungültiger Dateiname".to_string()))?;
 
+    let container_ext = settings.output_format.extension();
     let is_dry_run = settings.dry_run || !settings.replace_originals;
     let final_path = if is_dry_run {
         build_dry_run_target(source_path, settings)?
@@ -189,14 +194,14 @@ where
         let parent = source_path
             .parent()
             .ok_or_else(|| AppError::InvalidConfig("Kein Elternordner gefunden".to_string()))?;
-        parent.join(format!("{stem}.mkv"))
+        parent.join(format!("{stem}.{container_ext}"))
     };
 
     let target_dir = final_path
         .parent()
         .ok_or_else(|| AppError::InvalidConfig("Kein Zielordner gefunden".to_string()))?
         .to_path_buf();
-    let nas_tmp_path = target_dir.join(format!("{stem}_tmp_{short_id}.mkv"));
+    let nas_tmp_path = target_dir.join(format!("{stem}_tmp_{short_id}.{container_ext}"));
 
     // 1. Sequenziell aufs NAS kopieren
     let copied_bytes = nas_lock
@@ -363,6 +368,21 @@ mod tests {
         assert_eq!(outcome.final_path, nas_dir.path().join("film.av1.mkv"));
         assert!(outcome.final_path.exists());
         assert_eq!(std::fs::metadata(&outcome.final_path).unwrap().len(), 900);
+
+        // Auch HEVC-Ziel nutzt passende .hevc.mkv-Endung im Dry-Run
+        let mut hevc_settings = settings.clone();
+        hevc_settings.video_codec = VideoCodec::Hevc;
+        let hevc_out = finalize_output(&lock, &source, &encoded, 2000, "def67890", &hevc_settings)
+            .await
+            .expect("Dry-Run HEVC erfolgreich");
+        assert_eq!(hevc_out.final_path, nas_dir.path().join("film.hevc.mkv"));
+
+        // Und MP4-Zielformat nutzt .hevc.mp4
+        hevc_settings.output_format = crate::models::OutputFormat::Mp4;
+        let mp4_out = finalize_output(&lock, &source, &encoded, 2000, "ghi11111", &hevc_settings)
+            .await
+            .expect("Dry-Run MP4 erfolgreich");
+        assert_eq!(mp4_out.final_path, nas_dir.path().join("film.hevc.mp4"));
     }
 
     #[tokio::test]
@@ -402,5 +422,21 @@ mod tests {
         assert_eq!(out_2.status, HistoryStatus::Replaced);
         assert!(src_mkv.exists(), "Neue MKV trägt den Originalnamen");
         assert_eq!(std::fs::metadata(&src_mkv).unwrap().len(), 2100);
+
+        // Fall 3: .mkv -> .mp4 im Ersetzen-Modus
+        settings.output_format = crate::models::OutputFormat::Mp4;
+        let src_3 = nas_dir.path().join("clip.mkv");
+        std::fs::write(&src_3, vec![5_u8; 4000]).expect("MKV schreiben");
+        let enc_3 = local_dir.path().join("clip.av1.mp4");
+        std::fs::write(&enc_3, vec![6_u8; 1600]).expect("Encode 3");
+
+        let out_3 = finalize_output(&lock, &src_3, &enc_3, 4000, "job33333", &settings)
+            .await
+            .expect("Replace mkv->mp4");
+        assert_eq!(out_3.status, HistoryStatus::Replaced);
+        assert!(!src_3.exists(), "Alte MKV muss gelöscht sein");
+        let expected_mp4 = nas_dir.path().join("clip.mp4");
+        assert!(expected_mp4.exists());
+        assert_eq!(std::fs::metadata(&expected_mp4).unwrap().len(), 1600);
     }
 }

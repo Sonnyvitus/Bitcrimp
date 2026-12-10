@@ -11,7 +11,126 @@ pub struct AppInfo {
     pub dry_run: bool,
 }
 
-/// Wählbares NVENC-AV1-Encoder-Profil.
+/// Ziel-Videocodec für die Transkodierung.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum VideoCodec {
+    #[default]
+    Av1,
+    Hevc,
+    H264,
+}
+
+impl VideoCodec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Av1 => "av1",
+            Self::Hevc => "hevc",
+            Self::H264 => "h264",
+        }
+    }
+
+    pub fn ffprobe_name(self) -> &'static str {
+        self.as_str()
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Av1 => "AV1",
+            Self::Hevc => "HEVC (H.265)",
+            Self::H264 => "H.264 (AVC)",
+        }
+    }
+
+    pub fn supports_10bit(self) -> bool {
+        matches!(self, Self::Av1 | Self::Hevc)
+    }
+}
+
+/// Bevorzugtes Hardware-/Software-Encoder-Backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum EncoderBackend {
+    #[default]
+    Auto,
+    Nvenc,
+    Qsv,
+    Amf,
+    Cpu,
+}
+
+impl EncoderBackend {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Nvenc => "nvenc",
+            Self::Qsv => "qsv",
+            Self::Amf => "amf",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Auto => "Automatisch",
+            Self::Nvenc => "NVIDIA NVENC",
+            Self::Qsv => "Intel QSV",
+            Self::Amf => "AMD AMF",
+            Self::Cpu => "CPU (Software)",
+        }
+    }
+}
+
+/// Ziel-Containerformat für die Ausgabedatei.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum OutputFormat {
+    #[default]
+    Mkv,
+    Mp4,
+}
+
+impl OutputFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mkv => "mkv",
+            Self::Mp4 => "mp4",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        self.as_str()
+    }
+
+    pub fn display_label(self) -> &'static str {
+        match self {
+            Self::Mkv => "MKV (Matroska)",
+            Self::Mp4 => "MP4",
+        }
+    }
+}
+
+/// Ergebnis der Prüfung eines einzelnen FFmpeg-Encoders.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EncoderProbeInfo {
+    pub encoder: String,
+    pub codec: VideoCodec,
+    pub backend: EncoderBackend,
+    pub available: bool,
+}
+
+/// Zusammenfassung aller erkannten Encoder und des aktuell aktiven Ziel-Encoders.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EncoderCapabilities {
+    pub encoders: Vec<EncoderProbeInfo>,
+    pub resolved_encoder: String,
+    pub resolved_backend: EncoderBackend,
+    pub resolved_available: bool,
+}
+
+/// Wählbares Encoder-Qualitätsprofil (UHQ/Slow vs. HQ/Medium).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum EncoderProfile {
@@ -125,7 +244,13 @@ pub struct AppSettings {
     pub xpsnr_target: f64,
     /// Abbruchschwelle bei zu geringer Ersparnis in Prozent.
     pub min_savings_percent: f64,
-    /// NVENC-Qualitätsprofil (`uhq` = p7/uhq, `hq` = p6/hq).
+    /// Gewünschter Ziel-Videocodec (`av1`, `hevc`, `h264`).
+    pub video_codec: VideoCodec,
+    /// Bevorzugtes Encoder-Backend (`auto`, `nvenc`, `qsv`, `amf`, `cpu`).
+    pub encoder_backend: EncoderBackend,
+    /// Gewünschtes Ziel-Containerformat (`mkv` oder `mp4`).
+    pub output_format: OutputFormat,
+    /// Qualitätsprofil (`uhq` = maximale Qualität, `hq` = schneller/ausgewogen).
     pub encoder_profile: EncoderProfile,
     /// Adaptive Quantization Stärke (`aq-strength`, Standard 8).
     pub aq_strength: u8,
@@ -133,6 +258,10 @@ pub struct AppSettings {
     pub audio_mode: AudioMode,
     /// Surround-Verhalten im Smart-Audio-Modus (`copy` = 5.1/7.1 unverändert, `opus` = Opus 256k/320k).
     pub smart_audio_surround: SmartAudioSurround,
+    /// Optionale Tonspur-Sprachen, die behalten werden sollen (leer = alle behalten).
+    pub keep_audio_languages: Vec<String>,
+    /// Optionale Untertitel-Sprachen, die behalten werden sollen (leer = alle behalten, `"none"` = alle entfernen).
+    pub keep_subtitle_languages: Vec<String>,
     /// HDR10-/HLG-/BT.2020-Farbraum-Metadaten automatisch im Encode erhalten.
     pub preserve_hdr_metadata: bool,
     /// Geschwindigkeit / Genauigkeit der `ab-av1 crf-search`-Stichprobenanalyse.
@@ -167,10 +296,15 @@ impl Default for AppSettings {
             vmaf_target: 95.5,
             xpsnr_target: 42.0,
             min_savings_percent: 12.0,
+            video_codec: VideoCodec::Av1,
+            encoder_backend: EncoderBackend::Auto,
+            output_format: OutputFormat::Mkv,
             encoder_profile: EncoderProfile::Uhq,
             aq_strength: 8,
             audio_mode: AudioMode::Auto,
             smart_audio_surround: SmartAudioSurround::Copy,
+            keep_audio_languages: Vec::new(),
+            keep_subtitle_languages: Vec::new(),
             preserve_hdr_metadata: true,
             search_speed: SearchSpeed::Balanced,
             language: AppLanguage::De,

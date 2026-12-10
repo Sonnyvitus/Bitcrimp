@@ -8,10 +8,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::watch;
 
 use crate::error::AppError;
+use crate::media::encoders::ResolvedEncoder;
 use crate::media::ffprobe::ProbeResult;
 use crate::media::tools::silent_command;
 use crate::models::{
-    AppSettings, AudioMode, EncoderProfile, QualityMetric, SearchSpeed, SmartAudioSurround,
+    AppSettings, AudioMode, EncoderBackend, EncoderProfile, OutputFormat, QualityMetric,
+    SearchSpeed, SmartAudioSurround, VideoCodec,
 };
 
 /// Einzelner Stichproben-Versuch aus `ab-av1 crf-search --stdout-format json`.
@@ -142,37 +144,104 @@ fn sanitize_color_space(raw: Option<&str>) -> Option<&'static str> {
     }
 }
 
-fn push_nvenc_common_args(
+fn push_encoder_common_args(
     args: &mut Vec<String>,
+    encoder: ResolvedEncoder,
     settings: &AppSettings,
     interlaced: bool,
     probe: Option<&ProbeResult>,
 ) {
-    let (preset, tune) = match settings.encoder_profile {
-        EncoderProfile::Uhq => ("p7", "tune=uhq"),
-        EncoderProfile::Hq => ("p6", "tune=hq"),
+    let pix_fmt = if encoder.codec.supports_10bit() {
+        "yuv420p10le"
+    } else {
+        "yuv420p"
     };
 
-    args.extend([
-        "--preset".to_string(),
-        preset.to_string(),
-        "--pix-format".to_string(),
-        "yuv420p10le".to_string(),
-        "--enc".to_string(),
-        tune.to_string(),
-        "--enc".to_string(),
-        "multipass=fullres".to_string(),
-        "--enc".to_string(),
-        "rc-lookahead=32".to_string(),
-        "--enc".to_string(),
-        "spatial-aq=1".to_string(),
-        "--enc".to_string(),
-        format!("aq-strength={}", settings.aq_strength),
-        "--enc-input".to_string(),
-        "hwaccel=cuda".to_string(),
-    ]);
+    match encoder.backend {
+        EncoderBackend::Nvenc => {
+            let preset = match settings.encoder_profile {
+                EncoderProfile::Uhq => "p7",
+                EncoderProfile::Hq => "p6",
+            };
+            let tune = if encoder.codec == VideoCodec::Av1
+                && settings.encoder_profile == EncoderProfile::Uhq
+            {
+                "tune=uhq"
+            } else {
+                "tune=hq"
+            };
 
-    if settings.preserve_hdr_metadata && probe.is_some_and(|p| p.is_hdr) {
+            args.extend([
+                "--preset".to_string(),
+                preset.to_string(),
+                "--pix-format".to_string(),
+                pix_fmt.to_string(),
+                "--enc".to_string(),
+                tune.to_string(),
+                "--enc".to_string(),
+                "multipass=fullres".to_string(),
+                "--enc".to_string(),
+                "rc-lookahead=32".to_string(),
+                "--enc".to_string(),
+                "spatial-aq=1".to_string(),
+                "--enc".to_string(),
+                format!("aq-strength={}", settings.aq_strength),
+                "--enc-input".to_string(),
+                "hwaccel=cuda".to_string(),
+            ]);
+        }
+        EncoderBackend::Qsv => {
+            let preset = match settings.encoder_profile {
+                EncoderProfile::Uhq => "slow",
+                EncoderProfile::Hq => "medium",
+            };
+            args.extend([
+                "--preset".to_string(),
+                preset.to_string(),
+                "--pix-format".to_string(),
+                pix_fmt.to_string(),
+            ]);
+            if settings.encoder_profile == EncoderProfile::Uhq {
+                if matches!(encoder.codec, VideoCodec::Av1 | VideoCodec::Hevc) {
+                    args.extend(["--enc".to_string(), "extbrc=1".to_string()]);
+                }
+                if encoder.codec == VideoCodec::Av1 {
+                    args.extend(["--enc".to_string(), "look_ahead_depth=32".to_string()]);
+                }
+            }
+        }
+        EncoderBackend::Amf => {
+            let preset = match settings.encoder_profile {
+                EncoderProfile::Uhq => "quality",
+                EncoderProfile::Hq => "balanced",
+            };
+            args.extend([
+                "--preset".to_string(),
+                preset.to_string(),
+                "--pix-format".to_string(),
+                pix_fmt.to_string(),
+            ]);
+        }
+        EncoderBackend::Cpu | EncoderBackend::Auto => {
+            let preset = match (encoder.codec, settings.encoder_profile) {
+                (VideoCodec::Av1, EncoderProfile::Uhq) => "4",
+                (VideoCodec::Av1, EncoderProfile::Hq) => "6",
+                (_, EncoderProfile::Uhq) => "slow",
+                (_, EncoderProfile::Hq) => "medium",
+            };
+            args.extend([
+                "--preset".to_string(),
+                preset.to_string(),
+                "--pix-format".to_string(),
+                pix_fmt.to_string(),
+            ]);
+        }
+    }
+
+    if settings.preserve_hdr_metadata
+        && encoder.codec.supports_10bit()
+        && probe.is_some_and(|p| p.is_hdr)
+    {
         let p = probe.expect("geprüft");
         let primaries = sanitize_color_primaries(p.color_primaries.as_deref()).unwrap_or("bt2020");
         let space = sanitize_color_space(p.color_space.as_deref()).unwrap_or("bt2020nc");
@@ -195,6 +264,31 @@ fn push_nvenc_common_args(
     }
 }
 
+fn crf_search_range(
+    encoder: ResolvedEncoder,
+    speed: SearchSpeed,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    match speed {
+        SearchSpeed::Balanced => Some(match (encoder.codec, encoder.backend) {
+            (VideoCodec::Av1, EncoderBackend::Cpu | EncoderBackend::Auto) => ("20", "48", "0.3"),
+            (VideoCodec::Av1, _) => ("18", "44", "0.3"),
+            (VideoCodec::Hevc, EncoderBackend::Cpu | EncoderBackend::Auto) => ("18", "34", "0.3"),
+            (VideoCodec::Hevc, _) => ("18", "40", "0.3"),
+            (VideoCodec::H264, EncoderBackend::Cpu | EncoderBackend::Auto) => ("16", "30", "0.3"),
+            (VideoCodec::H264, _) => ("16", "36", "0.3"),
+        }),
+        SearchSpeed::Fast => Some(match (encoder.codec, encoder.backend) {
+            (VideoCodec::Av1, EncoderBackend::Cpu | EncoderBackend::Auto) => ("22", "46", "0.5"),
+            (VideoCodec::Av1, _) => ("20", "42", "0.5"),
+            (VideoCodec::Hevc, EncoderBackend::Cpu | EncoderBackend::Auto) => ("20", "32", "0.5"),
+            (VideoCodec::Hevc, _) => ("20", "38", "0.5"),
+            (VideoCodec::H264, EncoderBackend::Cpu | EncoderBackend::Auto) => ("18", "28", "0.5"),
+            (VideoCodec::H264, _) => ("18", "34", "0.5"),
+        }),
+        SearchSpeed::Thorough => None,
+    }
+}
+
 /// Wählt abhängig von Modus und `ffprobe`-Spurdaten die optimalen Audio-Parameter.
 pub fn push_audio_args(
     args: &mut Vec<String>,
@@ -213,6 +307,8 @@ pub fn push_audio_args(
                 "b:a=96k".to_string(),
                 "--enc".to_string(),
                 "ac=2".to_string(),
+                "--enc".to_string(),
+                "af=aresample=async=1".to_string(),
             ]);
         }
         AudioMode::Auto => {
@@ -261,6 +357,8 @@ pub fn push_audio_args(
                             "libopus".to_string(),
                             "--enc".to_string(),
                             format!("b:a={bitrate}"),
+                            "--enc".to_string(),
+                            "af=aresample=async=1".to_string(),
                         ]);
                     }
                 }
@@ -272,6 +370,8 @@ pub fn push_audio_args(
                     "b:a=64k".to_string(),
                     "--enc".to_string(),
                     "ac=1".to_string(),
+                    "--enc".to_string(),
+                    "af=aresample=async=1".to_string(),
                 ]);
             } else {
                 args.extend([
@@ -281,6 +381,8 @@ pub fn push_audio_args(
                     "b:a=112k".to_string(),
                     "--enc".to_string(),
                     "ac=2".to_string(),
+                    "--enc".to_string(),
+                    "af=aresample=async=1".to_string(),
                 ]);
             }
         }
@@ -291,6 +393,7 @@ pub fn push_audio_args(
 pub fn build_crf_search_args(
     input: &Path,
     temp_dir: &Path,
+    encoder: ResolvedEncoder,
     settings: &AppSettings,
     interlaced: bool,
     probe: Option<&ProbeResult>,
@@ -300,14 +403,14 @@ pub fn build_crf_search_args(
         "--stdout-format".to_string(),
         "json".to_string(),
         "-e".to_string(),
-        "av1_nvenc".to_string(),
+        encoder.ffmpeg_name.to_string(),
         "-i".to_string(),
         input.to_string_lossy().into_owned(),
         "--temp-dir".to_string(),
         temp_dir.to_string_lossy().into_owned(),
     ];
 
-    push_nvenc_common_args(&mut args, settings, interlaced, probe);
+    push_encoder_common_args(&mut args, encoder, settings, interlaced, probe);
 
     match settings.quality_metric {
         QualityMetric::Vmaf => {
@@ -345,14 +448,18 @@ pub fn build_crf_search_args(
                     "10s".to_string(),
                 ]);
             }
-            args.extend([
-                "--min-crf".to_string(),
-                "18".to_string(),
-                "--max-crf".to_string(),
-                "44".to_string(),
-                "--score-tolerance".to_string(),
-                "0.3".to_string(),
-            ]);
+            if let Some((min_crf, max_crf, tolerance)) =
+                crf_search_range(encoder, SearchSpeed::Balanced)
+            {
+                args.extend([
+                    "--min-crf".to_string(),
+                    min_crf.to_string(),
+                    "--max-crf".to_string(),
+                    max_crf.to_string(),
+                    "--score-tolerance".to_string(),
+                    tolerance.to_string(),
+                ]);
+            }
             if settings.quality_metric == QualityMetric::Vmaf {
                 if is_4k {
                     args.extend(["--vmaf".to_string(), "n_subsample=4".to_string()]);
@@ -370,14 +477,18 @@ pub fn build_crf_search_args(
                     "8s".to_string(),
                 ]);
             }
-            args.extend([
-                "--min-crf".to_string(),
-                "20".to_string(),
-                "--max-crf".to_string(),
-                "42".to_string(),
-                "--score-tolerance".to_string(),
-                "0.5".to_string(),
-            ]);
+            if let Some((min_crf, max_crf, tolerance)) =
+                crf_search_range(encoder, SearchSpeed::Fast)
+            {
+                args.extend([
+                    "--min-crf".to_string(),
+                    min_crf.to_string(),
+                    "--max-crf".to_string(),
+                    max_crf.to_string(),
+                    "--score-tolerance".to_string(),
+                    tolerance.to_string(),
+                ]);
+            }
             if settings.quality_metric == QualityMetric::Vmaf {
                 if is_4k {
                     args.extend(["--vmaf".to_string(), "n_subsample=6".to_string()]);
@@ -399,6 +510,7 @@ pub fn build_encode_args(
     input: &Path,
     output: &Path,
     crf: f64,
+    encoder: ResolvedEncoder,
     settings: &AppSettings,
     interlaced: bool,
     probe: Option<&ProbeResult>,
@@ -406,7 +518,7 @@ pub fn build_encode_args(
     let mut args = vec![
         "encode".to_string(),
         "-e".to_string(),
-        "av1_nvenc".to_string(),
+        encoder.ffmpeg_name.to_string(),
         "-i".to_string(),
         input.to_string_lossy().into_owned(),
         "-o".to_string(),
@@ -417,8 +529,24 @@ pub fn build_encode_args(
         "--fail-fast".to_string(),
     ];
 
-    push_nvenc_common_args(&mut args, settings, interlaced, probe);
+    push_encoder_common_args(&mut args, encoder, settings, interlaced, probe);
     push_audio_args(&mut args, settings, probe);
+
+    if settings.output_format == OutputFormat::Mp4 {
+        args.extend(["--enc".to_string(), "movflags=+faststart".to_string()]);
+        if encoder.codec == VideoCodec::Hevc {
+            args.extend(["--enc".to_string(), "tag:v=hvc1".to_string()]);
+        }
+        if let Some(p) = probe
+            && p.subtitle_count > 0
+        {
+            if p.has_bitmap_subtitles {
+                args.extend(["--enc".to_string(), "sn".to_string()]);
+            } else {
+                args.extend(["--enc".to_string(), "c:s=mov_text".to_string()]);
+            }
+        }
+    }
 
     args
 }
@@ -679,6 +807,7 @@ pub async fn run_crf_search_cancellable_with_progress<F>(
     ab_av1_bin: &Path,
     input: &Path,
     temp_dir: &Path,
+    encoder: ResolvedEncoder,
     settings: &AppSettings,
     interlaced: bool,
     probe: Option<&ProbeResult>,
@@ -692,7 +821,7 @@ where
         return Err(AppError::Cancelled);
     }
 
-    let args = build_crf_search_args(input, temp_dir, settings, interlaced, probe);
+    let args = build_crf_search_args(input, temp_dir, encoder, settings, interlaced, probe);
     let mut cmd = silent_command(ab_av1_bin);
     cmd.args(&args)
         .stdout(Stdio::piped())
@@ -815,10 +944,12 @@ where
 }
 
 /// Führt `ab-av1 crf-search` abbrechbar aus und wertet NDJSON aus.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_crf_search_cancellable(
     ab_av1_bin: &Path,
     input: &Path,
     temp_dir: &Path,
+    encoder: ResolvedEncoder,
     settings: &AppSettings,
     interlaced: bool,
     probe: Option<&ProbeResult>,
@@ -828,6 +959,7 @@ pub async fn run_crf_search_cancellable(
         ab_av1_bin,
         input,
         temp_dir,
+        encoder,
         settings,
         interlaced,
         probe,
@@ -842,12 +974,23 @@ pub async fn run_crf_search(
     ab_av1_bin: &Path,
     input: &Path,
     temp_dir: &Path,
+    encoder: ResolvedEncoder,
     settings: &AppSettings,
     interlaced: bool,
     probe: Option<&ProbeResult>,
 ) -> Result<CrfSearchOutcome, AppError> {
     let (_tx, mut rx) = watch::channel(false);
-    run_crf_search_cancellable(ab_av1_bin, input, temp_dir, settings, interlaced, probe, &mut rx).await
+    run_crf_search_cancellable(
+        ab_av1_bin,
+        input,
+        temp_dir,
+        encoder,
+        settings,
+        interlaced,
+        probe,
+        &mut rx,
+    )
+    .await
 }
 
 /// Führt das finale Encoding via `ab-av1 encode` abbrechbar und mit Live-Fortschritt aus.
@@ -858,6 +1001,7 @@ pub async fn run_encode_cancellable<F>(
     output_path: &Path,
     crf: f64,
     total_duration_secs: f64,
+    encoder: ResolvedEncoder,
     settings: &AppSettings,
     interlaced: bool,
     probe: Option<&ProbeResult>,
@@ -871,7 +1015,7 @@ where
         return Err(AppError::Cancelled);
     }
 
-    let args = build_encode_args(input, output_path, crf, settings, interlaced, probe);
+    let args = build_encode_args(input, output_path, crf, encoder, settings, interlaced, probe);
     let mut cmd = silent_command(ab_av1_bin);
     cmd.args(&args)
         .stdout(Stdio::null())
@@ -973,11 +1117,13 @@ where
 }
 
 /// Führt das finale Encoding via `ab-av1 encode` inkl. `--verify` und `--fail-fast` aus.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_encode(
     ab_av1_bin: &Path,
     input: &Path,
     output_path: &Path,
     crf: f64,
+    encoder: ResolvedEncoder,
     settings: &AppSettings,
     interlaced: bool,
     probe: Option<&ProbeResult>,
@@ -989,6 +1135,7 @@ pub async fn run_encode(
         output_path,
         crf,
         0.0,
+        encoder,
         settings,
         interlaced,
         probe,
@@ -1047,6 +1194,14 @@ mod tests {
         }
     }
 
+    fn enc(codec: VideoCodec, backend: EncoderBackend) -> ResolvedEncoder {
+        ResolvedEncoder {
+            ffmpeg_name: crate::media::encoders::ffmpeg_encoder_name(codec, backend),
+            codec,
+            backend,
+        }
+    }
+
     #[test]
     fn builds_nvenc_10bit_args_with_valid_pix_format_flag() {
         let mut settings = AppSettings::default();
@@ -1059,6 +1214,7 @@ mod tests {
         let args = build_crf_search_args(
             Path::new(r"R:\Temp_Encode\job\in.mkv"),
             Path::new(r"R:\Temp_Encode\job"),
+            enc(VideoCodec::Av1, EncoderBackend::Nvenc),
             &settings,
             true,
             None,
@@ -1084,6 +1240,7 @@ mod tests {
             Path::new(r"C:\Temp_Encode\in.mkv"),
             Path::new(r"C:\Temp_Encode\out.mkv"),
             31.0,
+            enc(VideoCodec::Av1, EncoderBackend::Nvenc),
             &settings,
             false,
             None,
@@ -1095,6 +1252,7 @@ mod tests {
         assert!(args.contains(&"--fail-fast".to_string()));
         assert!(args.contains(&"--acodec".to_string()));
         assert!(args.contains(&"copy".to_string()));
+        assert!(!args.contains(&"af=aresample=async=1".to_string()));
         assert!(!args.contains(&"--vfilter".to_string()));
     }
 
@@ -1106,11 +1264,15 @@ mod tests {
             bitrate: Some(8_000_000),
             width: 3840,
             height: 2160,
+            video_stream_index: 0,
+            has_attached_pic: false,
             video_codec: "hevc".to_string(),
             pix_fmt: Some("yuv420p10le".to_string()),
             fps: Some(24.0),
             audio_streams: streams,
             subtitle_count: 0,
+            subtitle_streams: vec![],
+            has_bitmap_subtitles: false,
             is_hdr,
             color_primaries: is_hdr.then(|| "bt2020".to_string()),
             color_transfer: is_hdr.then(|| "smpte2084".to_string()),
@@ -1128,6 +1290,7 @@ mod tests {
             Path::new("in.mkv"),
             Path::new("out.mkv"),
             28.0,
+            enc(VideoCodec::Av1, EncoderBackend::Nvenc),
             &settings,
             false,
             Some(&probe),
@@ -1141,6 +1304,7 @@ mod tests {
             Path::new("in.mkv"),
             Path::new("out.mkv"),
             28.0,
+            enc(VideoCodec::Av1, EncoderBackend::Nvenc),
             &settings,
             false,
             Some(&probe),
@@ -1172,6 +1336,7 @@ mod tests {
         let mut args = Vec::new();
         push_audio_args(&mut args, &settings, Some(&p_opus));
         assert_eq!(args, vec!["--acodec", "copy"]);
+        assert!(!args.contains(&"af=aresample=async=1".to_string()));
 
         // 2. Mono MP3 -> Opus 64k Mono
         let p_mono = sample_probe_with_audio(
@@ -1189,6 +1354,7 @@ mod tests {
         assert!(args.contains(&"libopus".to_string()));
         assert!(args.contains(&"b:a=64k".to_string()));
         assert!(args.contains(&"ac=1".to_string()));
+        assert!(args.contains(&"af=aresample=async=1".to_string()));
 
         // 3. Stereo AC3 -> Opus 112k Stereo
         let p_stereo = sample_probe_with_audio(
@@ -1205,6 +1371,7 @@ mod tests {
         push_audio_args(&mut args, &settings, Some(&p_stereo));
         assert!(args.contains(&"b:a=112k".to_string()));
         assert!(args.contains(&"ac=2".to_string()));
+        assert!(args.contains(&"af=aresample=async=1".to_string()));
 
         // 4. 5.1 DTS mit SmartAudioSurround::Copy -> 1:1 kopieren
         let p_51 = sample_probe_with_audio(
@@ -1220,6 +1387,7 @@ mod tests {
         let mut args = Vec::new();
         push_audio_args(&mut args, &settings, Some(&p_51));
         assert_eq!(args, vec!["--acodec", "copy"]);
+        assert!(!args.contains(&"af=aresample=async=1".to_string()));
 
         // 5. 5.1 DTS mit SmartAudioSurround::Opus -> Opus 256k ohne Stereo-Downmix
         settings.smart_audio_surround = SmartAudioSurround::Opus;
@@ -1227,6 +1395,7 @@ mod tests {
         push_audio_args(&mut args, &settings, Some(&p_51));
         assert!(args.contains(&"libopus".to_string()));
         assert!(args.contains(&"b:a=256k".to_string()));
+        assert!(args.contains(&"af=aresample=async=1".to_string()));
         assert!(!args.iter().any(|a| a.starts_with("ac=")));
 
         // 6. 7.1 TrueHD mit SmartAudioSurround::Opus -> Opus 320k
@@ -1243,6 +1412,7 @@ mod tests {
         let mut args = Vec::new();
         push_audio_args(&mut args, &settings, Some(&p_71));
         assert!(args.contains(&"b:a=320k".to_string()));
+        assert!(args.contains(&"af=aresample=async=1".to_string()));
     }
 
     #[test]
@@ -1286,6 +1456,7 @@ mod tests {
         let balanced = build_crf_search_args(
             Path::new("in.mkv"),
             Path::new("tmp"),
+            enc(VideoCodec::Av1, EncoderBackend::Nvenc),
             &settings,
             false,
             Some(&probe_4k),
@@ -1302,6 +1473,7 @@ mod tests {
         let fast = build_crf_search_args(
             Path::new("in.mkv"),
             Path::new("tmp"),
+            enc(VideoCodec::Av1, EncoderBackend::Nvenc),
             &settings,
             false,
             Some(&probe_4k),
@@ -1315,6 +1487,7 @@ mod tests {
         let thorough = build_crf_search_args(
             Path::new("in.mkv"),
             Path::new("tmp"),
+            enc(VideoCodec::Av1, EncoderBackend::Nvenc),
             &settings,
             false,
             Some(&probe_4k),
@@ -1322,6 +1495,171 @@ mod tests {
         assert!(!thorough.contains(&"--samples".to_string()));
         assert!(!thorough.contains(&"--vmaf".to_string()));
         assert!(!thorough.contains(&"--min-crf".to_string()));
+    }
+
+    #[test]
+    fn builds_universal_encoder_args_for_nvenc_qsv_amf_and_cpu() {
+        let probe_hdr = sample_probe_with_audio(vec![], true);
+        let mut settings = AppSettings::default();
+        settings.encoder_profile = EncoderProfile::Uhq;
+        settings.search_speed = SearchSpeed::Balanced;
+
+        // 1. hevc_nvenc -> tune=hq (uhq existiert nur für av1_nvenc), 10-bit & HDR
+        let hevc_nv = build_crf_search_args(
+            Path::new("in.mkv"),
+            Path::new("tmp"),
+            enc(VideoCodec::Hevc, EncoderBackend::Nvenc),
+            &settings,
+            false,
+            Some(&probe_hdr),
+        );
+        assert!(hevc_nv.windows(2).any(|w| w == ["-e", "hevc_nvenc"]));
+        assert!(hevc_nv.contains(&"tune=hq".to_string()));
+        assert!(!hevc_nv.contains(&"tune=uhq".to_string()));
+        assert!(hevc_nv.windows(2).any(|w| w == ["--pix-format", "yuv420p10le"]));
+        assert!(hevc_nv.windows(2).any(|w| w == ["--min-crf", "18"]));
+        assert!(hevc_nv.windows(2).any(|w| w == ["--max-crf", "40"]));
+        assert!(hevc_nv.contains(&"color_primaries=bt2020".to_string()));
+
+        // 2. h264_nvenc -> 8-bit yuv420p, kein HDR
+        let h264_nv = build_encode_args(
+            Path::new("in.mkv"),
+            Path::new("out.mkv"),
+            22.0,
+            enc(VideoCodec::H264, EncoderBackend::Nvenc),
+            &settings,
+            false,
+            Some(&probe_hdr),
+        );
+        assert!(h264_nv.windows(2).any(|w| w == ["-e", "h264_nvenc"]));
+        assert!(h264_nv.windows(2).any(|w| w == ["--pix-format", "yuv420p"]));
+        assert!(!h264_nv.iter().any(|a| a.starts_with("color_primaries=")));
+
+        // 3. av1_qsv -> Intel preset slow + extbrc=1 + look_ahead_depth=32
+        let av1_qsv = build_encode_args(
+            Path::new("in.mkv"),
+            Path::new("out.mkv"),
+            28.0,
+            enc(VideoCodec::Av1, EncoderBackend::Qsv),
+            &settings,
+            false,
+            None,
+        );
+        assert!(av1_qsv.windows(2).any(|w| w == ["-e", "av1_qsv"]));
+        assert!(av1_qsv.windows(2).any(|w| w == ["--preset", "slow"]));
+        assert!(av1_qsv.contains(&"extbrc=1".to_string()));
+        assert!(av1_qsv.contains(&"look_ahead_depth=32".to_string()));
+        assert!(!av1_qsv.contains(&"hwaccel=cuda".to_string()));
+
+        // 4. av1_amf -> AMD preset quality
+        let av1_amf = build_encode_args(
+            Path::new("in.mkv"),
+            Path::new("out.mkv"),
+            28.0,
+            enc(VideoCodec::Av1, EncoderBackend::Amf),
+            &settings,
+            false,
+            None,
+        );
+        assert!(av1_amf.windows(2).any(|w| w == ["-e", "av1_amf"]));
+        assert!(av1_amf.windows(2).any(|w| w == ["--preset", "quality"]));
+        assert!(av1_amf.windows(2).any(|w| w == ["--pix-format", "yuv420p10le"]));
+
+        // 5. libsvtav1, libx265, libx264 (CPU)
+        let svt = build_crf_search_args(
+            Path::new("in.mkv"),
+            Path::new("tmp"),
+            enc(VideoCodec::Av1, EncoderBackend::Cpu),
+            &settings,
+            false,
+            None,
+        );
+        assert!(svt.windows(2).any(|w| w == ["-e", "libsvtav1"]));
+        assert!(svt.windows(2).any(|w| w == ["--preset", "4"]));
+        assert!(svt.windows(2).any(|w| w == ["--min-crf", "20"]));
+        assert!(svt.windows(2).any(|w| w == ["--max-crf", "48"]));
+
+        let x265 = build_crf_search_args(
+            Path::new("in.mkv"),
+            Path::new("tmp"),
+            enc(VideoCodec::Hevc, EncoderBackend::Cpu),
+            &settings,
+            false,
+            None,
+        );
+        assert!(x265.windows(2).any(|w| w == ["-e", "libx265"]));
+        assert!(x265.windows(2).any(|w| w == ["--preset", "slow"]));
+        assert!(x265.windows(2).any(|w| w == ["--max-crf", "34"]));
+
+        settings.encoder_profile = EncoderProfile::Hq;
+        let x264 = build_crf_search_args(
+            Path::new("in.mkv"),
+            Path::new("tmp"),
+            enc(VideoCodec::H264, EncoderBackend::Cpu),
+            &settings,
+            false,
+            None,
+        );
+        assert!(x264.windows(2).any(|w| w == ["-e", "libx264"]));
+        assert!(x264.windows(2).any(|w| w == ["--preset", "medium"]));
+        assert!(x264.windows(2).any(|w| w == ["--pix-format", "yuv420p"]));
+        assert!(x264.windows(2).any(|w| w == ["--min-crf", "16"]));
+        assert!(x264.windows(2).any(|w| w == ["--max-crf", "30"]));
+    }
+
+    #[test]
+    fn adds_mp4_compatibility_and_subtitle_flags() {
+        let mut probe = sample_probe_with_audio(vec![], false);
+        probe.subtitle_count = 1;
+        probe.has_bitmap_subtitles = false;
+
+        let mut settings = AppSettings::default();
+        settings.output_format = OutputFormat::Mp4;
+
+        // Text-Untertitel -> movflags=+faststart + c:s=mov_text
+        let mp4_av1 = build_encode_args(
+            Path::new("in.mkv"),
+            Path::new("out.mp4"),
+            28.0,
+            enc(VideoCodec::Av1, EncoderBackend::Nvenc),
+            &settings,
+            false,
+            Some(&probe),
+        );
+        assert!(mp4_av1.contains(&"movflags=+faststart".to_string()));
+        assert!(mp4_av1.contains(&"c:s=mov_text".to_string()));
+        assert!(!mp4_av1.contains(&"tag:v=hvc1".to_string()));
+        assert!(!mp4_av1.contains(&"sn".to_string()));
+
+        // HEVC + Bild-Untertitel -> tag:v=hvc1 + sn
+        probe.has_bitmap_subtitles = true;
+        let mp4_hevc_pgs = build_encode_args(
+            Path::new("in.mkv"),
+            Path::new("out.mp4"),
+            26.0,
+            enc(VideoCodec::Hevc, EncoderBackend::Qsv),
+            &settings,
+            false,
+            Some(&probe),
+        );
+        assert!(mp4_hevc_pgs.contains(&"movflags=+faststart".to_string()));
+        assert!(mp4_hevc_pgs.contains(&"tag:v=hvc1".to_string()));
+        assert!(mp4_hevc_pgs.contains(&"sn".to_string()));
+        assert!(!mp4_hevc_pgs.contains(&"c:s=mov_text".to_string()));
+
+        // MKV -> keine MP4-Flags
+        settings.output_format = OutputFormat::Mkv;
+        let mkv = build_encode_args(
+            Path::new("in.mkv"),
+            Path::new("out.mkv"),
+            26.0,
+            enc(VideoCodec::Hevc, EncoderBackend::Qsv),
+            &settings,
+            false,
+            Some(&probe),
+        );
+        assert!(!mkv.contains(&"movflags=+faststart".to_string()));
+        assert!(!mkv.contains(&"tag:v=hvc1".to_string()));
     }
 
     #[test]

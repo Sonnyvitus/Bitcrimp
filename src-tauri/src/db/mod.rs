@@ -1025,6 +1025,148 @@ impl Database {
         Ok(reset_count)
     }
 
+    fn enqueue_or_reactivate_source_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        source_path: &str,
+        file_name: &str,
+        size_bytes: i64,
+        now: &str,
+    ) -> Result<bool, AppError> {
+        tx.execute("DELETE FROM skip_list WHERE source_path = ?1", params![source_path])?;
+
+        let existing: Option<(String, String)> = tx
+            .query_row(
+                "SELECT id, status FROM queue_jobs WHERE source_path = ?1",
+                params![source_path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        if let Some((job_id, status)) = existing {
+            if matches!(status.as_str(), "failed" | "skipped" | "completed" | "paused") {
+                tx.execute(
+                    "UPDATE queue_jobs
+                     SET status = 'pending', progress_pct = 0.0, error_message = NULL,
+                         current_fps = NULL, eta_secs = NULL, staging_location = NULL,
+                         updated_at = ?2
+                     WHERE id = ?1",
+                    params![job_id, now],
+                )?;
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+
+        let folder_group = Path::new(source_path)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("")
+            .to_string();
+        let max_order: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) FROM queue_jobs",
+            [],
+            |row| row.get(0),
+        )?;
+        let job_id = Uuid::new_v4().to_string();
+        let inserted = tx.execute(
+            "INSERT INTO queue_jobs (
+                id, source_path, file_name, folder_group, source_size_bytes,
+                priority, sort_order, status, progress_pct, created_at, updated_at
+             ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                0, ?6, 'pending', 0.0, ?7, ?7
+             )",
+            params![
+                job_id,
+                source_path,
+                file_name,
+                folder_group,
+                size_bytes.max(0),
+                max_order + 1,
+                now,
+            ],
+        )?;
+        Ok(inserted > 0)
+    }
+
+    /// Reiht einen fehlgeschlagenen Verlaufseintrag wieder in die Warteschlange ein (oder reaktiviert ihn).
+    pub fn retry_history_entry(&self, history_id: &str) -> Result<bool, AppError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let row: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT source_path, file_name, old_size_bytes
+                 FROM job_history
+                 WHERE id = ?1 AND status = 'failed'",
+                params![history_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        let Some((source_path, file_name, old_size_bytes)) = row else {
+            return Ok(false);
+        };
+
+        let effective_size = std::fs::metadata(&source_path)
+            .map(|m| m.len() as i64)
+            .unwrap_or(old_size_bytes);
+        let now = Utc::now().to_rfc3339();
+        let queued = Self::enqueue_or_reactivate_source_in_tx(
+            &tx,
+            &source_path,
+            &file_name,
+            effective_size,
+            &now,
+        )?;
+        tx.commit()?;
+        Ok(queued)
+    }
+
+    /// Reiht alle im neuesten Verlauf fehlgeschlagenen Dateien erneut in die Warteschlange ein.
+    pub fn retry_failed_history_entries(&self) -> Result<usize, AppError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let entries: Vec<(String, String, i64)> = {
+            let mut stmt = tx.prepare(
+                "SELECT h.source_path, h.file_name, h.old_size_bytes
+                 FROM job_history h
+                 WHERE h.status = 'failed'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM job_history newer
+                     WHERE newer.source_path = h.source_path
+                       AND (newer.finished_at > h.finished_at
+                            OR (newer.finished_at = h.finished_at AND newer.id > h.id))
+                   )",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let now = Utc::now().to_rfc3339();
+        let mut count = 0usize;
+        for (source_path, file_name, old_size_bytes) in entries {
+            let effective_size = std::fs::metadata(&source_path)
+                .map(|m| m.len() as i64)
+                .unwrap_or(old_size_bytes);
+            if Self::enqueue_or_reactivate_source_in_tx(
+                &tx,
+                &source_path,
+                &file_name,
+                effective_size,
+                &now,
+            )? {
+                count += 1;
+            }
+        }
+
+        tx.commit()?;
+        Ok(count)
+    }
+
     /// Leert den gesamten Verlauf und setzt die kumulierten Statistik-Zähler zurück.
     pub fn clear_history(&self) -> Result<usize, AppError> {
         let mut conn = self.lock()?;
@@ -1552,5 +1694,178 @@ mod tests {
         db.enqueue_job(&make_test_job("p1", r"\\NAS\Filme\p1.mkv", QueueStatus::Pending))
             .unwrap();
         assert_eq!(db.count_pending_jobs().unwrap(), 1);
+    }
+
+    #[test]
+    fn retry_history_entry_enqueues_new_or_reactivates_existing_job() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+
+        // 1. Fehlgeschlagener Verlaufseintrag ohne existierenden Warteschlangen-Job -> neu einreihen
+        db.record_job_history(&JobHistoryEntry {
+            id: "h-fail-1".to_string(),
+            source_path: r"\\NAS\Filme\broken.wmv".to_string(),
+            output_path: None,
+            file_name: "broken.wmv".to_string(),
+            old_size_bytes: 5_000_000,
+            new_size_bytes: None,
+            savings_bytes: 0,
+            savings_pct: None,
+            determined_cq: None,
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: None,
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 4.0,
+            status: HistoryStatus::Failed,
+            error_log: Some("exit code -22".to_string()),
+            finished_at: "2026-12-10T21:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        db.add_skip_entry(&SkipListEntry {
+            source_path: r"\\NAS\Filme\broken.wmv".to_string(),
+            file_name: "broken.wmv".to_string(),
+            file_size_bytes: 5_000_000,
+            file_mtime: None,
+            reason: SkipReason::LowSavings,
+            predicted_savings_pct: None,
+            details: None,
+            created_at: "2026-12-10T21:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        assert!(db.retry_history_entry("h-fail-1").unwrap());
+        assert!(db.list_skip_entries().unwrap().is_empty());
+        let jobs = db.list_queue_jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].source_path, r"\\NAS\Filme\broken.wmv");
+        assert_eq!(jobs[0].status, QueueStatus::Pending);
+
+        // Erneuter Aufruf solange Job bereits pending ist -> false
+        assert!(!db.retry_history_entry("h-fail-1").unwrap());
+
+        // 2. Existierender failed-Job in Warteschlange -> reaktivieren
+        db.enqueue_job(&make_test_job("q-fail", r"\\NAS\Filme\existing.wmv", QueueStatus::Failed))
+            .unwrap();
+        db.record_job_history(&JobHistoryEntry {
+            id: "h-fail-2".to_string(),
+            source_path: r"\\NAS\Filme\existing.wmv".to_string(),
+            output_path: None,
+            file_name: "existing.wmv".to_string(),
+            old_size_bytes: 2_000_000,
+            new_size_bytes: None,
+            savings_bytes: 0,
+            savings_pct: None,
+            determined_cq: None,
+            quality_metric: None,
+            quality_score: None,
+            encoder_profile: None,
+            duration_secs: 1.0,
+            status: HistoryStatus::Failed,
+            error_log: Some("err".to_string()),
+            finished_at: "2026-12-10T21:05:00Z".to_string(),
+        })
+        .unwrap();
+        assert!(db.retry_history_entry("h-fail-2").unwrap());
+        let job2 = db
+            .list_queue_jobs()
+            .unwrap()
+            .into_iter()
+            .find(|j| j.id == "q-fail")
+            .unwrap();
+        assert_eq!(job2.status, QueueStatus::Pending);
+
+        // 3. Erfolgreicher Verlaufseintrag wird nicht neu eingereiht
+        db.record_job_history(&JobHistoryEntry {
+            id: "h-ok".to_string(),
+            source_path: r"\\NAS\Filme\ok.mkv".to_string(),
+            output_path: Some(r"\\NAS\Filme\ok.mkv".to_string()),
+            file_name: "ok.mkv".to_string(),
+            old_size_bytes: 4_000_000,
+            new_size_bytes: Some(2_000_000),
+            savings_bytes: 2_000_000,
+            savings_pct: Some(50.0),
+            determined_cq: Some(28),
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: Some(96.0),
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 15.0,
+            status: HistoryStatus::Replaced,
+            error_log: None,
+            finished_at: "2026-12-10T21:10:00Z".to_string(),
+        })
+        .unwrap();
+        assert!(!db.retry_history_entry("h-ok").unwrap());
+    }
+
+    #[test]
+    fn retry_failed_history_entries_skips_later_succeeded_files() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+
+        // Datei 1: erst fehlgeschlagen, später erfolgreich ersetzt -> nicht erneut einreihen
+        db.record_job_history(&JobHistoryEntry {
+            id: "a1".to_string(),
+            source_path: r"\\NAS\Filme\recovered.wmv".to_string(),
+            output_path: None,
+            file_name: "recovered.wmv".to_string(),
+            old_size_bytes: 1_000_000,
+            new_size_bytes: None,
+            savings_bytes: 0,
+            savings_pct: None,
+            determined_cq: None,
+            quality_metric: None,
+            quality_score: None,
+            encoder_profile: None,
+            duration_secs: 2.0,
+            status: HistoryStatus::Failed,
+            error_log: Some("old err".to_string()),
+            finished_at: "2026-12-10T20:00:00Z".to_string(),
+        })
+        .unwrap();
+        db.record_job_history(&JobHistoryEntry {
+            id: "a2".to_string(),
+            source_path: r"\\NAS\Filme\recovered.wmv".to_string(),
+            output_path: Some(r"\\NAS\Filme\recovered.mkv".to_string()),
+            file_name: "recovered.wmv".to_string(),
+            old_size_bytes: 1_000_000,
+            new_size_bytes: Some(500_000),
+            savings_bytes: 500_000,
+            savings_pct: Some(50.0),
+            determined_cq: Some(29),
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: Some(95.8),
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 10.0,
+            status: HistoryStatus::Replaced,
+            error_log: None,
+            finished_at: "2026-12-10T20:10:00Z".to_string(),
+        })
+        .unwrap();
+
+        // Datei 2: nur fehlgeschlagen -> soll eingereiht werden
+        db.record_job_history(&JobHistoryEntry {
+            id: "b1".to_string(),
+            source_path: r"\\NAS\Filme\still_failed.wmv".to_string(),
+            output_path: None,
+            file_name: "still_failed.wmv".to_string(),
+            old_size_bytes: 3_000_000,
+            new_size_bytes: None,
+            savings_bytes: 0,
+            savings_pct: None,
+            determined_cq: None,
+            quality_metric: None,
+            quality_score: None,
+            encoder_profile: None,
+            duration_secs: 3.0,
+            status: HistoryStatus::Failed,
+            error_log: Some("err".to_string()),
+            finished_at: "2026-12-10T20:05:00Z".to_string(),
+        })
+        .unwrap();
+
+        let count = db.retry_failed_history_entries().unwrap();
+        assert_eq!(count, 1);
+        let jobs = db.list_queue_jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].source_path, r"\\NAS\Filme\still_failed.wmv");
     }
 }

@@ -1,9 +1,11 @@
 //! Medien-Engine (Phase 2): Scanner, Analyse, Staging, Encoding und Safe-Replace.
 
 pub mod ab_av1;
+pub mod encoders;
 pub mod ffprobe;
 pub mod idet;
 pub mod nas_lock;
+pub mod preprocess;
 pub mod safe_replace;
 pub mod scanner;
 pub mod staging;
@@ -249,6 +251,7 @@ where
 
     let started = Instant::now();
     let tools = tools::resolve_tools(settings)?;
+    let resolved_encoder = encoders::resolve_active_encoder(&tools.ffmpeg, settings).await?;
     let source_path = Path::new(&job.source_path);
 
     if !source_path.exists() {
@@ -339,6 +342,35 @@ where
         .await?;
     ensure_not_cancelled(cancel_rx)?;
 
+    let (working_input, effective_probe) =
+        if preprocess::needs_input_remux(&staged_input, &probe, settings) {
+            on_update(WorkerProgressUpdate {
+                step: QueueStatus::Staging,
+                progress_pct: 15.0,
+                stage_progress_pct: Some(95.0),
+                stage_detail: Some(match lang {
+                    AppLanguage::De => "Bereinige Container & Streams...".to_string(),
+                    AppLanguage::En => "Cleaning container & streams...".to_string(),
+                }),
+                staging_location: Some(staging_loc),
+                determined_cq: None,
+                fps: None,
+                eta_secs: None,
+            });
+            preprocess::remux_input_if_needed(
+                &tools.ffmpeg,
+                &staged_input,
+                &lease,
+                &probe,
+                settings,
+                cancel_rx,
+            )
+            .await?
+        } else {
+            (staged_input, probe.clone())
+        };
+    ensure_not_cancelled(cancel_rx)?;
+
     // 2. Analyse: Halbbild-Check (lokal) & individuelle CQ-Stichproben via ab-av1 (15% -> 38%)
     db.update_job_status(&job.id, QueueStatus::Analyzing, 16.0, None, None)?;
     on_update(WorkerProgressUpdate {
@@ -357,7 +389,7 @@ where
 
     let idet_res = idet::detect_interlacing(
         &tools.ffmpeg,
-        &staged_input,
+        &working_input,
         probe.width,
         probe.height,
         probe.duration_secs,
@@ -398,11 +430,12 @@ where
     let analyze_started = Instant::now();
     let search = ab_av1::run_crf_search_cancellable_with_progress(
         &tools.ab_av1,
-        &staged_input,
+        &working_input,
         &sample_dir,
+        resolved_encoder,
         settings,
         idet_res.interlaced,
-        Some(&probe),
+        Some(&effective_probe),
         cancel_rx,
         move |prog| {
             let search_pct =
@@ -435,7 +468,7 @@ where
             predicted_savings_pct,
             ..
         } => {
-            lease.remove_staged_input(&staged_input);
+            lease.remove_staged_input(&working_input);
             let _ = lease.cleanup();
 
             let reason_message = format_insufficient_savings_reason(settings, predicted_savings_pct);
@@ -487,10 +520,14 @@ where
     )?;
 
     // 3. Finales Encoding (38% -> 86%)
-    let encode_detail = match lang {
-        AppLanguage::De => format!("AV1 10-Bit Encode (CQ {cq_rounded})"),
-        AppLanguage::En => format!("AV1 10-bit Encode (CQ {cq_rounded})"),
+    let codec_label = resolved_encoder.codec.display_label();
+    let bit_label = if resolved_encoder.codec.supports_10bit() {
+        "10-Bit"
+    } else {
+        "8-Bit"
     };
+    let backend_label = resolved_encoder.backend.display_label();
+    let encode_detail = format!("{codec_label} {bit_label} ({backend_label} · CQ {cq_rounded})");
     let initial_eta = (best.best.predicted_encode_seconds > 0.5)
         .then(|| best.best.predicted_encode_seconds.round() as i64);
     db.update_job_status(&job.id, QueueStatus::Encoding, 38.0, None, None)?;
@@ -509,7 +546,8 @@ where
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    let staged_output = lease.staged_output_path(stem);
+    let staged_output =
+        lease.staged_output_path(stem, resolved_encoder.codec, settings.output_format);
 
     let encode_started = Instant::now();
     let video_fps = probe.fps;
@@ -517,13 +555,14 @@ where
     let on_encode_progress = on_update.clone();
     ab_av1::run_encode_cancellable(
         &tools.ab_av1,
-        &staged_input,
+        &working_input,
         &staged_output,
         best.best.crf,
         probe.duration_secs,
+        resolved_encoder,
         settings,
         idet_res.interlaced,
-        Some(&probe),
+        Some(&effective_probe),
         cancel_rx,
         move |prog| {
             let stage_pct = prog.progress_pct.map(|p| p.clamp(0.0, 100.0));
@@ -555,7 +594,7 @@ where
     .await?;
 
     // Lokale Quellkopie sofort nach abgeschlossenem Encode entfernen
-    lease.remove_staged_input(&staged_input);
+    lease.remove_staged_input(&working_input);
     ensure_not_cancelled(cancel_rx)?;
 
     // 4. Verifizierung (Laufzeit & Größenschutz, 86% -> 91%)
@@ -565,8 +604,12 @@ where
         progress_pct: 86.0,
         stage_progress_pct: None,
         stage_detail: Some(match lang {
-            AppLanguage::De => "Prüfe AV1-Stream, Laufzeit & Dateigröße...".to_string(),
-            AppLanguage::En => "Verifying AV1 stream, duration & size...".to_string(),
+            AppLanguage::De => {
+                format!("Prüfe {codec_label}-Stream, Laufzeit & Dateigröße...")
+            }
+            AppLanguage::En => {
+                format!("Verifying {codec_label} stream, duration & size...")
+            }
         }),
         staging_location: Some(staging_loc),
         determined_cq: Some(cq_rounded),
@@ -578,6 +621,7 @@ where
         &tools.ffprobe,
         &probe,
         &staged_output,
+        resolved_encoder.codec,
         settings.min_savings_percent,
     )
     .await?;
