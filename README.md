@@ -50,6 +50,13 @@ cargo test --manifest-path src-tauri/Cargo.toml
 npx tauri build --bundles nsis
 ```
 
+## Haftungsausschluss & Hinweise zu Drittanbietern
+
+- **Nutzung auf eigene Gefahr:** Bitcrimp wird kostenlos „wie besehen“ (*AS IS*) ohne jegliche Gewährleistung oder Haftung für Datenverlust, beschädigte Dateien oder sonstige Schäden bereitgestellt (Details siehe [LICENSE](LICENSE), Abschnitte 7 und 8).
+- **Empfehlung vor dem Einsatz:** Nutzen Sie vor dem Aktivieren der Option „Originale ersetzen“ zunächst den standardmäßig aktiven Testmodus (Dry-Run) und legen Sie Backups wichtiger Videodateien an.
+- **Externe Tools:** `ab-av1`, `FFmpeg` und `ffprobe` sind nicht im Bitcrimp-Repository oder Installer enthalten. Sie werden erst auf Wunsch des Nutzers direkt von den offiziellen Quellen heruntergeladen und unterliegen den jeweiligen Lizenzen ihrer Autoren.
+- **Markenhinweis:** Genannte Produktnamen und Marken (z. B. *Windows*, *NVIDIA*, *NVENC*) sind Eigentum der jeweiligen Rechteinhaber; es besteht keine Verbindung oder offizielle Partnerschaft.
+
 ## Lizenz
 
-Dieses Projekt steht unter der [MIT-Lizenz](LICENSE).
+Dieses Projekt steht unter der [Apache-2.0-Lizenz](LICENSE).
