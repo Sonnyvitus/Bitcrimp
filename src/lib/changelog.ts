@@ -20,6 +20,25 @@ export interface ChangelogRelease {
 
 export const APP_CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.1.2",
+    date: "2026-12-11",
+    summary: {
+      de: "Stabilerer Windows-Auto-Updater über natives Schannel-TLS, automatischen Download-Retry und direkte Fehleranzeige im Dashboard-Banner.",
+      en: "More reliable Windows auto-updater using native Schannel TLS, automatic download retry, and inline error reporting in the dashboard update banner.",
+    },
+    sections: [
+      {
+        type: "fixed",
+        items: [
+          {
+            de: "Auto-Updater und HTTP-Client nutzen unter Windows jetzt natives Schannel-TLS (native-tls) statt rustls, versuchen fehlgeschlagene Downloads automatisch ein zweites Mal und zeigen Fehler inkl. „Erneut versuchen“ direkt im Dashboard-Banner an.",
+            en: "Auto-updater and HTTP client on Windows now use native Schannel TLS (native-tls) instead of rustls, automatically retry failed downloads once, and display errors with a 'Retry Update' button directly in the dashboard banner.",
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: "1.1.1",
     date: "2026-12-11",
     summary: {

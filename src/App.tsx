@@ -99,6 +99,7 @@ export function App() {
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [updateProgressPct, setUpdateProgressPct] = useState<number | null>(null);
+  const [updateInstallError, setUpdateInstallError] = useState<string | null>(null);
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(null);
   const [changelogOpen, setChangelogOpen] = useState(false);
 
@@ -204,6 +205,7 @@ export function App() {
     }
 
     setCheckingUpdate(true);
+    setUpdateInstallError(null);
     if (!silent) setUpdateStatusText(null);
     try {
       const update = await check();
@@ -505,35 +507,48 @@ export function App() {
   async function handleInstallUpdate() {
     if (!pendingUpdate) return;
     setInstallingUpdate(true);
+    setUpdateInstallError(null);
     setUpdateProgressPct(0);
-    let totalBytes = 0;
-    let downloadedBytes = 0;
 
-    try {
-      await pendingUpdate.downloadAndInstall((event) => {
-        if (event.event === "Started") {
-          totalBytes = event.data.contentLength ?? 0;
-        } else if (event.event === "Progress") {
-          downloadedBytes += event.data.chunkLength;
-          if (totalBytes > 0) {
-            setUpdateProgressPct(
-              Math.min(100, (downloadedBytes / totalBytes) * 100)
-            );
+    let lastError: unknown = null;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      let totalBytes = 0;
+      let downloadedBytes = 0;
+      setUpdateProgressPct(0);
+
+      try {
+        await pendingUpdate.downloadAndInstall((event) => {
+          if (event.event === "Started") {
+            totalBytes = event.data.contentLength ?? 0;
+          } else if (event.event === "Progress") {
+            downloadedBytes += event.data.chunkLength;
+            if (totalBytes > 0) {
+              setUpdateProgressPct(
+                Math.min(100, (downloadedBytes / totalBytes) * 100)
+              );
+            }
+          } else if (event.event === "Finished") {
+            setUpdateProgressPct(100);
           }
-        } else if (event.event === "Finished") {
-          setUpdateProgressPct(100);
+        });
+        await relaunch();
+        return;
+      } catch (err) {
+        lastError = err;
+        if (attempt < 2) {
+          await new Promise((resolve) => window.setTimeout(resolve, 1200));
         }
-      });
-      await relaunch();
-    } catch (err) {
-      const en = langRef.current === "en";
-      setUpdateStatusText(
-        en
-          ? `Update installation failed: ${String(err)}`
-          : `Update-Installation fehlgeschlagen: ${String(err)}`
-      );
-      setInstallingUpdate(false);
+      }
     }
+
+    const en = langRef.current === "en";
+    const msg = en
+      ? `Update installation failed: ${String(lastError)}`
+      : `Update-Installation fehlgeschlagen: ${String(lastError)}`;
+    setUpdateStatusText(msg);
+    setUpdateInstallError(msg);
+    setUpdateProgressPct(null);
+    setInstallingUpdate(false);
   }
 
   const queueOpenCount =
@@ -580,6 +595,7 @@ export function App() {
             pendingUpdate={pendingUpdate}
             installingUpdate={installingUpdate}
             updateProgressPct={updateProgressPct}
+            updateInstallError={updateInstallError}
             updateBannerDismissed={
               pendingUpdate !== null && dismissedUpdateVersion === pendingUpdate.version
             }

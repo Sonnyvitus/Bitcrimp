@@ -58,6 +58,7 @@ interface DashboardViewProps {
   pendingUpdate: Update | null;
   installingUpdate: boolean;
   updateProgressPct: number | null;
+  updateInstallError: string | null;
   updateBannerDismissed: boolean;
   onStart: () => Promise<void>;
   onPause: () => Promise<void>;
@@ -75,6 +76,7 @@ export function DashboardView({
   pendingUpdate,
   installingUpdate,
   updateProgressPct,
+  updateInstallError,
   updateBannerDismissed,
   onStart,
   onPause,
@@ -229,6 +231,14 @@ export function DashboardView({
                   "A new version of Bitcrimp is ready on GitHub."
                 )}
               </div>
+              {updateInstallError && (
+                <div
+                  className="mt-1 break-all text-[11px]"
+                  style={{ color: "var(--mp-status-err)" }}
+                >
+                  {updateInstallError}
+                </div>
+              )}
             </div>
           </div>
 
@@ -247,7 +257,9 @@ export function DashboardView({
                       `Installing (${updateProgressPct.toFixed(0)}%)...`
                     )
                   : pick("Installiere...", "Installing...")
-                : pick("Jetzt aktualisieren", "Update Now")}
+                : updateInstallError
+                  ? pick("Erneut versuchen", "Retry Update")
+                  : pick("Jetzt aktualisieren", "Update Now")}
             </button>
             <button
               type="button"

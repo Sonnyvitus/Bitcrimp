@@ -4,6 +4,11 @@ Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
 ## [Unreleased]
 
+## [1.1.2] – 2026-12-11
+
+### Behoben
+- **Auto-Updater unter Windows stabilisiert (`src-tauri/Cargo.toml`, `src/App.tsx`, `src/views/DashboardView.tsx`):** Updater und HTTP-Client nutzen unter Windows jetzt natives Schannel-TLS (`native-tls`) statt `rustls`, wiederholen fehlgeschlagene Downloads automatisch einmalig und zeigen eventuelle Update-Fehler inkl. „Erneut versuchen“ direkt im Dashboard-Banner an.
+
 ## [1.1.1] – 2026-12-11
 
 ### Hinzugefügt
@@ -66,6 +71,11 @@ Erstes öffentliches Release mit Windows-NSIS-Installer (`Bitcrimp_1.0.0_x64-set
 
 ## [Unreleased]
 
+## [1.1.2] – 2026-12-11
+
+### Behoben
+- **Auto-Updater unter Windows stabilisiert (`src-tauri/Cargo.toml`, `src/App.tsx`, `src/views/DashboardView.tsx`):** Updater und HTTP-Client nutzen unter Windows jetzt natives Schannel-TLS (`native-tls`) statt `rustls`, wiederholen fehlgeschlagene Downloads automatisch einmalig und zeigen eventuelle Update-Fehler inkl. „Erneut versuchen“ direkt im Dashboard-Banner an.
+
 ## [1.1.1] – 2026-12-11 – Phase 3 (Dynamischer Worker-Scheduler, NVML-Monitoring & Graceful Shutdown)
 
 ### Hinzugefügt
@@ -76,6 +86,11 @@ Erstes öffentliches Release mit Windows-NSIS-Installer (`Bitcrimp_1.0.0_x64-set
 - **Erweiterte Warteschlangen-Steuerung (`db/mod.rs`, `commands/mod.rs`):** Tauri-Commands für Scheduler-Steuerung, Hardware-Schnappschuss und Warteschlangen-Aktionen (`move_queue_job`, `set_queue_job_priority`, `skip_queue_job`, `retry_queue_job`).
 
 ## [Unreleased]
+
+## [1.1.2] – 2026-12-11
+
+### Behoben
+- **Auto-Updater unter Windows stabilisiert (`src-tauri/Cargo.toml`, `src/App.tsx`, `src/views/DashboardView.tsx`):** Updater und HTTP-Client nutzen unter Windows jetzt natives Schannel-TLS (`native-tls`) statt `rustls`, wiederholen fehlgeschlagene Downloads automatisch einmalig und zeigen eventuelle Update-Fehler inkl. „Erneut versuchen“ direkt im Dashboard-Banner an.
 
 ## [1.1.1] – 2026-12-11 – Phase 2 (Rust-Medienkern)
 
