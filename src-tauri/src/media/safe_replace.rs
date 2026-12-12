@@ -75,17 +75,22 @@ pub fn validate_size_guard(
         ));
     }
     if new_size >= old_size {
-        return Err(AppError::Internal(format!(
-            "Größenschutz ausgelöst: Ausgabe ({new_size} Bytes) ist nicht kleiner als Original ({old_size} Bytes)"
-        )));
+        let actual_savings_pct = ((old_size as f64 - new_size as f64) / old_size as f64) * 100.0;
+        return Err(AppError::InsufficientSavings {
+            actual_savings_pct,
+            min_savings_pct,
+            output_size_bytes: new_size,
+        });
     }
 
     let savings_bytes = (old_size - new_size) as i64;
     let savings_pct = (savings_bytes as f64 / old_size as f64) * 100.0;
     if savings_pct + 1e-6 < min_savings_pct {
-        return Err(AppError::Internal(format!(
-            "Größenschutz ausgelöst: Ersparnis {savings_pct:.2}% liegt unter dem Minimum von {min_savings_pct:.2}%"
-        )));
+        return Err(AppError::InsufficientSavings {
+            actual_savings_pct: savings_pct,
+            min_savings_pct,
+            output_size_bytes: new_size,
+        });
     }
 
     Ok((savings_bytes, savings_pct))
@@ -339,10 +344,23 @@ mod tests {
         assert_eq!(saved, 300);
         assert!((pct - 30.0).abs() < 0.001);
 
-        assert!(validate_size_guard(1000, 1000, 10.0).is_err());
-        assert!(validate_size_guard(1000, 1100, 10.0).is_err());
-        assert!(validate_size_guard(1000, 950, 12.0).is_err());
-        assert!(validate_size_guard(1000, 0, 10.0).is_err());
+        assert!(matches!(
+            validate_size_guard(1000, 1000, 10.0),
+            Err(AppError::InsufficientSavings { actual_savings_pct, .. }) if actual_savings_pct.abs() < 1e-6
+        ));
+        assert!(matches!(
+            validate_size_guard(1000, 1100, 10.0),
+            Err(AppError::InsufficientSavings { actual_savings_pct, .. }) if (actual_savings_pct + 10.0).abs() < 1e-6
+        ));
+        assert!(matches!(
+            validate_size_guard(1000, 950, 12.0),
+            Err(AppError::InsufficientSavings { actual_savings_pct, min_savings_pct, .. })
+                if (actual_savings_pct - 5.0).abs() < 1e-6 && (min_savings_pct - 12.0).abs() < 1e-6
+        ));
+        assert!(matches!(
+            validate_size_guard(1000, 0, 10.0),
+            Err(AppError::Internal(_))
+        ));
     }
 
     #[tokio::test]

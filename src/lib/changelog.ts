@@ -20,6 +20,47 @@ export interface ChangelogRelease {
 
 export const APP_CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.1.4",
+    date: "2026-12-12",
+    summary: {
+      de: "Automatische Pause bei getrenntem Netzlaufwerk, Größenschutz nach dem Encode als „Übersprungen“, echte Prozessbaum-Abbrüche für FFmpeg-Worker und sofort sichtbare Kurzbegründungen im Verlauf.",
+      en: "Automatic pause on disconnected storage, post-encode size guard counted as Skipped, full process-tree abort for FFmpeg workers, and at-a-glance short reasons in History.",
+    },
+    sections: [
+      {
+        type: "added",
+        items: [
+          {
+            de: "Netzlaufwerk- & Laufwerks-Ausfallschutz: Ist ein Speicherort (z. B. Z:\\ oder \\\\NAS\\Share) nicht erreichbar, pausiert Bitcrimp den Scheduler automatisch mit Hinweisbanner und „Fortsetzen“-Button im Dashboard, statt Massen-Fehler zu erzeugen.",
+            en: "Storage disconnect guard: When a drive or network share (e.g. Z:\\ or \\\\NAS\\Share) becomes unreachable, Bitcrimp automatically pauses the scheduler with a dashboard banner and Resume button instead of failing the queue.",
+          },
+        ],
+      },
+      {
+        type: "fixed",
+        items: [
+          {
+            de: "Klick auf „Abbrechen“ beendet laufende Jobs unter Windows jetzt inklusive des gesamten Prozessbaums (taskkill /F /T /PID), sodass keine verwaisten ffmpeg.exe-Worker mehr weiterlaufen; auch die Interlace-Prüfung (idet) ist direkt abbrechbar.",
+            en: "Clicking 'Abort' on Windows now terminates the entire process tree (taskkill /F /T /PID) so no orphaned ffmpeg.exe workers keep running; interlace detection (idet) is also cancellable.",
+          },
+          {
+            de: "Unterschreitet ein fertig kodiertes Video das Ersparnis-Minimum oder wird größer als das Original, landet es nun sauber als „Übersprungen“ in Verlauf und Merkliste statt als roter Fehler.",
+            en: "If a finished encode falls below the minimum space savings or ends up larger than the original, it is now recorded as 'Skipped' in History and the Skip List instead of failing.",
+          },
+        ],
+      },
+      {
+        type: "changed",
+        items: [
+          {
+            de: "Der Verlauf zeigt direkt unter dem Status-Badge eine knappe Kurzbegründung für übersprungene und bekannte Fehlerfälle (z. B. „Wäre größer“, „Unter Minimum (< 12 %)“, „Bereits AV1“, „Datei/Laufwerk nicht gefunden“).",
+            en: "History now displays a concise one-line reason directly beneath the status badge for skipped and known failed entries (e.g. 'Would be larger', 'Below min. (< 12%)', 'Already AV1', 'File/drive not found').",
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: "1.1.3",
     date: "2026-12-12",
     summary: {

@@ -4,6 +4,18 @@ Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
 ## [Unreleased]
 
+## [1.1.4] – 2026-12-12
+
+### Hinzugefügt
+- **Netzlaufwerk- & Laufwerks-Ausfallschutz (`media/tools.rs`, `models/mod.rs`, `scheduler/engine.rs`, `views/DashboardView.tsx`):** Ist ein Laufwerk oder UNC-Share (z. B. `Z:\` oder `\\NAS\Share`) plötzlich nicht mehr erreichbar, pausiert der Scheduler automatisch mit einem Hinweisbanner im Dashboard (inkl. „Fortsetzen“-Button) statt die Warteschlange mit Hunderten Fehlern abzuarbeiten.
+
+### Behoben
+- **Vollständiger Prozessbaum-Abbruch beim Klick auf „Abbrechen“ (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/idet.rs`, `media/mod.rs`):** Unter Windows beendet Bitcrimp laufende Jobs jetzt per `taskkill /F /T /PID` inklusive aller von `ab-av1.exe` gestarteten `ffmpeg.exe`-Unterprozesse, und auch die Interlace-Prüfung (`idet`) ist direkt abbrechbar – es bleiben keine verwaisten FFmpeg-Worker mehr aktiv.
+- **Größenschutz nach Kodierung als „Übersprungen“ statt „Fehler“ (`error.rs`, `media/safe_replace.rs`, `media/mod.rs`):** Unterschreitet das fertig kodierte Video die konfigurierte Mindestersparnis oder wird größer als das Original (`AppError::InsufficientSavings`), verbucht Bitcrimp den Job nun sauber als „Übersprungen“ inkl. Merkliste statt als roten Fehler.
+
+### Geändert
+- **Kurzbegründung im Verlauf auf einen Blick (`lib/format.ts`, `views/HistoryView.tsx`):** Unter dem Status-Badge bei „Übersprungen“ und bekannten „Fehler“-Fällen zeigt der Verlauf jetzt direkt eine knappe, einzeilige Ursache (z. B. `Wäre größer`, `Unter Minimum (< 12 %)`, `Bereits AV1`, `Datei/Laufwerk nicht gefunden`).
+
 ## [1.1.3] – 2026-12-12
 
 ### Behoben
@@ -80,6 +92,18 @@ Erstes öffentliches Release mit Windows-NSIS-Installer (`Bitcrimp_1.0.0_x64-set
 
 ## [Unreleased]
 
+## [1.1.4] – 2026-12-12
+
+### Hinzugefügt
+- **Netzlaufwerk- & Laufwerks-Ausfallschutz (`media/tools.rs`, `models/mod.rs`, `scheduler/engine.rs`, `views/DashboardView.tsx`):** Ist ein Laufwerk oder UNC-Share (z. B. `Z:\` oder `\\NAS\Share`) plötzlich nicht mehr erreichbar, pausiert der Scheduler automatisch mit einem Hinweisbanner im Dashboard (inkl. „Fortsetzen“-Button) statt die Warteschlange mit Hunderten Fehlern abzuarbeiten.
+
+### Behoben
+- **Vollständiger Prozessbaum-Abbruch beim Klick auf „Abbrechen“ (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/idet.rs`, `media/mod.rs`):** Unter Windows beendet Bitcrimp laufende Jobs jetzt per `taskkill /F /T /PID` inklusive aller von `ab-av1.exe` gestarteten `ffmpeg.exe`-Unterprozesse, und auch die Interlace-Prüfung (`idet`) ist direkt abbrechbar – es bleiben keine verwaisten FFmpeg-Worker mehr aktiv.
+- **Größenschutz nach Kodierung als „Übersprungen“ statt „Fehler“ (`error.rs`, `media/safe_replace.rs`, `media/mod.rs`):** Unterschreitet das fertig kodierte Video die konfigurierte Mindestersparnis oder wird größer als das Original (`AppError::InsufficientSavings`), verbucht Bitcrimp den Job nun sauber als „Übersprungen“ inkl. Merkliste statt als roten Fehler.
+
+### Geändert
+- **Kurzbegründung im Verlauf auf einen Blick (`lib/format.ts`, `views/HistoryView.tsx`):** Unter dem Status-Badge bei „Übersprungen“ und bekannten „Fehler“-Fällen zeigt der Verlauf jetzt direkt eine knappe, einzeilige Ursache (z. B. `Wäre größer`, `Unter Minimum (< 12 %)`, `Bereits AV1`, `Datei/Laufwerk nicht gefunden`).
+
 ## [1.1.3] – 2026-12-12
 
 ### Behoben
@@ -104,6 +128,18 @@ Erstes öffentliches Release mit Windows-NSIS-Installer (`Bitcrimp_1.0.0_x64-set
 - **Erweiterte Warteschlangen-Steuerung (`db/mod.rs`, `commands/mod.rs`):** Tauri-Commands für Scheduler-Steuerung, Hardware-Schnappschuss und Warteschlangen-Aktionen (`move_queue_job`, `set_queue_job_priority`, `skip_queue_job`, `retry_queue_job`).
 
 ## [Unreleased]
+
+## [1.1.4] – 2026-12-12
+
+### Hinzugefügt
+- **Netzlaufwerk- & Laufwerks-Ausfallschutz (`media/tools.rs`, `models/mod.rs`, `scheduler/engine.rs`, `views/DashboardView.tsx`):** Ist ein Laufwerk oder UNC-Share (z. B. `Z:\` oder `\\NAS\Share`) plötzlich nicht mehr erreichbar, pausiert der Scheduler automatisch mit einem Hinweisbanner im Dashboard (inkl. „Fortsetzen“-Button) statt die Warteschlange mit Hunderten Fehlern abzuarbeiten.
+
+### Behoben
+- **Vollständiger Prozessbaum-Abbruch beim Klick auf „Abbrechen“ (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/idet.rs`, `media/mod.rs`):** Unter Windows beendet Bitcrimp laufende Jobs jetzt per `taskkill /F /T /PID` inklusive aller von `ab-av1.exe` gestarteten `ffmpeg.exe`-Unterprozesse, und auch die Interlace-Prüfung (`idet`) ist direkt abbrechbar – es bleiben keine verwaisten FFmpeg-Worker mehr aktiv.
+- **Größenschutz nach Kodierung als „Übersprungen“ statt „Fehler“ (`error.rs`, `media/safe_replace.rs`, `media/mod.rs`):** Unterschreitet das fertig kodierte Video die konfigurierte Mindestersparnis oder wird größer als das Original (`AppError::InsufficientSavings`), verbucht Bitcrimp den Job nun sauber als „Übersprungen“ inkl. Merkliste statt als roten Fehler.
+
+### Geändert
+- **Kurzbegründung im Verlauf auf einen Blick (`lib/format.ts`, `views/HistoryView.tsx`):** Unter dem Status-Badge bei „Übersprungen“ und bekannten „Fehler“-Fällen zeigt der Verlauf jetzt direkt eine knappe, einzeilige Ursache (z. B. `Wäre größer`, `Unter Minimum (< 12 %)`, `Bereits AV1`, `Datei/Laufwerk nicht gefunden`).
 
 ## [1.1.3] – 2026-12-12
 

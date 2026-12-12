@@ -1,11 +1,14 @@
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
+use tokio::sync::watch;
 
 use crate::error::AppError;
-use crate::media::tools::silent_command;
+use crate::media::tools::{kill_child_process_tree, silent_command};
 
 /// Ergebnis der automatischen Interlace-Erkennung via FFmpeg `idet`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -80,14 +83,27 @@ pub fn parse_idet_output(stderr: &str) -> IdetResult {
     }
 }
 
-/// Führt bei Videos unter 4K einen kurzen `idet`-Scan durch.
-pub async fn detect_interlacing(
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    while !*cancel_rx.borrow_and_update() {
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Führt bei Videos unter 4K einen kurzen, abbrechbaren `idet`-Scan durch.
+pub async fn detect_interlacing_cancellable(
     ffmpeg_bin: &Path,
     input: &Path,
     width: i32,
     height: i32,
     duration_secs: f64,
+    cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<IdetResult, AppError> {
+    if *cancel_rx.borrow() {
+        return Err(AppError::Cancelled);
+    }
+
     if is_4k_or_above(width, height) {
         return Ok(IdetResult {
             interlaced: false,
@@ -109,8 +125,7 @@ pub async fn detect_interlacing(
 
     let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
 
-    let output = cmd
-        .arg("-i")
+    cmd.arg("-i")
         .arg(input)
         .args([
             "-vf",
@@ -124,14 +139,52 @@ pub async fn detect_interlacing(
             "null",
             null_sink,
         ])
-        .output()
-        .await?;
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
-    if !output.status.success() {
-        if crate::media::tools::is_os_termination_exit_status(output.status) {
+    let mut child = cmd.spawn()?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        let mut collected = String::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let mut buf = [0_u8; 2048];
+            while let Ok(read_len) = pipe.read(&mut buf).await {
+                if read_len == 0 {
+                    break;
+                }
+                let chunk = String::from_utf8_lossy(&buf[..read_len]);
+                collected.push_str(&chunk);
+                if collected.len() > 16_384 {
+                    let drop_at = collected.len() - 16_384;
+                    if let Some(idx) = collected
+                        .char_indices()
+                        .find(|(i, _)| *i >= drop_at)
+                        .map(|(i, _)| i)
+                    {
+                        collected.drain(..idx);
+                    }
+                }
+            }
+        }
+        collected
+    });
+
+    let status = tokio::select! {
+        res = child.wait() => res?,
+        _ = wait_for_cancel(cancel_rx) => {
+            kill_child_process_tree(&mut child).await;
+            stderr_task.abort();
             return Err(AppError::Cancelled);
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    };
+
+    let stderr = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        if crate::media::tools::is_os_termination_exit_status(status) {
+            return Err(AppError::Cancelled);
+        }
         return Err(AppError::Internal(format!(
             "FFmpeg idet-Scan fehlgeschlagen für '{}': {}",
             input.display(),
@@ -139,8 +192,19 @@ pub async fn detect_interlacing(
         )));
     }
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
     Ok(parse_idet_output(&stderr))
+}
+
+/// Führt bei Videos unter 4K einen kurzen `idet`-Scan durch.
+pub async fn detect_interlacing(
+    ffmpeg_bin: &Path,
+    input: &Path,
+    width: i32,
+    height: i32,
+    duration_secs: f64,
+) -> Result<IdetResult, AppError> {
+    let (_tx, mut rx) = watch::channel(false);
+    detect_interlacing_cancellable(ffmpeg_bin, input, width, height, duration_secs, &mut rx).await
 }
 
 #[cfg(test)]

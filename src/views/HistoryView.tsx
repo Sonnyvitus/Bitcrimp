@@ -17,6 +17,7 @@ import type { AppLanguage } from "../types/bitcrimp";
 import {
   formatDurationHms,
   formatGbPrecise,
+  formatHistoryShortReason,
   formatHistoryStatus,
   formatMb,
   formatNumber,
@@ -530,6 +531,12 @@ export function HistoryView({
                     (item.status === "replaced" || item.status === "dryRunSaved") &&
                     item.outputPath !== null;
                   const statusTooltip = buildStatusTooltip(item, lang);
+                  const shortReason = formatHistoryShortReason(
+                    item.status,
+                    item.errorLog,
+                    item.savingsPct,
+                    lang
+                  );
                   const savingsTooltip =
                     item.savingsBytes > 0
                       ? pick(
@@ -637,6 +644,15 @@ export function HistoryView({
                             text={statusTooltip}
                           />
                         </span>
+                        {shortReason && (
+                          <div
+                            className="mt-0.5 max-w-[180px] truncate text-[11px]"
+                            style={{ color: "var(--mp-text-muted)" }}
+                            title={statusTooltip}
+                          >
+                            {shortReason}
+                          </div>
+                        )}
                       </td>
                       <td className="px-2.5 py-2 text-right">
                         <div className="flex items-center justify-end gap-0.5">

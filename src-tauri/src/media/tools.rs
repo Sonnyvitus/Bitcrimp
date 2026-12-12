@@ -143,6 +143,49 @@ pub fn is_os_termination_exit_status(status: std::process::ExitStatus) -> bool {
     status.code().is_some_and(is_os_termination_code)
 }
 
+/// Beendet einen laufenden Kindprozess inklusive aller Unterprozesse (z. B. `ab-av1.exe` samt
+/// `ffmpeg.exe`-Workern unter Windows per `taskkill /F /T /PID`).
+pub async fn kill_child_process_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let _ = silent_command(Path::new("taskkill"))
+            .args(["/F", "/T", "/PID", &pid.to_string()])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+    }
+
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
+/// Ermittelt aus einem Pfad das zugehörige Laufwerk bzw. den UNC-Share-Stamm
+/// (z. B. `Z:\` oder `\\NAS\Share\`). Relative Pfade liefern `None`.
+pub fn storage_root_path(path: &Path) -> Option<PathBuf> {
+    let mut components = path.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Prefix(prefix)), Some(std::path::Component::RootDir)) => {
+            let mut root = PathBuf::new();
+            root.push(std::path::Component::Prefix(prefix));
+            root.push(std::path::Component::RootDir);
+            Some(root)
+        }
+        (Some(std::path::Component::RootDir), _) => {
+            Some(PathBuf::from(std::path::Component::RootDir.as_os_str()))
+        }
+        _ => None,
+    }
+}
+
+/// Prüft, ob das Stammverzeichnis / Netzlaufwerk einer Quelldatei aktuell erreichbar ist.
+pub fn is_storage_root_available(path: &Path) -> bool {
+    match storage_root_path(path) {
+        Some(root) => std::fs::metadata(&root).is_ok(),
+        None => true,
+    }
+}
+
 /// Löst eine Binary über konfigurierten Pfad, lokalen App-Tool-Ordner oder `PATH` auf.
 pub fn resolve_binary(configured: &str, binary_name: &str) -> Option<PathBuf> {
     let trimmed = configured.trim();
@@ -528,5 +571,47 @@ mod tests {
         assert!(!is_os_termination_code(0));
         assert!(!is_os_termination_code(1));
         assert!(!is_os_termination_code(-22));
+    }
+
+    #[test]
+    fn extracts_storage_root_for_drive_unc_and_relative_paths() {
+        assert_eq!(
+            storage_root_path(Path::new(r"Z:\media\Filme\test.mkv")),
+            Some(PathBuf::from(r"Z:\"))
+        );
+        assert_eq!(
+            storage_root_path(Path::new(r"\\NAS\Share\sub\a.mkv")),
+            Some(PathBuf::from(r"\\NAS\Share\"))
+        );
+        assert_eq!(storage_root_path(Path::new(r"relative\video.mkv")), None);
+        assert!(is_storage_root_available(Path::new(r"relative\video.mkv")));
+    }
+
+    #[tokio::test]
+    async fn kill_child_process_tree_terminates_running_process() {
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut c = silent_command(Path::new("cmd"));
+            c.args(["/C", "ping", "-n", "10", "127.0.0.1"]);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = silent_command(Path::new("sleep"));
+            c.arg("10");
+            c
+        };
+
+        cmd.stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let mut child = cmd.spawn().expect("Testprozess starten");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        kill_child_process_tree(&mut child).await;
+        assert!(
+            child.try_wait().expect("Status abfragen").is_some(),
+            "Prozess muss nach kill_child_process_tree beendet sein"
+        );
     }
 }

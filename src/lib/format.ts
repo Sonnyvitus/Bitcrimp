@@ -293,7 +293,9 @@ export function formatStatusNote(
     normalized.includes("failed to find a suitable crf") ||
     normalized.includes("kein geeigneter crf-wert gefunden") ||
     normalized.startsWith("kein fehler – video wurde zum schutz übersprungen") ||
-    normalized.startsWith("not an error – video skipped to protect the original");
+    normalized.startsWith("not an error – video skipped to protect the original") ||
+    normalized.startsWith("kein fehler – original nach kodierung geschützt") ||
+    normalized.startsWith("not an error – original protected after encoding");
 
   if (!isInsufficientSavingsText) {
     return raw;
@@ -302,13 +304,15 @@ export function formatStatusNote(
   // Wenn bereits eine passend lokalisierte Meldung vorliegt, direkt beibehalten.
   if (
     lang === "de" &&
-    normalized.startsWith("kein fehler – video wurde zum schutz übersprungen")
+    (normalized.startsWith("kein fehler – video wurde zum schutz übersprungen") ||
+      normalized.startsWith("kein fehler – original nach kodierung geschützt"))
   ) {
     return raw;
   }
   if (
     lang === "en" &&
-    normalized.startsWith("not an error – video skipped to protect the original")
+    (normalized.startsWith("not an error – video skipped to protect the original") ||
+      normalized.startsWith("not an error – original protected after encoding"))
   ) {
     return raw;
   }
@@ -335,4 +339,116 @@ export function formatStatusNote(
     return `Kein Fehler – Video wurde zum Schutz übersprungen: Bei voller Zielqualität wären nur ca. ${formatOneDecimal(predictedSavingsPct, "de")} % Ersparnis möglich gewesen (unter deinem Minimum). Original bleibt unverändert.`;
   }
   return "Kein Fehler – Video wurde zum Schutz übersprungen: Das Qualitätsziel ließ sich nicht mit genug Platzersparnis erreichen (z. B. bei bereits stark komprimierten SD-Videos). Original bleibt unverändert.";
+}
+
+/**
+ * Liefert eine kompakte 2–4-Wort-Kurzbegründung für übersprungene oder fehlgeschlagene
+ * Verlaufseinträge, damit Nutzer auf einen Blick erkennen, was passiert ist.
+ */
+export function formatHistoryShortReason(
+  status: HistoryStatus,
+  errorLog: string | null,
+  savingsPct: number | null,
+  lang: AppLanguage = "de"
+): string | null {
+  if (status === "replaced" || status === "dryRunSaved") {
+    return null;
+  }
+
+  const raw = errorLog?.trim() ?? "";
+  const normalized = raw.toLowerCase();
+
+  if (status === "skipped") {
+    const codecMatch = raw.match(/codec (?:ist bereits|is already) '([^']+)'/i);
+    if (codecMatch) {
+      const codec = codecMatch[1].toUpperCase();
+      return lang === "en" ? `Already ${codec}` : `Bereits ${codec}`;
+    }
+
+    if (
+      normalized.includes("kleiner als 1 mb") ||
+      normalized.includes("smaller than 1 mb")
+    ) {
+      return lang === "en" ? "Too small (< 1 MB)" : "Zu klein (< 1 MB)";
+    }
+
+    if (normalized.includes("manuell") || normalized.includes("manual")) {
+      return lang === "en" ? "Manual" : "Manuell";
+    }
+
+    const isPostEncode =
+      normalized.includes("nach kodierung geschützt") ||
+      normalized.includes("protected after encoding");
+    const isLarger =
+      (savingsPct !== null && Number.isFinite(savingsPct) && savingsPct < 0) ||
+      normalized.includes("größer") ||
+      normalized.includes("larger");
+
+    if (isPostEncode) {
+      if (isLarger) {
+        return lang === "en" ? "Would be larger" : "Wäre größer";
+      }
+      return lang === "en"
+        ? "Below min. (post-encode)"
+        : "Unter Minimum (nach Encode)";
+    }
+
+    if (isLarger) {
+      return lang === "en" ? "Would be larger" : "Wäre größer";
+    }
+
+    const minMatch = raw.match(/minimum:\s*([0-9]+(?:[.,][0-9]+)?)\s*%/i);
+    if (minMatch) {
+      return lang === "en"
+        ? `Below min. (< ${minMatch[1]}%)`
+        : `Unter Minimum (< ${minMatch[1]} %)`;
+    }
+
+    if (
+      (savingsPct !== null && Number.isFinite(savingsPct) && savingsPct >= 0) ||
+      normalized.includes("suitable crf") ||
+      normalized.includes("platzersparnis")
+    ) {
+      return lang === "en" ? "Below min. savings" : "Unter Minimum";
+    }
+
+    return null;
+  }
+
+  if (status === "failed") {
+    if (
+      normalized.includes("no such file or directory") ||
+      normalized.includes("nicht gefunden")
+    ) {
+      return lang === "en"
+        ? "File/drive not found"
+        : "Datei/Laufwerk nicht gefunden";
+    }
+    if (
+      normalized.includes("invalid data found") ||
+      normalized.includes("moov atom not found")
+    ) {
+      return lang === "en" ? "Corrupt video file" : "Defekte Videodatei";
+    }
+    if (normalized.includes("exit code: 1073807364")) {
+      return lang === "en"
+        ? "Stopped by Windows restart"
+        : "Durch Windows-Neustart beendet";
+    }
+    if (normalized.includes("non-monotonic dts")) {
+      return lang === "en"
+        ? "Audio timestamp error"
+        : "Audio-Zeitstempel-Fehler";
+    }
+    if (normalized.includes("laufzeit-abweichung")) {
+      return lang === "en" ? "Duration mismatch" : "Laufzeit-Abweichung";
+    }
+    if (normalized.includes("größenschutz")) {
+      return lang === "en"
+        ? "Size guard triggered"
+        : "Größenschutz ausgelöst";
+    }
+  }
+
+  return null;
 }

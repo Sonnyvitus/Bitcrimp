@@ -73,6 +73,7 @@ const EMPTY_SCHEDULER_FALLBACK: SchedulerSnapshot = {
   activeWorkers: [],
   hardware: EMPTY_HARDWARE,
   nasIoBusy: false,
+  pauseReason: null,
 };
 
 let browserDevSettings: AppSettings = { ...DEFAULT_SETTINGS_FALLBACK };

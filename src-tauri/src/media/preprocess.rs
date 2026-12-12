@@ -295,8 +295,7 @@ async fn run_remux_once(
     let status = tokio::select! {
         res = child.wait() => res?,
         _ = wait_for_cancel(cancel_rx) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            crate::media::tools::kill_child_process_tree(&mut child).await;
             stderr_task.abort();
             let _ = std::fs::remove_file(output);
             return Err(AppError::Cancelled);

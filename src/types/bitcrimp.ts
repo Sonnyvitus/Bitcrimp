@@ -226,6 +226,7 @@ export interface SchedulerSnapshot {
   activeWorkers: ActiveWorkerSnapshot[];
   hardware: HardwareSnapshot;
   nasIoBusy: boolean;
+  pauseReason: string | null;
 }
 
 export interface ToolInfo {

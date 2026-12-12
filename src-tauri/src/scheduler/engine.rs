@@ -39,6 +39,7 @@ struct RuntimeState {
     app_handle: Option<tauri::AppHandle>,
     smoothed_overall_eta: Option<f64>,
     overall_eta_updated_at: Option<Instant>,
+    pause_reason: Option<String>,
 }
 
 /// Glättet ETA-Schätzungen per exponentiellem gleitendem Durchschnitt (EMA) und
@@ -108,6 +109,7 @@ impl SchedulerEngine {
                 app_handle: None,
                 smoothed_overall_eta: None,
                 overall_eta_updated_at: None,
+                pause_reason: None,
             }),
             cancel_tx: Mutex::new(tx),
             notify: Arc::new(Notify::new()),
@@ -119,6 +121,28 @@ impl SchedulerEngine {
             .lock()
             .map(|rt| rt.state == SchedulerState::ShuttingDown)
             .unwrap_or(false)
+    }
+
+    fn pause_due_to_unreachable_storage(&self, source_path: &Path, language: AppLanguage) {
+        let root_label = tools::storage_root_path(source_path)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| source_path.to_string_lossy().into_owned());
+        let msg = match language {
+            AppLanguage::De => format!(
+                "Speicherort '{root_label}' ist derzeit nicht erreichbar (z. B. Netzlaufwerk getrennt). Verarbeitung wurde automatisch pausiert – klicke auf „Fortsetzen“, sobald das Laufwerk wieder verbunden ist."
+            ),
+            AppLanguage::En => format!(
+                "Storage location '{root_label}' is currently unreachable (e.g. network drive disconnected). Processing was automatically paused — click 'Resume' once the drive is reconnected."
+            ),
+        };
+
+        if let Ok(mut rt) = self.runtime.lock() {
+            if rt.state == SchedulerState::Running {
+                rt.state = SchedulerState::Paused;
+            }
+            rt.pause_reason = Some(msg);
+        }
+        self.notify.notify_waiters();
     }
 
     pub fn set_app_handle(&self, app_handle: tauri::AppHandle) {
@@ -161,6 +185,7 @@ impl SchedulerEngine {
             }
 
             rt.state = SchedulerState::Running;
+            rt.pause_reason = None;
             if rt.loop_running {
                 false
             } else {
@@ -193,6 +218,7 @@ impl SchedulerEngine {
             && rt.state == SchedulerState::Running
         {
             rt.state = SchedulerState::Paused;
+            rt.pause_reason = None;
         }
         self.notify.notify_waiters();
         let snap = self.snapshot();
@@ -204,6 +230,7 @@ impl SchedulerEngine {
         if let Ok(mut rt) = self.runtime.lock()
             && matches!(rt.state, SchedulerState::Running | SchedulerState::Paused)
         {
+            rt.pause_reason = None;
             if rt.active_workers.is_empty() {
                 rt.state = SchedulerState::Idle;
                 rt.session_started_at = None;
@@ -261,6 +288,7 @@ impl SchedulerEngine {
             rt.session_started_at = None;
             rt.smoothed_overall_eta = None;
             rt.overall_eta_updated_at = None;
+            rt.pause_reason = None;
             rt.loop_running = false;
         }
 
@@ -284,7 +312,7 @@ impl SchedulerEngine {
         let pending_count = self.db.count_pending_jobs().unwrap_or(0).max(0) as u64;
         let now = Instant::now();
 
-        let (state, elapsed_secs, completed_count, mut workers, files_per_hour, estimated_remaining_secs) =
+        let (state, elapsed_secs, completed_count, mut workers, files_per_hour, estimated_remaining_secs, pause_reason) =
             self.runtime
                 .lock()
                 .map(|mut rt| {
@@ -355,9 +383,10 @@ impl SchedulerEngine {
                         workers,
                         files_per_hour,
                         estimated_remaining_secs,
+                        rt.pause_reason.clone(),
                     )
                 })
-                .unwrap_or((SchedulerState::Idle, 0, 0, Vec::new(), 0.0, None));
+                .unwrap_or((SchedulerState::Idle, 0, 0, Vec::new(), 0.0, None, None));
 
         workers.sort_by_key(|w| w.slot_id);
 
@@ -373,6 +402,7 @@ impl SchedulerEngine {
             active_workers: workers,
             hardware,
             nas_io_busy: self.nas_lock.is_busy(),
+            pause_reason,
         }
     }
 
@@ -461,6 +491,11 @@ impl SchedulerEngine {
             };
 
             let settings = self.db.get_settings().unwrap_or_default();
+            if !tools::is_storage_root_available(Path::new(&job.source_path)) {
+                self.pause_due_to_unreachable_storage(Path::new(&job.source_path), settings.language);
+                self.emit_current_snapshot();
+                continue;
+            }
             let hw = self.hardware.sample(&settings.ramdisk_path);
             let free_vram = HardwareMonitor::free_vram_bytes(&hw);
 
@@ -606,6 +641,14 @@ impl SchedulerEngine {
                     }
                     Err(err) => {
                         if matches!(err, AppError::Cancelled) || self.is_shutting_down() {
+                            continue;
+                        }
+                        if !tools::is_storage_root_available(Path::new(&job.source_path)) {
+                            self.pause_due_to_unreachable_storage(
+                                Path::new(&job.source_path),
+                                settings.language,
+                            );
+                            self.emit_current_snapshot();
                             continue;
                         }
                         self.record_job_failure(&job, &settings, &err.to_string());
@@ -788,6 +831,14 @@ impl SchedulerEngine {
                     let _ = self
                         .db
                         .update_job_status(&job.id, QueueStatus::Pending, 0.0, None, None);
+                } else if !tools::is_storage_root_available(Path::new(&job.source_path)) {
+                    let _ = self
+                        .db
+                        .update_job_status(&job.id, QueueStatus::Pending, 0.0, None, None);
+                    self.pause_due_to_unreachable_storage(
+                        Path::new(&job.source_path),
+                        settings.language,
+                    );
                 } else {
                     let msg = err.to_string();
                     self.record_job_failure(&job, &settings, &msg);
@@ -968,5 +1019,28 @@ mod tests {
         assert_eq!(summary.failed_count, 1);
         assert_eq!(summary.pending_count, 0);
         assert_eq!(summary.active_count, 0);
+    }
+
+    #[tokio::test]
+    async fn unreachable_storage_pauses_scheduler_with_reason_and_start_clears_it() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let nas = Arc::new(NasIoLock::new());
+        let staging = Arc::new(StagingManager::new());
+        let engine = SchedulerEngine::new(db, nas, staging);
+
+        engine.start(None).expect("Start");
+        engine.pause_due_to_unreachable_storage(
+            Path::new(r"\\UNREACHABLE-NAS\Share\film.mkv"),
+            AppLanguage::De,
+        );
+
+        let paused = engine.snapshot();
+        assert_eq!(paused.state, SchedulerState::Paused);
+        let reason = paused.pause_reason.expect("Pause-Grund erwartet");
+        assert!(reason.contains(r"\\UNREACHABLE-NAS\Share\"));
+
+        let resumed = engine.start(None).expect("Resume");
+        assert_eq!(resumed.state, SchedulerState::Running);
+        assert!(resumed.pause_reason.is_none());
     }
 }

@@ -124,6 +124,44 @@ pub fn format_insufficient_savings_reason(
     }
 }
 
+/// Erzeugt eine verständliche Begründung in der gewählten Sprache (`de`/`en`), wenn ein Video
+/// nach dem vollständigen Encode den Größenschutz nicht erfüllt (z. B. Stichprobe lag knapp über
+/// dem Minimum, fertige Datei aber leicht darunter).
+pub fn format_post_encode_size_guard_reason(
+    settings: &AppSettings,
+    actual_savings_pct: f64,
+) -> String {
+    let min_savings = format_percent(settings.min_savings_percent.max(0.0), settings.language);
+    match settings.language {
+        AppLanguage::De => {
+            if actual_savings_pct <= 0.0 {
+                let growth = format_decimal(actual_savings_pct.abs(), 1, AppLanguage::De);
+                format!(
+                    "Kein Fehler – Original nach Kodierung geschützt: Die fertige Datei wäre um {growth} % größer als das Original gewesen. Original bleibt unverändert."
+                )
+            } else {
+                let actual = format_decimal(actual_savings_pct, 1, AppLanguage::De);
+                format!(
+                    "Kein Fehler – Original nach Kodierung geschützt: Tatsächliche Platzersparnis lag bei {actual} % (Minimum: {min_savings} %). Original bleibt unverändert."
+                )
+            }
+        }
+        AppLanguage::En => {
+            if actual_savings_pct <= 0.0 {
+                let growth = format_decimal(actual_savings_pct.abs(), 1, AppLanguage::En);
+                format!(
+                    "Not an error – original protected after encoding: The encoded file would have been {growth}% larger than the original. Original remains untouched."
+                )
+            } else {
+                let actual = format_decimal(actual_savings_pct, 1, AppLanguage::En);
+                format!(
+                    "Not an error – original protected after encoding: Actual space savings were {actual}% (minimum: {min_savings}%). Original remains untouched."
+                )
+            }
+        }
+    }
+}
+
 fn format_bytes_compact(bytes: u64, language: AppLanguage) -> String {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
@@ -397,12 +435,13 @@ where
         eta_secs: None,
     });
 
-    let idet_res = idet::detect_interlacing(
+    let idet_res = idet::detect_interlacing_cancellable(
         &tools.ffmpeg,
         &working_input,
         probe.width,
         probe.height,
         probe.duration_secs,
+        cancel_rx,
     )
     .await?;
     ensure_not_cancelled(cancel_rx)?;
@@ -627,14 +666,59 @@ where
         eta_secs: None,
     });
 
-    let verify_report = safe_replace::verify_encoded_file(
+    let verify_report = match safe_replace::verify_encoded_file(
         &tools.ffprobe,
         &probe,
         &staged_output,
         resolved_encoder.codec,
         settings.min_savings_percent,
     )
-    .await?;
+    .await
+    {
+        Ok(report) => report,
+        Err(AppError::InsufficientSavings {
+            actual_savings_pct, ..
+        }) => {
+            let _ = lease.cleanup();
+            let reason_message =
+                format_post_encode_size_guard_reason(settings, actual_savings_pct);
+            let now = Utc::now().to_rfc3339();
+            db.add_skip_entry(&SkipListEntry {
+                source_path: job.source_path.clone(),
+                file_name: job.file_name.clone(),
+                file_size_bytes: probe.file_size_bytes as i64,
+                file_mtime: None,
+                reason: SkipReason::LowSavings,
+                predicted_savings_pct: Some(actual_savings_pct),
+                details: Some(reason_message.clone()),
+                created_at: now.clone(),
+            })?;
+            db.record_job_history(&JobHistoryEntry {
+                id: Uuid::new_v4().to_string(),
+                source_path: job.source_path.clone(),
+                output_path: None,
+                file_name: job.file_name.clone(),
+                old_size_bytes: probe.file_size_bytes as i64,
+                new_size_bytes: None,
+                savings_bytes: 0,
+                savings_pct: Some(actual_savings_pct),
+                determined_cq: Some(cq_rounded),
+                quality_metric: Some(settings.quality_metric.as_str().to_string()),
+                quality_score,
+                encoder_profile: Some(settings.encoder_profile.as_str().to_string()),
+                duration_secs: started.elapsed().as_secs_f64(),
+                status: HistoryStatus::Skipped,
+                error_log: Some(reason_message.clone()),
+                finished_at: now,
+            })?;
+            let _ = db.complete_and_remove_queue_job(&job.id)?;
+            return Ok(JobProcessResult::SkippedLowSavings {
+                predicted_savings_pct: Some(actual_savings_pct),
+                reason: reason_message,
+            });
+        }
+        Err(err) => return Err(err),
+    };
     ensure_not_cancelled(cancel_rx)?;
 
     // 5. NAS-Kopie & Dry-Run / Safe-Replace (91% -> 100%)
@@ -850,5 +934,28 @@ mod tests {
             with_sample_en,
             "Finding optimal quality (Test 2 · CQ 23 · VMAF 90.3 · ~62% smaller)"
         );
+    }
+
+    #[test]
+    fn formats_post_encode_size_guard_reason_in_de_and_en() {
+        let mut settings = AppSettings::default();
+        settings.min_savings_percent = 12.0;
+
+        let de_below = format_post_encode_size_guard_reason(&settings, 11.47);
+        assert!(de_below.starts_with("Kein Fehler – Original nach Kodierung geschützt:"));
+        assert!(de_below.contains("11,5 %"));
+        assert!(de_below.contains("Minimum: 12 %"));
+
+        let de_larger = format_post_encode_size_guard_reason(&settings, -3.2);
+        assert!(de_larger.contains("3,2 % größer"));
+
+        settings.language = AppLanguage::En;
+        let en_below = format_post_encode_size_guard_reason(&settings, 11.47);
+        assert!(en_below.starts_with("Not an error – original protected after encoding:"));
+        assert!(en_below.contains("11.5%"));
+        assert!(en_below.contains("minimum: 12%"));
+
+        let en_larger = format_post_encode_size_guard_reason(&settings, -3.2);
+        assert!(en_larger.contains("3.2% larger"));
     }
 }

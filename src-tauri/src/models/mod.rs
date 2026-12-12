@@ -602,4 +602,6 @@ pub struct SchedulerSnapshot {
     pub active_workers: Vec<ActiveWorkerSnapshot>,
     pub hardware: HardwareSnapshot,
     pub nas_io_busy: bool,
+    #[serde(default)]
+    pub pause_reason: Option<String>,
 }

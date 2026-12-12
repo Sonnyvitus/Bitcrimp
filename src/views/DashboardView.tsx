@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { Update } from "@tauri-apps/plugin-updater";
 import {
+  AlertTriangle,
   Check,
   Cpu,
   Download,
@@ -203,6 +204,48 @@ export function DashboardView({
           </button>
         </div>
       </header>
+
+      {/* Automatische Pause bei getrenntem Speicherort / Netzlaufwerk */}
+      {scheduler.pauseReason && (
+        <section
+          role="status"
+          aria-live="polite"
+          className="flex flex-wrap items-center justify-between gap-3 rounded border px-4 py-2.5"
+          style={{
+            backgroundColor: "var(--mp-status-warn-bg)",
+            borderColor: "var(--mp-status-warn)",
+          }}
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <AlertTriangle
+              className="h-4 w-4 shrink-0"
+              style={{ color: "var(--mp-status-warn)" }}
+              aria-hidden="true"
+            />
+            <div className="min-w-0 text-xs">
+              <div
+                className="font-semibold"
+                style={{ color: "var(--mp-status-warn)" }}
+              >
+                {pick("Verarbeitung automatisch pausiert", "Processing automatically paused")}
+              </div>
+              <div style={{ color: "var(--mp-text)" }}>
+                {scheduler.pauseReason}
+              </div>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={!canStart}
+            onClick={() => void onStart()}
+            className="mp-btn-primary"
+          >
+            <Play className="h-3.5 w-3.5" />
+            {pick("Fortsetzen", "Resume")}
+          </button>
+        </section>
+      )}
 
       {/* Update-Hinweis direkt im Dashboard */}
       {pendingUpdate && !updateBannerDismissed && (

@@ -22,6 +22,13 @@ pub enum AppError {
     #[error("Vorgang abgebrochen")]
     Cancelled,
 
+    #[error("Größenschutz ausgelöst: tatsächliche Ersparnis {actual_savings_pct:.2}% liegt unter dem Minimum von {min_savings_pct:.2}%")]
+    InsufficientSavings {
+        actual_savings_pct: f64,
+        min_savings_pct: f64,
+        output_size_bytes: u64,
+    },
+
     #[error("Interner Fehler: {0}")]
     Internal(String),
 }
@@ -35,6 +42,7 @@ impl AppError {
             Self::InvalidConfig(_) => "invalid_config",
             Self::NotFound(_) => "not_found",
             Self::Cancelled => "cancelled",
+            Self::InsufficientSavings { .. } => "insufficient_savings",
             Self::Internal(_) => "internal_error",
         }
     }

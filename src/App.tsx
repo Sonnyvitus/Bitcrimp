@@ -76,6 +76,7 @@ const INITIAL_SCHEDULER: SchedulerSnapshot = {
     ramdiskTotalBytes: null,
   },
   nasIoBusy: false,
+  pauseReason: null,
 };
 
 export function App() {

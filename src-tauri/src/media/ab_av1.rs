@@ -918,8 +918,7 @@ where
     let status = tokio::select! {
         res = child.wait() => res?,
         _ = wait_for_cancel(cancel_rx) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            crate::media::tools::kill_child_process_tree(&mut child).await;
             stdout_task.abort();
             stderr_task.abort();
             return Err(AppError::Cancelled);
@@ -1040,8 +1039,7 @@ where
             let read_len = tokio::select! {
                 res = pipe.read(&mut buf) => res?,
                 _ = wait_for_cancel(cancel_rx) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
+                    crate::media::tools::kill_child_process_tree(&mut child).await;
                     return Err(AppError::Cancelled);
                 }
             };
@@ -1104,8 +1102,7 @@ where
     let status = tokio::select! {
         res = child.wait() => res?,
         _ = wait_for_cancel(cancel_rx) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            crate::media::tools::kill_child_process_tree(&mut child).await;
             return Err(AppError::Cancelled);
         }
     };
