@@ -348,7 +348,13 @@ impl BitcrimpApp {
                     self.last_refresh_at = Instant::now();
 
                     if self.settings.auto_check_updates {
-                        return self.spawn_update_check(true);
+                        self.settings_state.checking_tools = true;
+                        let core_tools = Arc::clone(&self.core);
+                        let online_tools_task = Task::perform(
+                            async move { core_tools.check_tools_online().await.map_err(|e| e.to_string()) },
+                            Message::ToolsChecked,
+                        );
+                        return Task::batch([self.spawn_update_check(true), online_tools_task]);
                     }
                 }
                 Err(err) => {
@@ -938,9 +944,10 @@ impl BitcrimpApp {
                 }
                 SettingsMsg::CheckTools => {
                     self.settings_state.checking_tools = true;
+                    self.settings_state.tool_message = None;
                     let core = Arc::clone(&self.core);
                     return Task::perform(
-                        async move { core.check_tools().await.map_err(|e| e.to_string()) },
+                        async move { core.check_tools_online().await.map_err(|e| e.to_string()) },
                         Message::ToolsChecked,
                     );
                 }
@@ -1064,8 +1071,42 @@ impl BitcrimpApp {
 
             Message::ToolsChecked(res) => {
                 self.settings_state.checking_tools = false;
-                if let Ok(ts) = res {
-                    self.settings_state.tools_status = Some(ts);
+                let lang = self.lang();
+                match res {
+                    Ok(ts) => {
+                        let first_err = ts
+                            .ab_av1
+                            .check_error
+                            .as_ref()
+                            .or(ts.ffmpeg.check_error.as_ref())
+                            .or(ts.ffprobe.check_error.as_ref())
+                            .cloned();
+                        self.settings_state.tools_status = Some(ts);
+                        if let Some(err) = first_err {
+                            self.settings_state.tool_message = Some((
+                                format!(
+                                    "{}: {err}",
+                                    pick(
+                                        lang,
+                                        "Online-Versionsabgleich teilweise fehlgeschlagen",
+                                        "Online version check partially failed",
+                                    )
+                                ),
+                                true,
+                            ));
+                        } else if matches!(self.settings_state.tool_message, Some((_, true))) {
+                            self.settings_state.tool_message = None;
+                        }
+                    }
+                    Err(err) => {
+                        self.settings_state.tool_message = Some((
+                            format!(
+                                "{}: {err}",
+                                pick(lang, "Tool-Prüfung fehlgeschlagen", "Tool check failed")
+                            ),
+                            true,
+                        ));
+                    }
                 }
             }
 
@@ -1084,15 +1125,21 @@ impl BitcrimpApp {
                             .as_deref()
                             .map(|v| format!(" ({v})"))
                             .unwrap_or_default();
-                        self.settings_state.tool_message = Some(match lang {
-                            AppLanguage::De => format!("{} geladen{ver}.", dl.tool),
-                            AppLanguage::En => format!("{} downloaded{ver}.", dl.tool),
-                        });
+                        self.settings_state.tool_message = Some((
+                            match lang {
+                                AppLanguage::De => format!("{} geladen{ver}.", dl.tool),
+                                AppLanguage::En => format!("{} downloaded{ver}.", dl.tool),
+                            },
+                            false,
+                        ));
+                        self.settings_state.checking_tools = true;
                         let core1 = Arc::clone(&self.core);
                         let core2 = Arc::clone(&self.core);
                         return Task::batch([
                             Task::perform(
-                                async move { core1.check_tools().await.map_err(|e| e.to_string()) },
+                                async move {
+                                    core1.check_tools_online().await.map_err(|e| e.to_string())
+                                },
                                 Message::ToolsChecked,
                             ),
                             Task::perform(
@@ -1107,9 +1154,12 @@ impl BitcrimpApp {
                         ]);
                     }
                     Err(err) => {
-                        self.settings_state.tool_message = Some(format!(
-                            "{}: {err}",
-                            pick(lang, "Download fehlgeschlagen", "Download failed")
+                        self.settings_state.tool_message = Some((
+                            format!(
+                                "{}: {err}",
+                                pick(lang, "Download fehlgeschlagen", "Download failed")
+                            ),
+                            true,
                         ));
                     }
                 }

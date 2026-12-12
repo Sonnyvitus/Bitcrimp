@@ -3,7 +3,7 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Length};
 
-use crate::media::tools::ToolsStatus;
+use crate::media::tools::{ToolUpdateState, ToolsStatus};
 use crate::models::{
     AppInfo, AppLanguage, AppSettings, AudioMode, EncoderBackend, EncoderCapabilities,
     EncoderProfile, OutputFormat, QualityMetric, SearchSpeed, SmartAudioSurround,
@@ -46,7 +46,7 @@ pub struct SettingsViewState {
     pub encoder_caps: Option<EncoderCapabilities>,
     pub checking_encoders: bool,
     pub downloading_tool: Option<String>,
-    pub tool_message: Option<String>,
+    pub tool_message: Option<(String, bool)>,
     pub cleanup_message: Option<String>,
 }
 
@@ -832,8 +832,8 @@ pub fn view<'a>(
                 help_tip(
                     pick(
                         lang,
-                        "Übernimmt erkannte HDR10/HLG/BT.2020-Metadaten verlustfrei in 10-Bit-Encodes.",
-                        "Preserves detected HDR10/HLG/BT.2020 metadata in 10-bit encodes."
+                        "Übernimmt erkannte statische HDR10/HLG/BT.2020-Farbmetadaten in 10-Bit-Encodes. Dynamisches Dolby Vision (RPU) wird beim Neukodieren über FFmpeg/ab-av1 nicht übernommen; DV-Dateien (meist HEVC) bleiben dank „Codecs überspringen: av1, hevc“ standardmäßig unangetastet.",
+                        "Preserves detected static HDR10/HLG/BT.2020 color metadata in 10-bit encodes. Dynamic Dolby Vision (RPU) is not carried over when re-encoding via FFmpeg/ab-av1; DV files (usually HEVC) remain untouched by default via 'Skip Codecs: av1, hevc'."
                     ),
                     tokens
                 ),
@@ -1007,7 +1007,7 @@ pub fn view<'a>(
             text(if state.checking_tools {
                 pick(lang, "Prüfe...", "Checking...")
             } else {
-                pick(lang, "Versionen prüfen", "Check Versions")
+                pick(lang, "Auf Updates prüfen", "Check for Updates")
             })
             .size(12),
         ]
@@ -1020,24 +1020,73 @@ pub fn view<'a>(
         check_tools_btn = check_tools_btn.on_press(SettingsMsg::CheckTools);
     }
 
-    let dl_ab_av1 = dl_tool_btn("ab-av1", "ab-av1", state.downloading_tool.as_deref(), lang, tokens);
-    let dl_ffmpeg = dl_tool_btn("ffmpeg", "FFmpeg", state.downloading_tool.as_deref(), lang, tokens);
+    let ab_highlight = state.tools_status.as_ref().is_some_and(|ts| {
+        matches!(
+            ts.ab_av1.update_state,
+            ToolUpdateState::Missing | ToolUpdateState::UpdateAvailable
+        )
+    });
+    let ff_highlight = state.tools_status.as_ref().is_some_and(|ts| {
+        matches!(
+            ts.ffmpeg.update_state,
+            ToolUpdateState::Missing | ToolUpdateState::UpdateAvailable
+        ) || matches!(
+            ts.ffprobe.update_state,
+            ToolUpdateState::Missing | ToolUpdateState::UpdateAvailable
+        )
+    });
+
+    let dl_ab_av1 = dl_tool_btn(
+        "ab-av1",
+        "ab-av1",
+        state.downloading_tool.as_deref(),
+        ab_highlight,
+        lang,
+        tokens,
+    );
+    let dl_ffmpeg = dl_tool_btn(
+        "ffmpeg",
+        "FFmpeg + ffprobe",
+        state.downloading_tool.as_deref(),
+        ff_highlight,
+        lang,
+        tokens,
+    );
 
     let mut tools_col = Column::new().spacing(10).push(
         row![check_tools_btn, dl_ab_av1, dl_ffmpeg]
             .spacing(8)
             .align_y(Alignment::Center),
     );
-    if let Some(msg) = &state.tool_message {
-        tools_col = tools_col.push(text(msg.as_str()).size(12).color(tokens.accent));
+    if let Some((msg, is_err)) = &state.tool_message {
+        tools_col = tools_col.push(
+            container(text(msg.as_str()).size(12).color(if *is_err {
+                tokens.status_err
+            } else {
+                tokens.status_ok
+            }))
+            .width(Length::Fill)
+            .padding([8, 12])
+            .style(banner_style(
+                tokens,
+                if *is_err { Tone::Err } else { Tone::Ok },
+            )),
+        );
     }
 
     let mut tools_table = Column::new().push(
         container(
             row![
-                text("Tool").size(12).color(tokens.text_muted).width(Length::Fixed(90.0)),
-                text("Status").size(12).color(tokens.text_muted).width(Length::Fixed(90.0)),
-                text("Version").size(12).color(tokens.text_muted).width(Length::FillPortion(2)),
+                text("Tool").size(12).color(tokens.text_muted).width(Length::Fixed(80.0)),
+                text("Status").size(12).color(tokens.text_muted).width(Length::Fixed(150.0)),
+                text(pick(lang, "Installiert", "Installed"))
+                    .size(12)
+                    .color(tokens.text_muted)
+                    .width(Length::FillPortion(1)),
+                text(pick(lang, "Neueste", "Latest"))
+                    .size(12)
+                    .color(tokens.text_muted)
+                    .width(Length::FillPortion(1)),
                 text(pick(lang, "Aktiver Pfad", "Active Path"))
                     .size(12)
                     .color(tokens.text_muted)
@@ -1053,6 +1102,39 @@ pub fn view<'a>(
     if let Some(ts) = &state.tools_status {
         let rows = [&ts.ab_av1, &ts.ffmpeg, &ts.ffprobe];
         for (idx, info) in rows.iter().enumerate() {
+            let (status_label, status_tone) = match info.update_state {
+                ToolUpdateState::UpToDate => (pick(lang, "Aktuell", "Up to date"), Tone::Ok),
+                ToolUpdateState::UpdateAvailable => {
+                    (pick(lang, "Update verfügbar", "Update available"), Tone::Warn)
+                }
+                ToolUpdateState::NotChecked => (
+                    pick(lang, "Installiert (ungeprüft)", "Installed (unchecked)"),
+                    Tone::Neutral,
+                ),
+                ToolUpdateState::CheckFailed => (
+                    pick(lang, "Installiert (Offline)", "Installed (Offline)"),
+                    Tone::Warn,
+                ),
+                ToolUpdateState::Missing => (pick(lang, "Fehlt", "Missing"), Tone::Err),
+            };
+            let installed_txt = info
+                .installed_version
+                .as_deref()
+                .or(info.version.as_deref())
+                .unwrap_or("—");
+            let latest_txt = info.latest_version.as_deref().unwrap_or(
+                if info.update_state == ToolUpdateState::CheckFailed {
+                    pick(lang, "Fehler", "Error")
+                } else {
+                    "—"
+                },
+            );
+            let latest_color = if info.update_state == ToolUpdateState::UpdateAvailable {
+                tokens.status_warn
+            } else {
+                tokens.text_muted
+            };
+
             tools_table = tools_table.push(
                 container(
                     row![
@@ -1060,22 +1142,19 @@ pub fn view<'a>(
                             .size(12)
                             .font(MONO_FONT)
                             .color(tokens.text)
-                            .width(Length::Fixed(90.0)),
-                        container(badge(
-                            if info.available {
-                                pick(lang, "Bereit", "Ready")
-                            } else {
-                                pick(lang, "Fehlt", "Missing")
-                            },
-                            if info.available { Tone::Ok } else { Tone::Err },
-                            tokens,
-                        ))
-                        .width(Length::Fixed(90.0)),
-                        text(info.version.as_deref().unwrap_or("—"))
+                            .width(Length::Fixed(80.0)),
+                        container(badge(status_label, status_tone, tokens))
+                            .width(Length::Fixed(150.0)),
+                        text(installed_txt)
                             .size(11)
                             .font(MONO_FONT)
                             .color(tokens.text_muted)
-                            .width(Length::FillPortion(2)),
+                            .width(Length::FillPortion(1)),
+                        text(latest_txt)
+                            .size(11)
+                            .font(MONO_FONT)
+                            .color(latest_color)
+                            .width(Length::FillPortion(1)),
                         text(info.path.as_deref().unwrap_or("—"))
                             .size(11)
                             .font(MONO_FONT)
@@ -1614,6 +1693,7 @@ fn dl_tool_btn<'a>(
     tool: &'static str,
     display_name: &'static str,
     downloading: Option<&str>,
+    highlight: bool,
     lang: AppLanguage,
     tokens: PaletteTokens,
 ) -> Element<'a, SettingsMsg> {
@@ -1629,16 +1709,25 @@ fn dl_tool_btn<'a>(
             AppLanguage::En => format!("Download Latest {display_name}"),
         }
     };
-    let mut b = button(
+    let icon_color = if highlight {
+        tokens.accent_fg
+    } else {
+        tokens.text
+    };
+    let b = button(
         row![
-            render_icon(Icon::Download, 12.0, tokens.text),
+            render_icon(Icon::Download, 12.0, icon_color),
             text(label).size(12),
         ]
         .spacing(5)
         .align_y(Alignment::Center),
     )
-    .padding([5, 10])
-    .style(secondary_button_style(tokens));
+    .padding([5, 10]);
+    let mut b = if highlight {
+        b.style(primary_button_style(tokens))
+    } else {
+        b.style(secondary_button_style(tokens))
+    };
     if downloading.is_none() {
         b = b.on_press(SettingsMsg::DownloadTool(tool));
     }

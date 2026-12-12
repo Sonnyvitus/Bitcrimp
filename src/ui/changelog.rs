@@ -43,6 +43,38 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.2.3",
+        date: "2026-12-12",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Behobener FFmpeg-Download (Streaming + IPv4-Fallback), echter Online-Versionsabgleich für ab-av1/ffmpeg/ffprobe und klarer Dolby-Vision-Hinweis.",
+            "Fixed FFmpeg download (streaming + IPv4 fallback), real online version check for ab-av1/ffmpeg/ffprobe, and clear Dolby Vision tooltip.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[LocalizedText::new(
+                    "FFmpeg-/FFprobe-Download nutzt jetzt den aktuellen GitHub-Endpoint (FFmpeg-Builds/FFmpeg-Builds), streamt Archive direkt auf die Platte und nutzt bei Abbrüchen einen automatischen Retry mit IPv4-Fallback.",
+                    "FFmpeg/ffprobe download now uses the current GitHub endpoint (FFmpeg-Builds/FFmpeg-Builds), streams archives directly to disk, and retries with an automatic IPv4 fallback on connection resets.",
+                )],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Added,
+                items: &[LocalizedText::new(
+                    "Echter Online-Versionsabgleich für ab-av1, ffmpeg und ffprobe: Die Tool-Tabelle unterscheidet jetzt klar zwischen „Aktuell“, „Update verfügbar“, „Installiert (ungeprüft)“, „Installiert (Offline)“ und „Fehlt“ inklusive installierter vs. neuester Version.",
+                    "Real online version comparison for ab-av1, ffmpeg, and ffprobe: the tool table now clearly distinguishes 'Up to date', 'Update available', 'Installed (unchecked)', 'Installed (Offline)', and 'Missing' with installed vs. latest versions.",
+                )],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[LocalizedText::new(
+                    "Tooltip der HDR-Einstellung stellt klar, dass HDR10/HLG/BT.2020 erhalten bleibt, dynamisches Dolby Vision (RPU) beim Neukodieren jedoch nicht übernommen wird.",
+                    "HDR setting tooltip now clarifies that HDR10/HLG/BT.2020 is preserved while dynamic Dolby Vision (RPU) is not carried over when re-encoding.",
+                )],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.2.2",
         date: "2026-12-12",
         is_preview: false,

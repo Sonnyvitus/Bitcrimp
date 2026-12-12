@@ -4,6 +4,17 @@ Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
 ## [Unreleased]
 
+## [1.2.3] – 2026-12-12
+
+### Behoben
+- **FFmpeg-/FFprobe-Download & GitHub-API-Robustheit (`src/media/tools.rs`):** Der Tool-Downloader nutzt jetzt den aktuellen GitHub-Endpoint `FFmpeg-Builds/FFmpeg-Builds`, streamt große Archive speicherschonend direkt auf die Platte (statt ~205 MB im RAM zu puffern) und wiederholt Anfragen automatisch mit IPv4-Fallback, um Verbindungsabbrüche (`error sending request`) beim Download über GitHub/Azure zu vermeiden.
+
+### Hinzugefügt
+- **Echter Online-Versionsabgleich für `ab-av1`, `ffmpeg` & `ffprobe` (`src/media/tools.rs`, `src/service.rs`, `src/ui/settings.rs`, `src/ui/mod.rs`):** „Auf Updates prüfen“ (und beim Start mit aktiviertem Auto-Update-Check) gleicht die lokal gefundenen Versionen jetzt gegen die aktuellen GitHub-Releases ab. Die Tabelle in den Einstellungen zeigt nun getrennt die Spalten **Status** (`Aktuell`, `Update verfügbar`, `Installiert (ungeprüft)`, `Installiert (Offline)`, `Fehlt`), **Installiert**, **Neueste** und **Aktiver Pfad** statt nur pauschal „Bereit“.
+
+### Geändert
+- **Klarer Hinweis zu HDR10/HLG vs. Dolby Vision (`src/ui/settings.rs`):** Der Tooltip der HDR-Option erklärt jetzt eindeutig, dass statische HDR10/HLG/BT.2020-Metadaten in 10-Bit-Encodes erhalten bleiben, dynamisches Dolby Vision (RPU) beim Neukodieren über FFmpeg/ab-av1 jedoch nicht übernommen wird (DV-Dateien bleiben per Standard-Skip für HEVC/AV1 ohnehin unangetastet).
+
 ## [1.2.2] – 2026-12-12
 
 ### Hinzugefügt

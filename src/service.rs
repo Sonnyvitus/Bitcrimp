@@ -173,6 +173,11 @@ impl AppCore {
         Ok(tools::check_tools(&settings).await)
     }
 
+    pub async fn check_tools_online(&self) -> Result<ToolsStatus, AppError> {
+        let settings = run_db(&self.db, |db| db.get_settings()).await?;
+        Ok(tools::check_tools_with_online(&settings, true).await)
+    }
+
     pub async fn detect_encoders(
         &self,
         force_refresh: bool,

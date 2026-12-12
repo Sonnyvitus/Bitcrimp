@@ -1,15 +1,35 @@
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use directories::ProjectDirs;
+use reqwest::header::ACCEPT;
+use semver::Version;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::error::AppError;
 use crate::models::AppSettings;
 
+const AB_AV1_LATEST_API: &str = "https://api.github.com/repos/alexheretic/ab-av1/releases/latest";
+const FFMPEG_LATEST_API: &str = "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest";
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Online-Aktualitätsstatus eines externen CLI-Werkzeugs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolUpdateState {
+    Missing,
+    #[default]
+    NotChecked,
+    UpToDate,
+    UpdateAvailable,
+    CheckFailed,
+}
 
 /// Status eines einzelnen externen CLI-Werkzeugs (`ffmpeg`, `ffprobe`, `ab-av1`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,6 +39,14 @@ pub struct ToolInfo {
     pub path: Option<String>,
     pub version: Option<String>,
     pub available: bool,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub update_state: ToolUpdateState,
+    #[serde(default)]
+    pub check_error: Option<String>,
 }
 
 /// Gesamtstatus aller benötigten externen Medien-Werkzeuge.
@@ -56,6 +84,13 @@ pub struct GitHubAsset {
 
 #[derive(Debug, Deserialize)]
 struct GitHubRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
     assets: Vec<GitHubAsset>,
 }
 
@@ -254,15 +289,188 @@ async fn probe_tool_version(path: &Path, args: &[&str]) -> Option<String> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FfmpegVersion {
+    Release {
+        major: u32,
+        minor: u32,
+        patch: Option<u32>,
+    },
+    Master,
+}
+
+impl FfmpegVersion {
+    pub fn display(&self) -> String {
+        match self {
+            Self::Release {
+                major,
+                minor,
+                patch: Some(p),
+            } => format!("{major}.{minor}.{p}"),
+            Self::Release {
+                major,
+                minor,
+                patch: None,
+            } => format!("{major}.{minor}"),
+            Self::Master => "master".to_string(),
+        }
+    }
+}
+
+/// Extrahiert eine SemVer-Version (z. B. `"0.12.0"`) aus `ab-av1 --version` oder einem GitHub-Tag.
+pub fn parse_ab_av1_version(raw: &str) -> Option<String> {
+    for token in raw.split_whitespace() {
+        let trimmed = token.trim().trim_start_matches(['v', 'V']);
+        if Version::parse(trimmed).is_ok() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Parst FFmpeg-/FFprobe-Versionen aus `-version` (Gyan `9.0.2-...`, BtbN `n9.1-...`, `N-...` Master)
+/// oder kompakten Versionsstrings (`9.1`).
+pub fn parse_ffmpeg_version(raw: &str) -> Option<FfmpegVersion> {
+    for token in raw.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        let candidate = lower.strip_prefix("version ").unwrap_or(&lower);
+        let head = candidate.split('-').next().unwrap_or(candidate);
+
+        if head == "master" {
+            return Some(FfmpegVersion::Master);
+        }
+        if candidate.starts_with("n-") || lower.starts_with("n-") {
+            if token.starts_with("N-") || lower.starts_with("n-") {
+                let after_dash = candidate.strip_prefix("n-").unwrap_or("");
+                if after_dash.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    return Some(FfmpegVersion::Master);
+                }
+            }
+        }
+
+        let ver_str = head.strip_prefix('n').unwrap_or(head);
+        let mut parts = ver_str.split('.');
+        if let Some(maj_s) = parts.next()
+            && let Ok(major) = maj_s.parse::<u32>()
+            && let Some(min_s) = parts.next()
+            && let Ok(minor) = min_s.parse::<u32>()
+        {
+            let patch = parts.next().and_then(|s| s.parse::<u32>().ok());
+            return Some(FfmpegVersion::Release {
+                major,
+                minor,
+                patch,
+            });
+        }
+    }
+    None
+}
+
+fn extract_latest_ffmpeg_version(release: &GitHubRelease) -> Option<String> {
+    if let Some(asset) = select_ffmpeg_win64_asset(&release.assets) {
+        if let Some((major, minor)) = parse_ffmpeg_n_version(&asset.name) {
+            return Some(format!("{major}.{minor}"));
+        }
+        if asset.name.to_ascii_lowercase().contains("master") {
+            return Some("master".to_string());
+        }
+    }
+    if let Some(ver) = parse_ffmpeg_version(&release.tag_name) {
+        return Some(ver.display());
+    }
+    release
+        .name
+        .as_deref()
+        .and_then(parse_ffmpeg_version)
+        .map(|v| v.display())
+        .or_else(|| {
+            release
+                .published_at
+                .as_deref()
+                .map(|_| "master".to_string())
+        })
+}
+
+pub fn compare_ffmpeg_versions(installed: &FfmpegVersion, latest_raw: &str) -> ToolUpdateState {
+    let Some(latest) = parse_ffmpeg_version(latest_raw) else {
+        return ToolUpdateState::CheckFailed;
+    };
+    match (installed, latest) {
+        (FfmpegVersion::Master, _) => ToolUpdateState::UpToDate,
+        (FfmpegVersion::Release { .. }, FfmpegVersion::Master) => ToolUpdateState::UpdateAvailable,
+        (
+            FfmpegVersion::Release {
+                major: imaj,
+                minor: imin,
+                patch: ipatch,
+            },
+            FfmpegVersion::Release {
+                major: lmaj,
+                minor: lmin,
+                patch: lpatch,
+            },
+        ) => {
+            if let Some(lp) = lpatch {
+                let inst_tuple = (*imaj, *imin, ipatch.unwrap_or(0));
+                let lat_tuple = (lmaj, lmin, lp);
+                if inst_tuple < lat_tuple {
+                    ToolUpdateState::UpdateAvailable
+                } else {
+                    ToolUpdateState::UpToDate
+                }
+            } else if (*imaj, *imin) < (lmaj, lmin) {
+                ToolUpdateState::UpdateAvailable
+            } else {
+                ToolUpdateState::UpToDate
+            }
+        }
+    }
+}
+
+pub fn compare_ab_av1_versions(installed_raw: &str, latest_raw: &str) -> ToolUpdateState {
+    let Some(inst_str) = parse_ab_av1_version(installed_raw) else {
+        return ToolUpdateState::CheckFailed;
+    };
+    let Some(lat_str) = parse_ab_av1_version(latest_raw) else {
+        return ToolUpdateState::CheckFailed;
+    };
+    match (Version::parse(&inst_str), Version::parse(&lat_str)) {
+        (Ok(inst), Ok(lat)) => {
+            if inst < lat {
+                ToolUpdateState::UpdateAvailable
+            } else {
+                ToolUpdateState::UpToDate
+            }
+        }
+        _ => ToolUpdateState::CheckFailed,
+    }
+}
+
 async fn inspect_tool(name: &str, configured: &str, version_args: &[&str]) -> ToolInfo {
     match resolve_binary(configured, name) {
         Some(path) => {
             let version = probe_tool_version(&path, version_args).await;
+            let installed_version = version.as_deref().and_then(|v| {
+                if name == "ab-av1" {
+                    parse_ab_av1_version(v)
+                } else {
+                    parse_ffmpeg_version(v).map(|fv| fv.display())
+                }
+            });
+            let available = version.is_some();
             ToolInfo {
                 name: name.to_string(),
                 path: Some(path.to_string_lossy().into_owned()),
-                available: version.is_some(),
                 version,
+                available,
+                installed_version,
+                latest_version: None,
+                update_state: if available {
+                    ToolUpdateState::NotChecked
+                } else {
+                    ToolUpdateState::Missing
+                },
+                check_error: None,
             }
         }
         None => ToolInfo {
@@ -270,23 +478,112 @@ async fn inspect_tool(name: &str, configured: &str, version_args: &[&str]) -> To
             path: None,
             version: None,
             available: false,
+            installed_version: None,
+            latest_version: None,
+            update_state: ToolUpdateState::Missing,
+            check_error: None,
         },
     }
 }
 
-/// Prüft Verfügbarkeit und Version von `ffmpeg`, `ffprobe` und `ab-av1`.
-pub async fn check_tools(settings: &AppSettings) -> ToolsStatus {
-    let (ffmpeg, ffprobe, ab_av1) = tokio::join!(
+fn apply_ffmpeg_release_status(
+    info: &mut ToolInfo,
+    res: &Result<(GitHubRelease, String), AppError>,
+) {
+    match res {
+        Ok((_, latest)) => {
+            info.latest_version = Some(latest.clone());
+            info.check_error = None;
+            if !info.available {
+                info.update_state = ToolUpdateState::Missing;
+            } else if let Some(parsed) = info.version.as_deref().and_then(parse_ffmpeg_version) {
+                info.update_state = compare_ffmpeg_versions(&parsed, latest);
+            } else {
+                info.update_state = ToolUpdateState::CheckFailed;
+            }
+        }
+        Err(err) => {
+            info.check_error = Some(err.to_string());
+            info.update_state = if info.available {
+                ToolUpdateState::CheckFailed
+            } else {
+                ToolUpdateState::Missing
+            };
+        }
+    }
+}
+
+/// Prüft Verfügbarkeit und Version von `ffmpeg`, `ffprobe` und `ab-av1` (optional inkl. Online-Abgleich).
+pub async fn check_tools_with_online(settings: &AppSettings, check_online: bool) -> ToolsStatus {
+    let (mut ffmpeg, mut ffprobe, mut ab_av1) = tokio::join!(
         inspect_tool("ffmpeg", &settings.ffmpeg_path, &["-version"]),
         inspect_tool("ffprobe", &settings.ffprobe_path, &["-version"]),
         inspect_tool("ab-av1", &settings.ab_av1_path, &["--version"]),
     );
+
+    if check_online {
+        let (ab_res, ff_res) = tokio::join!(
+            async {
+                let release = fetch_github_release(AB_AV1_LATEST_API).await?;
+                let latest = parse_ab_av1_version(&release.tag_name)
+                    .or_else(|| release.name.as_deref().and_then(parse_ab_av1_version))
+                    .ok_or_else(|| {
+                        AppError::Internal(format!(
+                            "Ungültiges ab-av1-Release-Tag '{}'",
+                            release.tag_name
+                        ))
+                    })?;
+                Ok::<(GitHubRelease, String), AppError>((release, latest))
+            },
+            async {
+                let release = fetch_github_release(FFMPEG_LATEST_API).await?;
+                let latest = extract_latest_ffmpeg_version(&release).ok_or_else(|| {
+                    AppError::NotFound("Keine FFmpeg-Version im Release gefunden".to_string())
+                })?;
+                Ok::<(GitHubRelease, String), AppError>((release, latest))
+            }
+        );
+
+        match ab_res {
+            Ok((_, latest)) => {
+                ab_av1.latest_version = Some(latest.clone());
+                ab_av1.check_error = None;
+                if !ab_av1.available {
+                    ab_av1.update_state = ToolUpdateState::Missing;
+                } else if let Some(inst) = ab_av1
+                    .installed_version
+                    .as_deref()
+                    .or(ab_av1.version.as_deref())
+                {
+                    ab_av1.update_state = compare_ab_av1_versions(inst, &latest);
+                } else {
+                    ab_av1.update_state = ToolUpdateState::CheckFailed;
+                }
+            }
+            Err(err) => {
+                ab_av1.check_error = Some(err.to_string());
+                ab_av1.update_state = if ab_av1.available {
+                    ToolUpdateState::CheckFailed
+                } else {
+                    ToolUpdateState::Missing
+                };
+            }
+        }
+
+        apply_ffmpeg_release_status(&mut ffmpeg, &ff_res);
+        apply_ffmpeg_release_status(&mut ffprobe, &ff_res);
+    }
 
     ToolsStatus {
         ffmpeg,
         ffprobe,
         ab_av1,
     }
+}
+
+/// Prüft Verfügbarkeit und Version von `ffmpeg`, `ffprobe` und `ab-av1` lokal.
+pub async fn check_tools(settings: &AppSettings) -> ToolsStatus {
+    check_tools_with_online(settings, false).await
 }
 
 /// Löst alle drei benötigten Binaries auf oder liefert einen verständlichen Konfigurationsfehler.
@@ -317,19 +614,56 @@ pub fn resolve_tools(settings: &AppSettings) -> Result<ResolvedTools, AppError> 
     })
 }
 
-fn build_http_client() -> Result<reqwest::Client, AppError> {
-    reqwest::Client::builder()
-        .user_agent("Bitcrimp-ToolManager/1.0")
+fn build_http_client(timeout_secs: u64, force_ipv4: bool) -> Result<reqwest::Client, AppError> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(format!("Bitcrimp/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(timeout_secs));
+    if force_ipv4 {
+        builder = builder.local_address(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+    }
+    builder
         .build()
         .map_err(|e| AppError::Internal(format!("HTTP-Client konnte nicht erstellt werden: {e}")))
 }
 
-async fn download_to_file(
-    client: &reqwest::Client,
+async fn fetch_github_release(url: &str) -> Result<GitHubRelease, AppError> {
+    let mut last_err = String::new();
+    for attempt in 1..=3 {
+        let force_ipv4 = attempt >= 2;
+        let client = build_http_client(30, force_ipv4)?;
+        let resp = client
+            .get(url)
+            .header(ACCEPT, "application/vnd.github+json")
+            .send()
+            .await;
+
+        match resp {
+            Ok(r) => match r.error_for_status() {
+                Ok(ok_resp) => match ok_resp.json::<GitHubRelease>().await {
+                    Ok(release) => return Ok(release),
+                    Err(e) => last_err = format!("Ungültige GitHub-Antwort: {e}"),
+                },
+                Err(e) => last_err = format!("GitHub-Fehler: {e}"),
+            },
+            Err(e) => last_err = format!("GitHub-Abfrage fehlgeschlagen: {e}"),
+        }
+
+        if attempt < 3 {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+    }
+
+    Err(AppError::Internal(last_err))
+}
+
+async fn attempt_stream_download(
     url: &str,
-    target: &Path,
+    tmp_path: &Path,
+    force_ipv4: bool,
 ) -> Result<(), AppError> {
-    let resp = client
+    let client = build_http_client(600, force_ipv4)?;
+    let mut resp = client
         .get(url)
         .send()
         .await
@@ -342,53 +676,64 @@ async fn download_to_file(
         )));
     }
 
-    let bytes = resp
-        .bytes()
+    let mut file = tokio::fs::File::create(tmp_path).await?;
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| AppError::Internal(format!("Download-Stream fehlgeschlagen: {e}")))?;
+        .map_err(|e| AppError::Internal(format!("Download-Stream fehlgeschlagen: {e}")))?
+    {
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    Ok(())
+}
 
+async fn download_to_file(url: &str, target: &Path) -> Result<(), AppError> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
     let tmp_path = target.with_extension("tmp");
-    {
-        let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(&bytes)?;
-        f.flush()?;
+    let mut last_err = None;
+
+    for attempt in 1..=3 {
+        let force_ipv4 = attempt >= 2;
+        match attempt_stream_download(url, &tmp_path, force_ipv4).await {
+            Ok(()) => {
+                if target.exists() {
+                    let _ = std::fs::remove_file(target);
+                }
+                std::fs::rename(&tmp_path, target)?;
+                return Ok(());
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp_path);
+                last_err = Some(err);
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                }
+            }
+        }
     }
-    if target.exists() {
-        let _ = std::fs::remove_file(target);
-    }
-    std::fs::rename(&tmp_path, target)?;
-    Ok(())
+
+    Err(last_err.unwrap_or_else(|| AppError::Internal("Download fehlgeschlagen".to_string())))
 }
 
 /// Lädt den neuesten offiziellen Windows-Build für `ab-av1` oder `ffmpeg` (+ `ffprobe`) herunter.
 pub async fn download_official_tool(tool: &str) -> Result<ToolDownloadResult, AppError> {
     let tools_dir = app_tools_dir();
     std::fs::create_dir_all(&tools_dir)?;
-    let client = build_http_client()?;
 
     match tool.trim().to_ascii_lowercase().as_str() {
         "ab-av1" | "ab_av1" => {
-            let release: GitHubRelease = client
-                .get("https://api.github.com/repos/alexheretic/ab-av1/releases/latest")
-                .send()
-                .await
-                .map_err(|e| AppError::Internal(format!("GitHub-Abfrage fehlgeschlagen: {e}")))?
-                .error_for_status()
-                .map_err(|e| AppError::Internal(format!("GitHub-Fehler für ab-av1: {e}")))?
-                .json()
-                .await
-                .map_err(|e| AppError::Internal(format!("Ungültige GitHub-Antwort: {e}")))?;
+            let release = fetch_github_release(AB_AV1_LATEST_API).await?;
 
             let asset = select_ab_av1_asset(&release.assets).ok_or_else(|| {
                 AppError::NotFound("Kein Windows-Asset (ab-av1.exe) im Release gefunden".to_string())
             })?;
 
             let target = tools_dir.join("ab-av1.exe");
-            download_to_file(&client, &asset.browser_download_url, &target).await?;
+            download_to_file(&asset.browser_download_url, &target).await?;
             let version = probe_tool_version(&target, &["--version"]).await;
 
             Ok(ToolDownloadResult {
@@ -398,23 +743,14 @@ pub async fn download_official_tool(tool: &str) -> Result<ToolDownloadResult, Ap
             })
         }
         "ffmpeg" | "ffprobe" => {
-            let release: GitHubRelease = client
-                .get("https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest")
-                .send()
-                .await
-                .map_err(|e| AppError::Internal(format!("GitHub-Abfrage fehlgeschlagen: {e}")))?
-                .error_for_status()
-                .map_err(|e| AppError::Internal(format!("GitHub-Fehler für FFmpeg: {e}")))?
-                .json()
-                .await
-                .map_err(|e| AppError::Internal(format!("Ungültige GitHub-Antwort: {e}")))?;
+            let release = fetch_github_release(FFMPEG_LATEST_API).await?;
 
             let asset = select_ffmpeg_win64_asset(&release.assets).ok_or_else(|| {
                 AppError::NotFound("Kein passendes Windows-x64-GPL-Archiv gefunden".to_string())
             })?;
 
             let zip_path = tools_dir.join("ffmpeg-download.zip");
-            download_to_file(&client, &asset.browser_download_url, &zip_path).await?;
+            download_to_file(&asset.browser_download_url, &zip_path).await?;
 
             let tools_dir_c = tools_dir.clone();
             let zip_path_c = zip_path.clone();
@@ -585,6 +921,59 @@ mod tests {
         );
         assert_eq!(storage_root_path(Path::new(r"relative\video.mkv")), None);
         assert!(is_storage_root_available(Path::new(r"relative\video.mkv")));
+    }
+
+    #[test]
+    fn parses_and_compares_tool_versions() {
+        assert_eq!(parse_ab_av1_version("ab-av1 0.12.0").as_deref(), Some("0.12.0"));
+        assert_eq!(parse_ab_av1_version("v0.12.0").as_deref(), Some("0.12.0"));
+        assert_eq!(
+            compare_ab_av1_versions("ab-av1 0.12.0", "v0.12.0"),
+            ToolUpdateState::UpToDate
+        );
+        assert_eq!(
+            compare_ab_av1_versions("0.11.0", "v0.12.0"),
+            ToolUpdateState::UpdateAvailable
+        );
+
+        let gyan = parse_ffmpeg_version(
+            "ffmpeg version 9.0.2-essentials_build-www.gyan.dev Copyright (c) 2000-2026",
+        )
+        .expect("Gyan-Version");
+        assert_eq!(gyan.display(), "9.0.2");
+        assert_eq!(
+            compare_ffmpeg_versions(&gyan, "9.1"),
+            ToolUpdateState::UpdateAvailable
+        );
+
+        let btbn = parse_ffmpeg_version(
+            "ffmpeg version n9.1-12-gabc1234-20261211 Copyright (c) 2000-2026",
+        )
+        .expect("BtbN-Version");
+        assert_eq!(btbn.display(), "9.1");
+        assert_eq!(
+            compare_ffmpeg_versions(&btbn, "9.1"),
+            ToolUpdateState::UpToDate
+        );
+
+        let patch_newer = FfmpegVersion::Release {
+            major: 9,
+            minor: 1,
+            patch: Some(1),
+        };
+        assert_eq!(
+            compare_ffmpeg_versions(&patch_newer, "9.1"),
+            ToolUpdateState::UpToDate
+        );
+
+        let master = parse_ffmpeg_version("ffmpeg version N-123456-gdeadbeef-20261211")
+            .expect("Master-Version");
+        assert_eq!(master, FfmpegVersion::Master);
+        assert_eq!(master.display(), "master");
+        assert_eq!(
+            compare_ffmpeg_versions(&master, "9.1"),
+            ToolUpdateState::UpToDate
+        );
     }
 
     #[tokio::test]
