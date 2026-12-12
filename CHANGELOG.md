@@ -4,6 +4,11 @@ Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
 ## [Unreleased]
 
+## [1.2.1] – 2026-12-12
+
+### Geändert
+- **Echte Release-Notes auf GitHub & im Auto-Updater (`.github/workflows/release.yml`, `AGENTS.md`):** Der Release-Workflow extrahiert bei jedem Release-Tag automatisch den passenden Abschnitt aus `CHANGELOG.md` nach `release-notes.md` und nutzt ihn sowohl als vollständigen Release-Text auf GitHub (`body_path`) als auch für `notes` in `latest.json` (kein Platzhalter mehr).
+
 ## [1.2.0] – 2026-12-12
 
 ### Hinzugefügt

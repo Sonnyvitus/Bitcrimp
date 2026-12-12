@@ -118,7 +118,7 @@ cargo run
 cargo build --release
 
 # Build NSIS installer (requires makensis)
-makensis /DVERSION=1.2.0 installer/bitcrimp.nsi
+makensis /DVERSION=1.2.1 installer/bitcrimp.nsi
 ```
 
 </details>

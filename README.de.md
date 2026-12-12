@@ -118,7 +118,7 @@ cargo run
 cargo build --release
 
 # Windows-NSIS-Installer bauen (erfordert makensis)
-makensis /DVERSION=1.2.0 installer/bitcrimp.nsi
+makensis /DVERSION=1.2.1 installer/bitcrimp.nsi
 ```
 
 </details>

@@ -39,6 +39,7 @@ Diese Datei wird von KI-Assistenten (Antigravity/Gemini, Codex, Claude über `CL
 
 ## 8. Pflege-, Doku- & Git-Regeln
 - **Changelogs immer mitpflegen:** Bei jeder relevanten Änderung sowohl `CHANGELOG.md` als auch den In-App-Changelog (`src/ui/changelog.rs`) aktuell halten.
+- **Echte Release-Notes auf GitHub:** GitHub Releases (und `latest.json`) müssen immer die vollständigen Änderungen aus `CHANGELOG.md` enthalten – niemals nur einen Platzhalter wie „Siehe CHANGELOG.md“.
 - **GitHub-Hauptseite & About pflegen:** `README.md` (Englisch) und `README.de.md` (Deutsch) aktuell, grafisch sauber und zweisprachig halten; bei Bedarf auch den GitHub-„About“-Bereich aktualisieren.
 - **Erst sammeln, nicht sofort pushen:** Änderungen lokal sammeln, testen (`cargo test`, `cargo build --release`) und **vor dem Commit/Push auf GitHub um Freigabe fragen**.
 - **Version bei jedem Push anheben & Tag pushen:** Sobald Änderungen auf GitHub gepusht werden, immer die Version entsprechend SemVer in `Cargo.toml`, `CHANGELOG.md` und `src/ui/changelog.rs` (ohne `is_preview`) anheben, committen und den passenden Release-Tag (`vX.Y.Z`) mit pushen, damit das Auto-Update ausgelöst wird.

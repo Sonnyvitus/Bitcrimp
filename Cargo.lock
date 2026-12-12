@@ -388,7 +388,7 @@ checksum = "cb2907cc03d08cdb1c6724ad0670ce67c4a71e1c45a6d7635224011714cfc4b1"
 
 [[package]]
 name = "bitcrimp"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "chrono",
  "dark-light",

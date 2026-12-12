@@ -2,7 +2,7 @@
 Unicode True
 
 !ifndef VERSION
-  !define VERSION "1.2.0"
+  !define VERSION "1.2.1"
 !endif
 
 !define APP_NAME "Bitcrimp"

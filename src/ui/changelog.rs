@@ -43,6 +43,22 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.2.1",
+        date: "2026-12-12",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Automatische Übernahme der vollständigen CHANGELOG-Release-Notes in GitHub Releases und latest.json.",
+            "Automatic extraction of full CHANGELOG release notes into GitHub Releases and latest.json.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Changed,
+            items: &[LocalizedText::new(
+                "Der GitHub-Release-Workflow übernimmt ab sofort automatisch alle Änderungsdetails der jeweiligen Version aus CHANGELOG.md direkt in die GitHub-Release-Beschreibung und in latest.json.",
+                "The GitHub release workflow now automatically pulls each version's full details from CHANGELOG.md into both the GitHub Release body and latest.json.",
+            )],
+        }],
+    },
+    ChangelogRelease {
         version: "1.2.0",
         date: "2026-12-12",
         is_preview: false,
