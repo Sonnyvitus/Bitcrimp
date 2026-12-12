@@ -220,15 +220,31 @@ pub fn view<'a>(
         (
             3,
             pick(lang, "Laufwerksschutz & Vorladen", "Storage Guard & Staging"),
-            pick(
-                lang,
-                "Netzlaufwerke/Festplatten werden durch eine sequenzielle I/O-Sperre geschont. Dateien werden atomar auf deine RAM-Disk (oder bei Platzmangel auf die SSD) vorgeladen.",
-                "Network shares and drives are protected by a sequential I/O lock. Files are staged atomically onto your RAM disk (or SSD if space is tight)."
-            ),
-            format!(
-                "{} ({} MB Res.) → {}",
-                settings.ramdisk_path, settings.ramdisk_reserve_mb, settings.ssd_fallback_path
-            ),
+            if settings.ramdisk_path.trim().is_empty() {
+                pick(
+                    lang,
+                    "Netzlaufwerke/Festplatten werden durch eine sequenzielle I/O-Sperre geschont. Jobs landen im SSD-Arbeitsordner (Windows nutzt freien RAM automatisch als Cache); der Scheduler schützt zudem freien VRAM und System-RAM.",
+                    "Network shares and drives are protected by a sequential I/O lock. Jobs stage in the SSD working folder (Windows uses free RAM as cache automatically); the scheduler also guards free VRAM and system RAM."
+                )
+            } else {
+                pick(
+                    lang,
+                    "Netzlaufwerke/Festplatten werden durch eine sequenzielle I/O-Sperre geschont. Dateien werden atomar auf die optionale RAM-Disk (oder bei Platzmangel auf die SSD) vorgeladen; der Scheduler schützt zudem VRAM und System-RAM.",
+                    "Network shares and drives are protected by a sequential I/O lock. Files stage atomically onto the optional RAM disk (or SSD if space is tight); the scheduler also guards VRAM and system RAM."
+                )
+            },
+            if settings.ramdisk_path.trim().is_empty() {
+                format!(
+                    "{} ({})",
+                    settings.ssd_fallback_path,
+                    pick(lang, "Windows-RAM-Cache aktiv", "Windows RAM cache active")
+                )
+            } else {
+                format!(
+                    "{} ({} MB Res.) → {}",
+                    settings.ramdisk_path, settings.ramdisk_reserve_mb, settings.ssd_fallback_path
+                )
+            },
         ),
         (
             4,

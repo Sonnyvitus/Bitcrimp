@@ -57,7 +57,7 @@ Wähle deinen gewünschten Ziel-Codec (`AV1`, `HEVC`, `H.264`) und überlasse di
 
 ```mermaid
 flowchart LR
-    A["1. Schnell-Scan<br/>(Ordner / NAS)"] --> B["2. Just-in-Time ffprobe<br/>& RAM-Disk-Staging"]
+    A["1. Schnell-Scan<br/>(Ordner / NAS)"] --> B["2. Just-in-Time ffprobe<br/>& SSD-/RAM-Cache-Staging"]
     B --> C["3. Container-Fix<br/>(Cover & Legacy-Remux)"]
     C --> D["4. idet + ab-av1<br/>Stichproben-Suche"]
     D -->|Ersparnis zu gering| S["Merkliste<br/>(Original geschützt)"]
@@ -75,7 +75,7 @@ flowchart LR
 | **Intelligente Automatik** | Stichproben-Analyse (`Ausgewogen`, `Schnell`, `Gründlich`), automatisches Deinterlacing (`idet` → `bwdif` unter 4K), Smart Audio (`Auto` → Opus/Passthrough), **optionaler Sprachfilter** für Tonspuren & Untertitel und `aresample=async=1` gegen fehlerhafte Audio-Timestamps. |
 | **Container- & Fehler-Schutz** | Entfernt eingebettete Vorschaubilder (`attached_pic`) und packt Legacy-Container (`.wmv`, `.asf`, `.avi`, `.flv`, `.mpg`, `.mpeg`, `.vob`) vor `ab-av1` verlustfrei nach MKV um. |
 | **Live-Dashboard** | GPU-beschleunigte Live-Graphen (2-Minuten-Verlauf für FPS / GPU / CPU / VRAM & Ersparnis-Chart mit Hover-Tooltips), 5-Schritte-Worker-Leiste, Hardware-Gauges und dynamisches Worker-Limit. |
-| **NAS- & RAM-Disk-Workflow** | Atomares Vorladen auf RAM-Disk mit automatischem SSD-Fallback, serialisierter NAS-I/O-Sperre und Byte-genauer Prüfung vor dem Ersetzen. |
+| **NAS- & Speicher-Workflow** | Schneller SSD-Arbeitsordner (nutzt den automatischen Windows-RAM-Cache), optionale RAM-Disk unter „Für Fortgeschrittene“, VRAM- & System-RAM-Schutz für Worker, serialisierte NAS-I/O-Sperre und Byte-genaue Prüfung vor dem Ersetzen. |
 | **Warteschlange & Verlauf** | Drag-&-Drop-Ordnerscan ohne Wartezeit, durchsuch-/sortierbarer Verlauf mit Log-Anzeige, Explorer-Sprung und **Neustart fehlgeschlagener Videos** direkt aus dem Verlauf. |
 | **Tool-Manager & Updates** | Ein-Klick-Download von `ab-av1` und `ffmpeg`/`ffprobe`, umschaltbare Oberfläche (**DE / EN**, System-Hell/Dunkel), In-App-Changelog und nativer GitHub-Auto-Updater mit SHA-256-Prüfung. |
 

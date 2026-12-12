@@ -909,52 +909,28 @@ pub fn view<'a>(
     );
     root = root.push(sec3);
 
-    // 4. Speicherpfade (RAM-Disk & SSD-Fallback)
+    // 4. Arbeitsordner (Temp-Speicher)
     let mut storage_col = column![
-        row![
-            field_block(
-                pick(lang, "RAM-Disk-Pfad (Schnelles Vorladen)", "RAM Disk Path (Fast Staging)"),
-                pick(
-                    lang,
-                    "Zwischenspeicher im Arbeitsspeicher. Schont SSDs und hält die GPU konstant ausgelastet.",
-                    "Temporary staging on RAM disk. Reduces SSD wear and feeds the GPU at maximum speed."
-                ),
-                row![
-                    text_input(r"R:\Temp_Encode", &draft.ramdisk_path)
-                        .on_input(SettingsMsg::RamdiskPathChanged)
-                        .size(12)
-                        .padding([6, 9])
-                        .width(Length::Fill)
-                        .style(text_input_style(tokens)),
-                    browse_btn(FolderPickerTarget::RamdiskPath, lang, tokens),
-                ]
-                .spacing(8)
-                .into(),
-                tokens,
+        field_block(
+            pick(lang, "Temporärer Arbeitsordner (SSD)", "Temporary Working Folder (SSD)"),
+            pick(
+                lang,
+                "Hier legt Bitcrimp laufende Jobs vorübergehend ab. Windows nutzt freien Arbeitsspeicher automatisch als Cache – eine feste RAM-Disk ist nicht nötig.",
+                "Where Bitcrimp stages active jobs. Windows automatically caches active files in free RAM – no fixed RAM disk required."
             ),
-            field_block(
-                pick(lang, "SSD-Fallback-Pfad", "SSD Fallback Path"),
-                pick(
-                    lang,
-                    "Wird automatisch genutzt, wenn eine sehr große Datei nicht in die RAM-Disk passt.",
-                    "Automatically used when a very large file does not fit onto the RAM disk."
-                ),
-                row![
-                    text_input(r"C:\Temp_Encode", &draft.ssd_fallback_path)
-                        .on_input(SettingsMsg::SsdFallbackPathChanged)
-                        .size(12)
-                        .padding([6, 9])
-                        .width(Length::Fill)
-                        .style(text_input_style(tokens)),
-                    browse_btn(FolderPickerTarget::SsdFallbackPath, lang, tokens),
-                ]
-                .spacing(8)
-                .into(),
-                tokens,
-            ),
-        ]
-        .spacing(12)
-        .width(Length::Fill),
+            row![
+                text_input(r"C:\Temp_Encode", &draft.ssd_fallback_path)
+                    .on_input(SettingsMsg::SsdFallbackPathChanged)
+                    .size(12)
+                    .padding([6, 9])
+                    .width(Length::Fill)
+                    .style(text_input_style(tokens)),
+                browse_btn(FolderPickerTarget::SsdFallbackPath, lang, tokens),
+            ]
+            .spacing(8)
+            .into(),
+            tokens,
+        ),
         row![
             button(
                 row![
@@ -975,8 +951,8 @@ pub fn view<'a>(
             help_tip(
                 pick(
                     lang,
-                    "Löscht liegengebliebene mp_job_*-Arbeitsordner auf RAM-Disk und SSD-Fallback.",
-                    "Deletes leftover mp_job_* working folders on RAM disk and SSD fallback."
+                    "Löscht liegengebliebene mp_job_*-Arbeitsordner im Temp-Ordner (und falls konfiguriert auf der optionalen RAM-Disk).",
+                    "Deletes leftover mp_job_* working folders in the temp folder (and on the optional RAM disk, if configured)."
                 ),
                 tokens
             ),
@@ -993,8 +969,8 @@ pub fn view<'a>(
     root = root.push(section_card(
         pick(
             lang,
-            "Speicherpfade (RAM-Disk & SSD-Fallback)",
-            "Storage Paths (RAM Disk & SSD Fallback)",
+            "Arbeitsordner (Temp-Speicher)",
+            "Working Directory (Temp Storage)",
         ),
         storage_col,
         tokens,
@@ -1365,14 +1341,14 @@ pub fn view<'a>(
                     tokens,
                 ),
                 field_block(
-                    pick(lang, "RAM-Disk Reserve (MB)", "RAM Disk Reserve (MB)"),
+                    pick(lang, "Codecs überspringen (kommagetrennt)", "Skip Codecs (comma-separated)"),
                     pick(
                         lang,
-                        "Mindestens freizuhaltender Puffer auf der RAM-Disk (Standard 1024 MB).",
-                        "Minimum free buffer reserved on RAM disk (default 1024 MB)."
+                        "Quell-Codecs, die direkt übersprungen werden (Standard: av1, hevc).",
+                        "Source codecs skipped right away (default: av1, hevc)."
                     ),
-                    text_input("1024", &state.ramdisk_reserve_input)
-                        .on_input(SettingsMsg::RamdiskReserveInputChanged)
+                    text_input("av1, hevc", &state.skip_codecs_input)
+                        .on_input(SettingsMsg::SkipCodecsInputChanged)
                         .size(12)
                         .padding([6, 9])
                         .style(text_input_style(tokens))
@@ -1384,11 +1360,11 @@ pub fn view<'a>(
             .width(Length::Fill),
             row![
                 field_block(
-                    pick(lang, "Max. 4K-Worker (VRAM-Schutz)", "Max 4K Workers (VRAM Guard)"),
+                    pick(lang, "Max. 4K-Worker (VRAM- & RAM-Schutz)", "Max 4K Workers (VRAM & RAM Guard)"),
                     pick(
                         lang,
-                        "Begrenzt gleichzeitige 4K-Encodes zum Schutz vor VRAM-Überlauf.",
-                        "Caps concurrent 4K encodes to avoid running out of GPU VRAM."
+                        "Begrenzt gleichzeitige 4K-Encodes; der Scheduler schützt zusätzlich freien VRAM und System-RAM.",
+                        "Caps concurrent 4K encodes; the scheduler also guards free GPU VRAM and system RAM."
                     ),
                     text_input("2", &state.max_workers_4k_input)
                         .on_input(SettingsMsg::MaxWorkers4kInputChanged)
@@ -1402,8 +1378,8 @@ pub fn view<'a>(
                     pick(lang, "Max. HD-Worker (<= 1080p)", "Max HD Workers (<= 1080p)"),
                     pick(
                         lang,
-                        "Maximale parallele Worker bei 1080p und kleiner (bei CPU automatisch gedeckelt).",
-                        "Max parallel workers for 1080p and below (auto-capped for CPU encoding)."
+                        "Maximale parallele Worker bei <= 1080p (bei CPU gedeckelt; schützt ebenfalls VRAM & System-RAM).",
+                        "Max parallel workers for <= 1080p (auto-capped for CPU; also guards VRAM & system RAM)."
                     ),
                     text_input("4", &state.max_workers_hd_input)
                         .on_input(SettingsMsg::MaxWorkersHdInputChanged)
@@ -1416,21 +1392,48 @@ pub fn view<'a>(
             ]
             .spacing(12)
             .width(Length::Fill),
-            field_block(
-                pick(lang, "Codecs überspringen (kommagetrennt)", "Skip Codecs (comma-separated)"),
-                pick(
-                    lang,
-                    "Quell-Codecs, die direkt übersprungen werden (Standard: av1, hevc).",
-                    "Source codecs skipped right away (default: av1, hevc)."
-                ),
-                text_input("av1, hevc", &state.skip_codecs_input)
-                    .on_input(SettingsMsg::SkipCodecsInputChanged)
-                    .size(12)
-                    .padding([6, 9])
-                    .style(text_input_style(tokens))
+            row![
+                field_block(
+                    pick(lang, "Optionale RAM-Disk (Pfad)", "Optional RAM Disk (Path)"),
+                    pick(
+                        lang,
+                        "Leer lassen (empfohlen). Nur bei extrem hohem Durchsatz zur SSD-Schonung sinnvoll; große Dateien weichen automatisch auf den SSD-Arbeitsordner aus.",
+                        "Leave empty (recommended). Only useful to reduce SSD wear at massive volumes; large files automatically fall back to the SSD working folder."
+                    ),
+                    row![
+                        text_input(
+                            pick(lang, "Leer = deaktiviert (Standard)", "Empty = disabled (default)"),
+                            &draft.ramdisk_path
+                        )
+                            .on_input(SettingsMsg::RamdiskPathChanged)
+                            .size(12)
+                            .padding([6, 9])
+                            .width(Length::Fill)
+                            .style(text_input_style(tokens)),
+                        browse_btn(FolderPickerTarget::RamdiskPath, lang, tokens),
+                    ]
+                    .spacing(8)
                     .into(),
-                tokens,
-            ),
+                    tokens,
+                ),
+                field_block(
+                    pick(lang, "RAM-Disk Reserve (MB)", "RAM Disk Reserve (MB)"),
+                    pick(
+                        lang,
+                        "Mindestens freizuhaltender Puffer, wenn eine optionale RAM-Disk aktiv ist (Standard 1024 MB).",
+                        "Minimum free buffer reserved when an optional RAM disk is configured (default 1024 MB)."
+                    ),
+                    text_input("1024", &state.ramdisk_reserve_input)
+                        .on_input(SettingsMsg::RamdiskReserveInputChanged)
+                        .size(12)
+                        .padding([6, 9])
+                        .style(text_input_style(tokens))
+                        .into(),
+                    tokens,
+                ),
+            ]
+            .spacing(12)
+            .width(Length::Fill),
             row![
                 field_block(
                     pick(lang, "Eigener ab-av1-Pfad (optional)", "Custom ab-av1 Path (optional)"),

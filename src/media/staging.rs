@@ -397,4 +397,21 @@ mod tests {
         assert_eq!(report.freed_bytes, 4096);
         assert!(!orphan.exists());
     }
+
+    #[test]
+    fn uses_ssd_directly_when_ramdisk_is_disabled_by_default() {
+        let ssd_dir = tempdir().expect("SSD-Tempdir");
+        let manager = Arc::new(StagingManager::new());
+
+        let mut settings = AppSettings::default();
+        assert!(settings.ramdisk_path.trim().is_empty());
+        settings.ssd_fallback_path = ssd_dir.path().to_string_lossy().into_owned();
+
+        let lease = manager
+            .allocate_job_dir("default_ssd", 1024, 512, &settings)
+            .expect("SSD-Lease");
+        assert_eq!(lease.location(), StagingLocation::Ssd);
+        assert!(lease.job_dir().starts_with(ssd_dir.path()));
+        lease.cleanup().expect("Cleanup ok");
+    }
 }

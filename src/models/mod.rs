@@ -286,7 +286,7 @@ impl Default for AppSettings {
             dry_run: true,
             replace_originals: false,
             dry_run_output_dir: String::new(),
-            ramdisk_path: r"R:\Temp_Encode".to_string(),
+            ramdisk_path: String::new(),
             ssd_fallback_path: r"C:\Temp_Encode".to_string(),
             ramdisk_reserve_mb: 1024,
             ffmpeg_path: String::new(),

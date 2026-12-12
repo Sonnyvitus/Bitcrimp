@@ -4,6 +4,15 @@ Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
 ## [Unreleased]
 
+## [1.3.0] – 2026-12-12
+
+### Hinzugefügt
+- **Automatischer System-RAM-Schutz im Scheduler (`src/scheduler/hardware.rs`, `src/scheduler/policy.rs`, `src/scheduler/engine.rs`):** Der Scheduler prüft neben freiem GPU-VRAM jetzt auch den freien System-RAM inklusive 2 GiB Sicherheitsreserve (`RAM_SAFETY_HEADROOM_BYTES`), bevor zusätzliche parallele Worker gestartet werden (der erste Worker darf für garantierten Fortschritt immer starten).
+
+### Geändert
+- **SSD-Arbeitsordner mit Windows-RAM-Cache als Standard (`src/models/mod.rs`, `src/ui/settings.rs`, `src/ui/dashboard.rs`, `src/ui/pipeline.rs`):** `ramdisk_path` ist ab Werk leer, sodass Bitcrimp laufende Jobs standardmäßig direkt im schnellen SSD-Arbeitsordner (`C:\Temp_Encode`) ablegt und Windows freien Arbeitsspeicher automatisch als Dateisystem-Cache nutzt – ohne zwingende RAM-Disk-Einrichtung.
+- **Optionale RAM-Disk in den Expertenbereich verschoben (`src/ui/settings.rs`, `src/ui/dashboard.rs`):** Die optionale RAM-Disk-Konfiguration samt Reserve-Puffer sitzt jetzt sauber im eingeklappten Bereich „Für Fortgeschrittene“; im Dashboard wird die RAM-Disk-Anzeige nur noch eingeblendet, wenn tatsächlich eine erreichbare RAM-Disk aktiv ist.
+
 ## [1.2.4] – 2026-12-12
 
 ### Behoben

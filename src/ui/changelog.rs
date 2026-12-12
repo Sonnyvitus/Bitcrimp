@@ -43,6 +43,37 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.3.0",
+        date: "2026-12-12",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Automatischer System-RAM-Schutz im Scheduler, schneller SSD-Arbeitsordner mit Windows-RAM-Cache als Standard und optionale RAM-Disk im Expertenbereich.",
+            "Automatic system RAM guard in the scheduler, fast SSD working directory with Windows RAM caching as default, and optional RAM disk moved to advanced settings.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Added,
+                items: &[LocalizedText::new(
+                    "System-RAM-Schutz im Scheduler: Neben freiem GPU-VRAM berücksichtigt Bitcrimp vor dem Start weiterer paralleler Worker jetzt auch den freien System-RAM (inkl. 2 GiB Sicherheitsreserve).",
+                    "System RAM guard in the scheduler: alongside free GPU VRAM, Bitcrimp now checks free system RAM (with a 2 GiB safety reserve) before launching additional parallel workers.",
+                )],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[
+                    LocalizedText::new(
+                        "SSD-Arbeitsordner als Standard: Eine feste RAM-Disk ist ab Werk deaktiviert (`ramdisk_path` leer), da Windows aktiven Speicher über den Dateisystem-Cache ohnehin automatisch im freien RAM hält.",
+                        "SSD working folder as default: fixed RAM disk staging is disabled out of the box (`ramdisk_path` empty), as Windows automatically keeps active job files cached in free RAM.",
+                    ),
+                    LocalizedText::new(
+                        "Optionale RAM-Disk in „Für Fortgeschrittene“ verschoben; die RAM-Disk-Kachel im Dashboard erscheint nur noch, wenn eine RAM-Disk aktiv konfiguriert ist.",
+                        "Moved the optional RAM disk settings into Advanced Settings; the RAM disk metric on the Dashboard is now only shown when a RAM disk is actively configured.",
+                    ),
+                ],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.2.4",
         date: "2026-12-12",
         is_preview: false,

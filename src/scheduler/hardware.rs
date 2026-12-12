@@ -84,6 +84,14 @@ impl HardwareMonitor {
             _ => None,
         }
     }
+
+    pub fn free_ram_bytes(snapshot: &HardwareSnapshot) -> Option<u64> {
+        if snapshot.ram_total_bytes > 0 {
+            Some(snapshot.ram_total_bytes.saturating_sub(snapshot.ram_used_bytes))
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]

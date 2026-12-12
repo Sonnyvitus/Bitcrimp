@@ -482,6 +482,7 @@ impl SchedulerEngine {
             }
             let hw = self.hardware.sample(&settings.ramdisk_path);
             let free_vram = HardwareMonitor::free_vram_bytes(&hw);
+            let free_ram = HardwareMonitor::free_ram_bytes(&hw);
 
             // Just-in-Time-Probe: Wenn der Ordner-Scan aus Geschwindigkeitsgründen noch
             // kein `ffprobe` ausgeführt hat, wird genau dieses nächste Video jetzt geprüft.
@@ -530,6 +531,7 @@ impl SchedulerEngine {
                     ResolutionTier::HdOrSmaller,
                     &active_summaries,
                     free_vram,
+                    free_ram,
                     &settings,
                 ) {
                     tokio::select! {
@@ -647,7 +649,13 @@ impl SchedulerEngine {
 
             let next_tier = ResolutionTier::from_dimensions(job.width, job.height);
 
-            if !policy::can_dispatch_job(next_tier, &active_summaries, free_vram, &settings) {
+            if !policy::can_dispatch_job(
+                next_tier,
+                &active_summaries,
+                free_vram,
+                free_ram,
+                &settings,
+            ) {
                 tokio::select! {
                     _ = self.notify.notified() => {}
                     _ = tokio::time::sleep(Duration::from_millis(900)) => {}

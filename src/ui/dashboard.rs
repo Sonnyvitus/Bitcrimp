@@ -645,6 +645,44 @@ pub fn view<'a>(
 
     let temp_pct = hw.gpu_temp_c.map(|t| t as f32);
 
+    let mut hw_metrics_row = row![
+        hw_stat(
+            pick(lang, "GPU-Encode", "GPU Encode"),
+            hw.gpu_encode_pct
+                .map(|v| format!("{} %", v.round() as i32))
+                .unwrap_or_else(|| "— %".to_string()),
+            hw.gpu_encode_pct.map(|v| v as f32),
+            tokens
+        ),
+        hw_stat("VRAM", vram_text, vram_pct, tokens),
+        hw_stat(
+            pick(lang, "GPU-Temp", "GPU Temp"),
+            hw.gpu_temp_c
+                .map(|t| format!("{t} °C"))
+                .unwrap_or_else(|| "— °C".to_string()),
+            temp_pct,
+            tokens
+        ),
+        hw_stat(
+            "CPU",
+            format!("{} %", hw.cpu_usage_pct.round() as i32),
+            Some(hw.cpu_usage_pct as f32),
+            tokens
+        ),
+        hw_stat("RAM", ram_text, ram_pct, tokens),
+    ]
+    .spacing(16)
+    .width(Length::Fill);
+
+    if hw.ramdisk_total_bytes.is_some() {
+        hw_metrics_row = hw_metrics_row.push(hw_stat(
+            pick(lang, "RAM-Disk", "RAM Disk"),
+            ramdisk_text,
+            ramdisk_pct,
+            tokens,
+        ));
+    }
+
     let hw_bar = container(
         column![
             row![
@@ -653,40 +691,7 @@ pub fn view<'a>(
                 io_badge,
             ]
             .align_y(Alignment::Center),
-            row![
-                hw_stat(
-                    pick(lang, "GPU-Encode", "GPU Encode"),
-                    hw.gpu_encode_pct
-                        .map(|v| format!("{} %", v.round() as i32))
-                        .unwrap_or_else(|| "— %".to_string()),
-                    hw.gpu_encode_pct.map(|v| v as f32),
-                    tokens
-                ),
-                hw_stat("VRAM", vram_text, vram_pct, tokens),
-                hw_stat(
-                    pick(lang, "GPU-Temp", "GPU Temp"),
-                    hw.gpu_temp_c
-                        .map(|t| format!("{t} °C"))
-                        .unwrap_or_else(|| "— °C".to_string()),
-                    temp_pct,
-                    tokens
-                ),
-                hw_stat(
-                    "CPU",
-                    format!("{} %", hw.cpu_usage_pct.round() as i32),
-                    Some(hw.cpu_usage_pct as f32),
-                    tokens
-                ),
-                hw_stat("RAM", ram_text, ram_pct, tokens),
-                hw_stat(
-                    pick(lang, "RAM-Disk", "RAM Disk"),
-                    ramdisk_text,
-                    ramdisk_pct,
-                    tokens
-                ),
-            ]
-            .spacing(16)
-            .width(Length::Fill),
+            hw_metrics_row,
         ]
         .spacing(8),
     )
