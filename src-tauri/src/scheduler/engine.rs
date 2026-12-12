@@ -114,6 +114,13 @@ impl SchedulerEngine {
         })
     }
 
+    fn is_shutting_down(&self) -> bool {
+        self.runtime
+            .lock()
+            .map(|rt| rt.state == SchedulerState::ShuttingDown)
+            .unwrap_or(false)
+    }
+
     pub fn set_app_handle(&self, app_handle: tauri::AppHandle) {
         if let Ok(mut rt) = self.runtime.lock() {
             rt.app_handle = Some(app_handle);
@@ -598,6 +605,9 @@ impl SchedulerEngine {
                         precomputed_probe = Some(probe);
                     }
                     Err(err) => {
+                        if matches!(err, AppError::Cancelled) || self.is_shutting_down() {
+                            continue;
+                        }
                         self.record_job_failure(&job, &settings, &err.to_string());
                         if let Ok(mut rt) = self.runtime.lock() {
                             rt.session_completed_count += 1;
@@ -684,9 +694,6 @@ impl SchedulerEngine {
     }
 
     fn record_job_failure(&self, job: &QueueJob, settings: &AppSettings, msg: &str) {
-        let _ = self
-            .db
-            .update_job_status(&job.id, QueueStatus::Failed, 0.0, None, Some(msg));
         let _ = self.db.record_job_history(&JobHistoryEntry {
             id: Uuid::new_v4().to_string(),
             source_path: job.source_path.clone(),
@@ -705,6 +712,7 @@ impl SchedulerEngine {
             error_log: Some(msg.to_string()),
             finished_at: Utc::now().to_rfc3339(),
         });
+        let _ = self.db.complete_and_remove_queue_job(&job.id);
     }
 
     async fn execute_worker(
@@ -776,8 +784,17 @@ impl SchedulerEngine {
                     .update_job_status(&job.id, QueueStatus::Pending, 0.0, None, None);
             }
             Err(err) => {
-                let msg = err.to_string();
-                self.record_job_failure(&job, &settings, &msg);
+                if *cancel_rx.borrow() || self.is_shutting_down() {
+                    let _ = self
+                        .db
+                        .update_job_status(&job.id, QueueStatus::Pending, 0.0, None, None);
+                } else {
+                    let msg = err.to_string();
+                    self.record_job_failure(&job, &settings, &msg);
+                    if let Ok(mut rt) = self.runtime.lock() {
+                        rt.session_completed_count += 1;
+                    }
+                }
             }
         }
 
@@ -898,5 +915,58 @@ mod tests {
         let base = Instant::now();
         let ticked = live_eta_secs(Some(30.0), Some(base), base + Duration::from_secs(4));
         assert_eq!(ticked, Some(26));
+    }
+
+    #[test]
+    fn record_job_failure_moves_job_from_queue_to_history() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let settings = db.get_settings().unwrap();
+        let now = Utc::now().to_rfc3339();
+        let job = QueueJob {
+            id: "fail-move-1".to_string(),
+            source_path: r"\\NAS\Filme\Kaputt.mkv".to_string(),
+            file_name: "Kaputt.mkv".to_string(),
+            folder_group: r"\\NAS\Filme".to_string(),
+            source_size_bytes: 2_000_000,
+            priority: 0,
+            sort_order: 1,
+            status: QueueStatus::Encoding,
+            width: Some(1920),
+            height: Some(1080),
+            codec: Some("h264".to_string()),
+            bitrate: None,
+            duration_secs: Some(60.0),
+            fps: Some(24.0),
+            interlaced: Some(false),
+            determined_cq: Some(28),
+            predicted_vmaf: None,
+            predicted_savings_pct: None,
+            staging_location: None,
+            progress_pct: 50.0,
+            current_fps: None,
+            eta_secs: None,
+            error_message: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        db.enqueue_job(&job).unwrap();
+
+        let nas = Arc::new(NasIoLock::new());
+        let staging = Arc::new(StagingManager::new());
+        let engine = SchedulerEngine::new(Arc::clone(&db), nas, staging);
+
+        engine.record_job_failure(&job, &settings, "Test-Fehler");
+
+        assert!(db.list_queue_jobs().unwrap().is_empty());
+        let hist = db.list_history(10).unwrap();
+        assert_eq!(hist.len(), 1);
+        assert_eq!(hist[0].source_path, job.source_path);
+        assert_eq!(hist[0].status, HistoryStatus::Failed);
+        assert_eq!(hist[0].error_log.as_deref(), Some("Test-Fehler"));
+
+        let summary = db.get_dashboard_summary().unwrap();
+        assert_eq!(summary.failed_count, 1);
+        assert_eq!(summary.pending_count, 0);
+        assert_eq!(summary.active_count, 0);
     }
 }

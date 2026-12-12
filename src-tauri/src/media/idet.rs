@@ -128,6 +128,9 @@ pub async fn detect_interlacing(
         .await?;
 
     if !output.status.success() {
+        if crate::media::tools::is_os_termination_exit_status(output.status) {
+            return Err(AppError::Cancelled);
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(AppError::Internal(format!(
             "FFmpeg idet-Scan fehlgeschlagen für '{}': {}",

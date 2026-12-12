@@ -125,7 +125,6 @@ impl Database {
 
         let mut pending_count = 0_i64;
         let mut active_count = 0_i64;
-        let mut failed_count = 0_i64;
 
         let mut stmt = conn.prepare("SELECT status, COUNT(*) FROM queue_jobs GROUP BY status")?;
         let rows = stmt.query_map([], |row| {
@@ -143,22 +142,22 @@ impl Database {
                 | QueueStatus::Encoding
                 | QueueStatus::Verifying
                 | QueueStatus::CopyingBack => active_count += count,
-                QueueStatus::Failed => failed_count += count,
-                QueueStatus::Completed | QueueStatus::Skipped => {}
+                QueueStatus::Failed | QueueStatus::Completed | QueueStatus::Skipped => {}
             }
         }
 
-        let (completed_count, skipped_count): (i64, i64) = conn
+        let (completed_count, skipped_count, failed_count): (i64, i64, i64) = conn
             .query_row(
                 "SELECT
                     COALESCE(SUM(CASE WHEN status IN ('replaced', 'dryRunSaved') THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0)
+                    COALESCE(SUM(CASE WHEN status = 'skipped' THEN 1 ELSE 0 END), 0),
+                    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0)
                  FROM job_history",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?
-            .unwrap_or((0, 0));
+            .unwrap_or((0, 0, 0));
 
         let (total_saved_bytes, total_encode_secs): (i64, f64) = conn
             .query_row(
@@ -950,13 +949,69 @@ impl Database {
         Ok(true)
     }
 
-    /// Entfernt abgeschlossene/übersprungene sowie verwaiste Geister-Jobs aus `queue_jobs`
-    /// (z. B. wenn ein bereits in `skip_list` bzw. `job_history` verbuchter Job noch auf `analyzing` stand).
+    /// Entfernt abgeschlossene, übersprungene und fehlgeschlagene sowie verwaiste Geister-Jobs aus
+    /// `queue_jobs`. Noch nicht im Verlauf gesicherte Alt-Fehler werden vorher in `job_history` übernommen.
     pub fn prune_finished_queue_jobs(&self) -> Result<usize, AppError> {
-        let conn = self.lock()?;
-        let deleted = conn.execute(
+        let settings = self.get_settings().unwrap_or_default();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let unrecorded_failed: Vec<(String, String, i64, Option<i32>, Option<String>, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT q.source_path, q.file_name, q.source_size_bytes,
+                        q.determined_cq, q.error_message, q.updated_at
+                 FROM queue_jobs q
+                 WHERE q.status = 'failed'
+                   AND NOT EXISTS (
+                       SELECT 1 FROM job_history h
+                       WHERE h.source_path = q.source_path
+                         AND h.status = 'failed'
+                   )",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        for (source_path, file_name, old_size_bytes, determined_cq, error_log, finished_at) in
+            unrecorded_failed
+        {
+            Self::record_job_history_in_tx(
+                &tx,
+                &JobHistoryEntry {
+                    id: Uuid::new_v4().to_string(),
+                    source_path,
+                    output_path: None,
+                    file_name,
+                    old_size_bytes,
+                    new_size_bytes: None,
+                    savings_bytes: 0,
+                    savings_pct: None,
+                    determined_cq,
+                    quality_metric: Some(settings.quality_metric.as_str().to_string()),
+                    quality_score: None,
+                    encoder_profile: Some(settings.encoder_profile.as_str().to_string()),
+                    duration_secs: 0.0,
+                    status: HistoryStatus::Failed,
+                    error_log,
+                    finished_at,
+                },
+            )?;
+        }
+
+        let deleted = tx.execute(
             "DELETE FROM queue_jobs
-             WHERE status IN ('completed', 'skipped')
+             WHERE status IN ('completed', 'skipped', 'failed')
                 OR (
                     status IN ('analyzing', 'staging', 'encoding', 'verifying', 'copyingBack')
                     AND (
@@ -967,13 +1022,15 @@ impl Database {
                         OR EXISTS (
                             SELECT 1 FROM job_history h
                             WHERE h.source_path = queue_jobs.source_path
-                              AND h.status IN ('replaced', 'dryRunSaved', 'skipped')
+                              AND h.status IN ('replaced', 'dryRunSaved', 'skipped', 'failed')
                               AND h.finished_at >= queue_jobs.created_at
                         )
                     )
                 )",
             [],
         )?;
+
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -1626,9 +1683,17 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(db.prune_finished_queue_jobs().expect("Prune"), 3);
+        assert_eq!(db.prune_finished_queue_jobs().expect("Prune"), 4);
         let remaining = db.list_queue_jobs().expect("Remaining");
-        assert_eq!(remaining.len(), 2);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "j1");
+
+        let history = db.list_history(10).expect("History");
+        assert!(
+            history
+                .iter()
+                .any(|h| h.source_path == r"\\NAS\Filme\f.mkv" && h.status == HistoryStatus::Failed)
+        );
 
         let summary = db.get_dashboard_summary().expect("Summary");
         assert_eq!(summary.pending_count, 1);

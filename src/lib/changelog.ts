@@ -20,6 +20,38 @@ export interface ChangelogRelease {
 
 export const APP_CHANGELOG: ChangelogRelease[] = [
   {
+    version: "1.1.3",
+    date: "2026-12-12",
+    summary: {
+      de: "Windows-Shutdown-Abbrüche sauber als Pause/Wartend behandeln, Panic-Crash-Log ergänzen und fehlgeschlagene Jobs direkt in den Verlauf verschieben.",
+      en: "Treat Windows shutdown process terminations cleanly as interrupted/queued jobs, add a panic crash log, and move failed jobs directly to History.",
+    },
+    sections: [
+      {
+        type: "fixed",
+        items: [
+          {
+            de: "Prozessabbrüche durch Windows-Neustarts oder Herunterfahren (z. B. Exit-Code 1073807364 / 0x40010004) werden jetzt als Unterbrechung erkannt – die betroffenen Jobs bleiben auf „Wartend“ statt als Fehler zu landen.",
+            en: "Subprocess terminations caused by Windows reboots or shutdowns (e.g. exit code 1073807364 / 0x40010004) are now recognized as interruptions and reset to 'Queued' instead of failing.",
+          },
+          {
+            de: "Unerwartete Rust-Panics werden zusätzlich mit Zeitstempel in crash.log neben bitcrimp.db protokolliert.",
+            en: "Unexpected Rust panics are now logged with a timestamp to crash.log next to bitcrimp.db.",
+          },
+        ],
+      },
+      {
+        type: "changed",
+        items: [
+          {
+            de: "Fehlgeschlagene Jobs werden sofort aus der Warteschlange entfernt und stehen mit Fehlerdetails sowie Neustart-Button im Bereich „Verlauf & Statistik“. Bereits vorhandene Fehler in der Warteschlange werden beim Start automatisch in den Verlauf übernommen.",
+            en: "Failed jobs are now removed from the Queue immediately and kept in History & Stats with error logs and retry actions. Existing failed queue entries are migrated automatically on startup.",
+          },
+        ],
+      },
+    ],
+  },
+  {
     version: "1.1.2",
     date: "2026-12-11",
     summary: {

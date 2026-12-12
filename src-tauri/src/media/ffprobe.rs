@@ -328,6 +328,9 @@ pub async fn probe_file(ffprobe_bin: &Path, path: &Path) -> Result<ProbeResult, 
         .await?;
 
     if !output.status.success() {
+        if crate::media::tools::is_os_termination_exit_status(output.status) {
+            return Err(AppError::Cancelled);
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(AppError::Internal(format_ffprobe_failure_message(
             path,

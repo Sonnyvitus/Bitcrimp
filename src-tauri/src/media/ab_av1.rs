@@ -937,6 +937,10 @@ where
         }
     }
 
+    if crate::media::tools::is_os_termination_exit_status(status) {
+        return Err(AppError::Cancelled);
+    }
+
     Err(AppError::Internal(format!(
         "ab-av1 crf-search fehlgeschlagen ({status}): {}",
         stderr.trim()
@@ -1107,6 +1111,9 @@ where
     };
 
     if !status.success() {
+        if crate::media::tools::is_os_termination_exit_status(status) {
+            return Err(AppError::Cancelled);
+        }
         return Err(AppError::Internal(format!(
             "ab-av1 encode fehlgeschlagen ({status}): {}",
             tail_log.trim()

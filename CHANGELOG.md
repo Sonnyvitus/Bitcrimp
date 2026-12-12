@@ -4,6 +4,15 @@ Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
 ## [Unreleased]
 
+## [1.1.3] – 2026-12-12
+
+### Behoben
+- **Windows-Neustart-/Shutdown-Abbruch nicht mehr als Job-Fehler gewertet (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/ffprobe.rs`, `media/idet.rs`, `scheduler/engine.rs`):** Wird ein laufender Encode- oder Analyse-Prozess beim Herunterfahren bzw. Windows-Update-Neustart vom Betriebssystem beendet (z. B. Exit-Code `1073807364` / `0x40010004`), erkennt Bitcrimp dies jetzt als Unterbrechung (`Cancelled`) und setzt die betroffenen Jobs sauber zurück auf `Wartend` statt sie als fehlgeschlagen zu markieren.
+- **Panic-Crash-Log ergänzt (`src-tauri/src/lib.rs`):** Unerwartete Rust-Panics werden zusätzlich mit UTC-Zeitstempel in `crash.log` neben `bitcrimp.db` protokolliert.
+
+### Geändert
+- **Fehlgeschlagene Jobs direkt in den Verlauf verschoben (`scheduler/engine.rs`, `db/mod.rs`, `views/QueueView.tsx`, `App.tsx`):** Jobs, die mit einem echten Fehler abbrechen, werden nun sofort aus der Warteschlange entfernt und nur noch im Bereich „Verlauf & Statistik“ geführt (inkl. Neustart-Möglichkeit). In der Warteschlange bleiben ausschließlich anstehende und aktuell laufende Jobs; bestehende Alt-Fehler aus der Warteschlange werden beim App-Start automatisch in den Verlauf überführt und dort bereinigt.
+
 ## [1.1.2] – 2026-12-11
 
 ### Behoben
@@ -71,6 +80,15 @@ Erstes öffentliches Release mit Windows-NSIS-Installer (`Bitcrimp_1.0.0_x64-set
 
 ## [Unreleased]
 
+## [1.1.3] – 2026-12-12
+
+### Behoben
+- **Windows-Neustart-/Shutdown-Abbruch nicht mehr als Job-Fehler gewertet (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/ffprobe.rs`, `media/idet.rs`, `scheduler/engine.rs`):** Wird ein laufender Encode- oder Analyse-Prozess beim Herunterfahren bzw. Windows-Update-Neustart vom Betriebssystem beendet (z. B. Exit-Code `1073807364` / `0x40010004`), erkennt Bitcrimp dies jetzt als Unterbrechung (`Cancelled`) und setzt die betroffenen Jobs sauber zurück auf `Wartend` statt sie als fehlgeschlagen zu markieren.
+- **Panic-Crash-Log ergänzt (`src-tauri/src/lib.rs`):** Unerwartete Rust-Panics werden zusätzlich mit UTC-Zeitstempel in `crash.log` neben `bitcrimp.db` protokolliert.
+
+### Geändert
+- **Fehlgeschlagene Jobs direkt in den Verlauf verschoben (`scheduler/engine.rs`, `db/mod.rs`, `views/QueueView.tsx`, `App.tsx`):** Jobs, die mit einem echten Fehler abbrechen, werden nun sofort aus der Warteschlange entfernt und nur noch im Bereich „Verlauf & Statistik“ geführt (inkl. Neustart-Möglichkeit). In der Warteschlange bleiben ausschließlich anstehende und aktuell laufende Jobs; bestehende Alt-Fehler aus der Warteschlange werden beim App-Start automatisch in den Verlauf überführt und dort bereinigt.
+
 ## [1.1.2] – 2026-12-11
 
 ### Behoben
@@ -86,6 +104,15 @@ Erstes öffentliches Release mit Windows-NSIS-Installer (`Bitcrimp_1.0.0_x64-set
 - **Erweiterte Warteschlangen-Steuerung (`db/mod.rs`, `commands/mod.rs`):** Tauri-Commands für Scheduler-Steuerung, Hardware-Schnappschuss und Warteschlangen-Aktionen (`move_queue_job`, `set_queue_job_priority`, `skip_queue_job`, `retry_queue_job`).
 
 ## [Unreleased]
+
+## [1.1.3] – 2026-12-12
+
+### Behoben
+- **Windows-Neustart-/Shutdown-Abbruch nicht mehr als Job-Fehler gewertet (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/ffprobe.rs`, `media/idet.rs`, `scheduler/engine.rs`):** Wird ein laufender Encode- oder Analyse-Prozess beim Herunterfahren bzw. Windows-Update-Neustart vom Betriebssystem beendet (z. B. Exit-Code `1073807364` / `0x40010004`), erkennt Bitcrimp dies jetzt als Unterbrechung (`Cancelled`) und setzt die betroffenen Jobs sauber zurück auf `Wartend` statt sie als fehlgeschlagen zu markieren.
+- **Panic-Crash-Log ergänzt (`src-tauri/src/lib.rs`):** Unerwartete Rust-Panics werden zusätzlich mit UTC-Zeitstempel in `crash.log` neben `bitcrimp.db` protokolliert.
+
+### Geändert
+- **Fehlgeschlagene Jobs direkt in den Verlauf verschoben (`scheduler/engine.rs`, `db/mod.rs`, `views/QueueView.tsx`, `App.tsx`):** Jobs, die mit einem echten Fehler abbrechen, werden nun sofort aus der Warteschlange entfernt und nur noch im Bereich „Verlauf & Statistik“ geführt (inkl. Neustart-Möglichkeit). In der Warteschlange bleiben ausschließlich anstehende und aktuell laufende Jobs; bestehende Alt-Fehler aus der Warteschlange werden beim App-Start automatisch in den Verlauf überführt und dort bereinigt.
 
 ## [1.1.2] – 2026-12-11
 

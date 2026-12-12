@@ -313,6 +313,9 @@ async fn run_remux_once(
         Ok(Ok(()))
     } else {
         let _ = std::fs::remove_file(output);
+        if crate::media::tools::is_os_termination_exit_status(status) {
+            return Err(AppError::Cancelled);
+        }
         Ok(Err(format!(
             "ffmpeg remux ({status}): {}",
             stderr.trim()

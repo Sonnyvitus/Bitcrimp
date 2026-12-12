@@ -23,7 +23,6 @@ import {
   removeQueueJobs,
   removeSkipEntry,
   retryFailedHistoryEntries,
-  retryFailedJobs,
   retryHistoryEntry,
   retryQueueJob,
   retryQueueJobs,
@@ -423,11 +422,6 @@ export function App() {
     await refreshAllData();
   }
 
-  async function handleRetryFailedJobs() {
-    await retryFailedJobs();
-    await refreshAllData();
-  }
-
   async function handleRetryHistoryEntry(historyId: string) {
     const queued = await retryHistoryEntry(historyId);
     if (queued && scheduler.state === "idle") {
@@ -624,7 +618,6 @@ export function App() {
             onSkipJob={handleSkipJob}
             onRetryJob={handleRetryJob}
             onRetryJobs={handleRetryJobs}
-            onRetryFailedJobs={handleRetryFailedJobs}
             onRemoveJob={handleRemoveJob}
             onRemoveJobs={handleRemoveJobs}
             onClearQueue={handleClearQueue}

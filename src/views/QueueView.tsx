@@ -51,7 +51,6 @@ interface QueueViewProps {
   onSkipJob: (jobId: string) => Promise<void>;
   onRetryJob: (jobId: string) => Promise<void>;
   onRetryJobs: (jobIds: string[]) => Promise<void>;
-  onRetryFailedJobs: () => Promise<void>;
   onRemoveJob: (jobId: string) => Promise<void>;
   onRemoveJobs: (jobIds: string[]) => Promise<void>;
   onClearQueue: () => Promise<void>;
@@ -62,7 +61,7 @@ interface QueueViewProps {
 
 type SortKey = "order" | "name" | "resolution" | "size";
 type SortDir = "ascending" | "descending";
-type StatusFilter = "all" | "pending" | "active" | "failed";
+type StatusFilter = "all" | "pending" | "active";
 
 function isActiveStatus(status: QueueStatus): boolean {
   return (
@@ -102,7 +101,6 @@ export function QueueView({
   onSkipJob,
   onRetryJob,
   onRetryJobs,
-  onRetryFailedJobs,
   onRemoveJob,
   onRemoveJobs,
   onClearQueue,
@@ -218,7 +216,6 @@ export function QueueView({
     const base = jobs.filter((job) => {
       if (statusFilter === "pending" && job.status !== "pending") return false;
       if (statusFilter === "active" && !isActiveStatus(job.status)) return false;
-      if (statusFilter === "failed" && job.status !== "failed") return false;
 
       if (!q) return true;
       return (
@@ -295,7 +292,6 @@ export function QueueView({
     let pending = 0;
     let inAnalysis = 0;
     let inTranscode = 0;
-    let failed = 0;
 
     for (const j of jobs) {
       if (j.status === "pending" || j.status === "paused") {
@@ -312,8 +308,6 @@ export function QueueView({
         j.status === "copyingBack"
       ) {
         inTranscode += 1;
-      } else if (j.status === "failed") {
-        failed += 1;
       }
     }
 
@@ -326,7 +320,6 @@ export function QueueView({
       inTranscode,
       activeTotal,
       remainingTotal,
-      failed,
     };
   }, [jobs]);
 
@@ -633,20 +626,6 @@ export function QueueView({
                 </strong>{" "}
                 {pick("Videos", "videos")}
               </span>
-              {pipelineStats.failed > 0 && (
-                <button
-                  type="button"
-                  onClick={() => void onRetryFailedJobs()}
-                  className="mp-btn"
-                  title={pick(
-                    "Alle fehlgeschlagenen Jobs erneut auf 'Wartend' setzen",
-                    "Reset all failed jobs back to 'Queued'"
-                  )}
-                >
-                  <RotateCcw className="h-3.5 w-3.5" />
-                  {pick("Alle Fehler neu einreihen", "Retry all failed")} ({pipelineStats.failed})
-                </button>
-              )}
               <button
                 type="button"
                 onClick={onOpenHistory}
@@ -659,12 +638,12 @@ export function QueueView({
 
           <p className="text-[11px]" style={{ color: "var(--mp-text-muted)" }}>
             {pick(
-              "Fertige und übersprungene Videos werden hier automatisch entfernt und stehen mit allen Details im Verlauf. Analyse läuft Just-in-Time direkt vor dem Transcode.",
-              "Finished and skipped videos are removed automatically and recorded in History with full details. Analysis runs just-in-time right before each transcode."
+              "Fertige, übersprungene und fehlgeschlagene Videos werden hier automatisch entfernt und stehen mit allen Details (inkl. Neustart-Funktion) im Verlauf. Analyse läuft Just-in-Time direkt vor dem Transcode.",
+              "Finished, skipped, and failed videos are removed automatically and recorded in History with full details (including retry). Analysis runs just-in-time right before each transcode."
             )}
           </p>
 
-          <div className="tabular-nums grid grid-cols-2 gap-2 sm:grid-cols-4">
+          <div className="tabular-nums grid grid-cols-1 gap-2 sm:grid-cols-3">
             <div
               className="rounded border px-2.5 py-1.5"
               style={{
@@ -713,28 +692,6 @@ export function QueueView({
                 {pipelineStats.inTranscode}
               </div>
             </div>
-            <div
-              className="rounded border px-2.5 py-1.5"
-              style={{
-                backgroundColor: "var(--mp-surface-subtle)",
-                borderColor: "var(--mp-border)",
-              }}
-            >
-              <div className="text-[11px]" style={{ color: "var(--mp-text-muted)" }}>
-                {pick("Fehlgeschlagen", "Failed")}
-              </div>
-              <div
-                className="mt-0.5 text-sm font-semibold"
-                style={{
-                  color:
-                    pipelineStats.failed > 0
-                      ? "var(--mp-status-err)"
-                      : "var(--mp-text-muted)",
-                }}
-              >
-                {pipelineStats.failed}
-              </div>
-            </div>
           </div>
         </section>
       )}
@@ -777,7 +734,6 @@ export function QueueView({
             <option value="all">{pick("Alle", "All")} ({jobs.length})</option>
             <option value="pending">{pick("Wartend", "Queued")}</option>
             <option value="active">{pick("Aktiv", "Active")}</option>
-            <option value="failed">{pick("Fehler", "Failed")}</option>
           </select>
 
           {selectedRetryableIds.length > 0 && (

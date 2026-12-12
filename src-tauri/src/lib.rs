@@ -31,6 +31,21 @@ pub fn run() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 
     let db_path = resolve_db_path();
+    let crash_log_path = db_path.with_file_name("crash.log");
+    let default_panic_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&crash_log_path)
+        {
+            use std::io::Write;
+            let ts = chrono::Utc::now().to_rfc3339();
+            let _ = writeln!(file, "[{ts}] PANIC: {info}");
+        }
+        default_panic_hook(info);
+    }));
+
     let db = Arc::new(
         Database::open(&db_path).expect("SQLite-Datenbank konnte nicht initialisiert werden"),
     );

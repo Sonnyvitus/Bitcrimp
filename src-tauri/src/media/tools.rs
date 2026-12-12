@@ -126,6 +126,23 @@ pub fn silent_command(program: &Path) -> Command {
     cmd
 }
 
+/// Prüft, ob ein Prozess-Exit-Code auf einen Betriebssystem-Abbruch (z. B. Windows-Shutdown
+/// oder Konsolen-Signal) hinweist und nicht auf einen Dateifehler.
+pub fn is_os_termination_code(code: i32) -> bool {
+    matches!(
+        code as u32,
+        0x4001_0004 // DBG_TERMINATE_PROCESS (1073807364) – Windows-Shutdown / Neustart
+        | 0x4001_0005 // DBG_CONTROL_C
+        | 0x4001_0008 // DBG_CONTROL_BREAK
+        | 0xC000_013A // STATUS_CONTROL_C_EXIT
+    )
+}
+
+/// Prüft anhand von `ExitStatus`, ob ein Kindprozess durch das Betriebssystem abgebrochen wurde.
+pub fn is_os_termination_exit_status(status: std::process::ExitStatus) -> bool {
+    status.code().is_some_and(is_os_termination_code)
+}
+
 /// Löst eine Binary über konfigurierten Pfad, lokalen App-Tool-Ordner oder `PATH` auf.
 pub fn resolve_binary(configured: &str, binary_name: &str) -> Option<PathBuf> {
     let trimmed = configured.trim();
@@ -499,5 +516,17 @@ mod tests {
             select_ffmpeg_win64_asset(&ff_assets).unwrap().name,
             "ffmpeg-n9.1-latest-win64-gpl-9.1.zip"
         );
+    }
+
+    #[test]
+    fn recognizes_windows_os_termination_exit_codes() {
+        assert!(is_os_termination_code(1_073_807_364)); // 0x40010004
+        assert!(is_os_termination_code(-1_073_741_510)); // 0xC000013A
+        assert!(is_os_termination_code(0x4001_0005_u32 as i32));
+        assert!(is_os_termination_code(0x4001_0008_u32 as i32));
+
+        assert!(!is_os_termination_code(0));
+        assert!(!is_os_termination_code(1));
+        assert!(!is_os_termination_code(-22));
     }
 }
