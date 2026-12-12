@@ -34,6 +34,8 @@ Traditional transcoders often rely on a fixed CQ/CRF value — some videos end u
 > [!TIP]
 > **Start safely in Dry-Run mode:** **Dry-Run Mode** is enabled by default. All original files remain untouched; newly encoded files are saved alongside as `.<codec>.<format>` (e.g., `.av1.mkv` or `.hevc.mp4`) or into a separate test output folder.
 
+<img width="2357" height="1515" alt="Screenshot Bitcrimp 2026-12-12 145119" src="https://github.com/user-attachments/assets/6b35121f-1b18-4b9b-a016-cc22769ffb5a" />
+
 ---
 
 ## <a id="hardware--codec-matrix"></a>🖥️ Hardware & Codec Matrix
