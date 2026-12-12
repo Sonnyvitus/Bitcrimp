@@ -69,6 +69,7 @@ Section "Bitcrimp" SecMain
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" "$0"
 
   ; Nach Silent-Auto-Update automatisch wieder starten, falls /AUTOSTART uebergeben wurde
+  ClearErrors
   ${GetParameters} $R0
   ${GetOptions} $R0 "/AUTOSTART" $R1
   IfErrors +2 0
