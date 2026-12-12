@@ -4,6 +4,18 @@ Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
 ## [Unreleased]
 
+## [1.2.2] – 2026-12-12
+
+### Hinzugefügt
+- **Warteschlange: Ausgewählte Videos ganz nach vorne/hinten verschieben (`src/ui/queue.rs`, `src/db/mod.rs`, `src/service.rs`, `src/ui/icons.rs`):** In der Werkzeugleiste der Warteschlange erscheinen bei ausgewählten wartenden/pausierten Videos die Buttons „Nach vorne (N)“ und „Nach hinten (N)“, um einzelne oder mehrere Einträge inklusive Prioritätsanpassung direkt an den Anfang oder ans Ende der Jobreihenfolge zu setzen.
+- **Verlauf und Langzeitstatistik getrennt zurücksetzen (`src/db/schema.sql`, `src/db/mod.rs`, `src/ui/history.rs`, `src/ui/dashboard.rs`, `src/ui/charts.rs`):** „Verlauf leeren“ löscht jetzt ausschließlich die Verlaufsliste, während der gesamte eingesparte Speicherplatz seit Installation und die Ergebnisverteilung in `app_stats` erhalten bleiben. Über den neuen Button „Statistik zurücksetzen“ lassen sich die Langzeitzähler unabhängig vom Verlauf auf 0 zurücksetzen.
+
+### Geändert
+- **Verständlichere Kurz-Angaben bei aktiven Dashboard-Workern (`src/ui/dashboard.rs`):** Statt kryptischer Rohwerte zeigen aktive Worker nun knappe, selbsterklärende Angaben (`Video: 1080p`, `Stufe: CQ 37`, `Ziel: VMAF 95,5`, `Job: 42 %`) inklusive hilfreicher Tooltips für RAM/SSD-Staging und Qualitätsstufe.
+
+### Behoben
+- **Fehlgeschlagene Verlaufseinträge bei Pfadvarianten zuverlässig aktualisiert (`src/db/mod.rs`, `src/service.rs`):** Der Abgleich fehlgeschlagener Verlaufseinträge bei erfolgreichem Wiederholungslauf normalisiert jetzt Dateipfade (Groß-/Kleinschreibung, `/` vs. `\`, `\\?\`-Präfix) und bereinigt beim App-Start automatisch eventuell noch verbliebene Alt-Fehlereinträge bereits erfolgreich verarbeiteter Videos.
+
 ## [1.2.1] – 2026-12-12
 
 ### Geändert

@@ -538,6 +538,16 @@ pub struct DashboardSummary {
     pub total_saved_bytes: i64,
     pub total_encode_secs: f64,
     pub dry_run: bool,
+    #[serde(default)]
+    pub total_old_bytes: i64,
+    #[serde(default)]
+    pub lifetime_replaced_count: i64,
+    #[serde(default)]
+    pub lifetime_dry_run_count: i64,
+    #[serde(default)]
+    pub lifetime_skipped_count: i64,
+    #[serde(default)]
+    pub lifetime_failed_count: i64,
 }
 
 /// Live-Hardware-Metriken (NVML + sysinfo).

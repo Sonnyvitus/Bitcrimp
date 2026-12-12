@@ -67,6 +67,15 @@ impl AppCore {
 
         let db = Arc::new(Database::open(&db_path)?);
 
+        if let Ok(reconciled) = db.reconcile_resolved_failed_history()
+            && reconciled > 0
+        {
+            tracing::info!(
+                "Start-Bereinigung: {} erledigte Alt-Fehlereinträge aus dem Verlauf bereinigt",
+                reconciled
+            );
+        }
+
         if let Ok(pruned) = db.prune_finished_queue_jobs()
             && pruned > 0
         {
@@ -225,6 +234,17 @@ impl AppCore {
         run_db(&self.db, move |db| db.move_queue_job(&job_id, &direction)).await
     }
 
+    pub async fn move_queue_jobs_to_edge(
+        &self,
+        job_ids: Vec<String>,
+        to_front: bool,
+    ) -> Result<usize, AppError> {
+        run_db(&self.db, move |db| {
+            db.move_queue_jobs_to_edge(&job_ids, to_front)
+        })
+        .await
+    }
+
     pub async fn set_queue_job_priority(
         &self,
         job_id: String,
@@ -267,6 +287,10 @@ impl AppCore {
 
     pub async fn clear_history(&self) -> Result<usize, AppError> {
         run_db(&self.db, |db| db.clear_history()).await
+    }
+
+    pub async fn reset_stats(&self) -> Result<(), AppError> {
+        run_db(&self.db, |db| db.reset_stats()).await
     }
 
     pub async fn cleanup_temp_files(&self) -> Result<CleanupReport, AppError> {

@@ -73,9 +73,11 @@ CREATE TABLE IF NOT EXISTS app_stats (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     total_processed INTEGER NOT NULL DEFAULT 0,
     total_replaced INTEGER NOT NULL DEFAULT 0,
+    total_dry_run_saved INTEGER NOT NULL DEFAULT 0,
     total_skipped INTEGER NOT NULL DEFAULT 0,
     total_failed INTEGER NOT NULL DEFAULT 0,
     total_saved_bytes INTEGER NOT NULL DEFAULT 0,
+    total_old_bytes INTEGER NOT NULL DEFAULT 0,
     total_encode_secs REAL NOT NULL DEFAULT 0.0,
     updated_at TEXT NOT NULL
 );

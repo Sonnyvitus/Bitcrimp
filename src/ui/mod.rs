@@ -47,6 +47,7 @@ pub enum ConfirmModal {
     AbortScheduler,
     ClearQueue(usize),
     ClearHistory,
+    ResetStats,
     ClearSkipList,
     EnableReplaceMode,
 }
@@ -560,6 +561,36 @@ impl BitcrimpApp {
                 QueueMsg::ToggleSelectRow(job_id, page_ids) => {
                     apply_row_selection(&mut self.queue_state, job_id, &page_ids, self.shift_held);
                 }
+                QueueMsg::MoveSelectedToFront(ids) => {
+                    let core = Arc::clone(&self.core);
+                    for id in &ids {
+                        self.queue_state.selected_ids.remove(id);
+                    }
+                    return Task::perform(
+                        async move {
+                            core.move_queue_jobs_to_edge(ids, true)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                        Message::ActionRefreshed,
+                    );
+                }
+                QueueMsg::MoveSelectedToBack(ids) => {
+                    let core = Arc::clone(&self.core);
+                    for id in &ids {
+                        self.queue_state.selected_ids.remove(id);
+                    }
+                    return Task::perform(
+                        async move {
+                            core.move_queue_jobs_to_edge(ids, false)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                        Message::ActionRefreshed,
+                    );
+                }
                 QueueMsg::RetrySelected(ids) => {
                     let core = Arc::clone(&self.core);
                     self.queue_state.selected_ids.clear();
@@ -726,6 +757,9 @@ impl BitcrimpApp {
                 }
                 HistoryMsg::RequestClearHistory => {
                     self.confirm_modal = Some(ConfirmModal::ClearHistory);
+                }
+                HistoryMsg::RequestResetStats => {
+                    self.confirm_modal = Some(ConfirmModal::ResetStats);
                 }
                 HistoryMsg::RequestClearSkipList => {
                     self.confirm_modal = Some(ConfirmModal::ClearSkipList);
@@ -1224,6 +1258,16 @@ impl BitcrimpApp {
                             Message::ActionRefreshed,
                         );
                     }
+                    ConfirmModal::ResetStats => {
+                        let core = Arc::clone(&self.core);
+                        return Task::perform(
+                            async move {
+                                core.reset_stats().await.map_err(|e| e.to_string())?;
+                                Ok(())
+                            },
+                            Message::ActionRefreshed,
+                        );
+                    }
                     ConfirmModal::ClearSkipList => {
                         let core = Arc::clone(&self.core);
                         return Task::perform(
@@ -1399,6 +1443,7 @@ impl BitcrimpApp {
                 &self.history_state,
                 &self.history,
                 &self.skip_list,
+                self.summary.as_ref(),
                 lang,
                 tokens,
             )
@@ -1502,11 +1547,27 @@ impl BitcrimpApp {
                         .to_string(),
                     pick(
                         lang,
-                        "Alle Verlaufs- und Statistik-Einträge werden unwiderruflich aus SQLite gelöscht. Videos auf deinen Laufwerken bleiben unberührt.",
-                        "All history and statistics entries will be permanently deleted from SQLite. Video files on your drives remain untouched.",
+                        "Alle Verlaufseinträge werden aus SQLite gelöscht. Deine Langzeitstatistik (gesamter eingesparter Speicherplatz seit Installation) und Videodateien bleiben erhalten.",
+                        "All history entries will be deleted from SQLite. Your cumulative lifetime stats (total disk space saved since installation) and video files remain untouched.",
                     )
                     .to_string(),
                     pick(lang, "Verlauf leeren", "Clear History").to_string(),
+                    true,
+                ),
+                ConfirmModal::ResetStats => (
+                    pick(
+                        lang,
+                        "Langzeitstatistik zurücksetzen?",
+                        "Reset lifetime statistics?",
+                    )
+                    .to_string(),
+                    pick(
+                        lang,
+                        "Alle kumulierten Zähler seit Installation (eingesparter Platz, Verarbeitungszeit und Ergebnisverteilung) werden auf 0 gesetzt. Der Verlauf bleibt vollständig erhalten.",
+                        "All cumulative counters since installation (space saved, encode time, and outcome breakdown) will be reset to 0. Your history list remains intact.",
+                    )
+                    .to_string(),
+                    pick(lang, "Statistik zurücksetzen", "Reset Stats").to_string(),
                     true,
                 ),
                 ConfirmModal::ClearSkipList => (

@@ -904,37 +904,28 @@ impl<'a, M> canvas::Program<M> for SavingsChartProgram<'a> {
                 }
             }
             SavingsChartMode::OutcomeSplit => {
-                let mut replaced = 0_u64;
-                let mut dry_run = 0_u64;
-                let mut skipped = self
-                    .summary
-                    .map(|s| s.skipped_count.max(0) as u64)
-                    .unwrap_or(0);
-                let mut failed = self
-                    .summary
-                    .map(|s| s.failed_count.max(0) as u64)
-                    .unwrap_or(0);
-
-                for h in self.history {
-                    match h.status {
-                        HistoryStatus::Replaced => replaced += 1,
-                        HistoryStatus::DryRunSaved => dry_run += 1,
-                        HistoryStatus::Skipped if self.summary.is_none() => skipped += 1,
-                        HistoryStatus::Failed if self.summary.is_none() => failed += 1,
-                        _ => {}
-                    }
-                }
-                if let Some(sum) = self.summary {
-                    let sum_completed = sum.completed_count.max(0) as u64;
-                    if replaced + dry_run < sum_completed {
-                        let diff = sum_completed - (replaced + dry_run);
-                        if sum.dry_run {
-                            dry_run += diff;
-                        } else {
-                            replaced += diff;
+                let (replaced, dry_run, skipped, failed) = if let Some(sum) = self.summary {
+                    (
+                        sum.lifetime_replaced_count.max(0) as u64,
+                        sum.lifetime_dry_run_count.max(0) as u64,
+                        sum.lifetime_skipped_count.max(0) as u64,
+                        sum.lifetime_failed_count.max(0) as u64,
+                    )
+                } else {
+                    let mut r = 0_u64;
+                    let mut d = 0_u64;
+                    let mut s = 0_u64;
+                    let mut f = 0_u64;
+                    for h in self.history {
+                        match h.status {
+                            HistoryStatus::Replaced => r += 1,
+                            HistoryStatus::DryRunSaved => d += 1,
+                            HistoryStatus::Skipped => s += 1,
+                            HistoryStatus::Failed => f += 1,
                         }
                     }
-                }
+                    (r, d, s, f)
+                };
 
                 let total = replaced + dry_run + skipped + failed;
                 let pad_x = 14.0_f32;

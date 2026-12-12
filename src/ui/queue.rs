@@ -110,6 +110,8 @@ pub enum QueueMsg {
     PageSizeChanged(usize),
     ToggleSelectAll(Vec<String>),
     ToggleSelectRow(String, Vec<String>),
+    MoveSelectedToFront(Vec<String>),
+    MoveSelectedToBack(Vec<String>),
     RetrySelected(Vec<String>),
     RemoveSelected(Vec<String>),
     RequestClearQueue(usize),
@@ -565,6 +567,15 @@ pub fn view<'a>(
         .map(|j| j.id.clone())
         .collect();
 
+    let movable_selected_ids: Vec<String> = jobs
+        .iter()
+        .filter(|j| {
+            state.selected_ids.contains(&j.id)
+                && matches!(j.status, QueueStatus::Pending | QueueStatus::Paused)
+        })
+        .map(|j| j.id.clone())
+        .collect();
+
     let retryable_selected_ids: Vec<String> = jobs
         .iter()
         .filter(|j| {
@@ -622,6 +633,57 @@ pub fn view<'a>(
     ]
     .spacing(8)
     .align_y(Alignment::Center);
+
+    if !movable_selected_ids.is_empty() {
+        let n = movable_selected_ids.len();
+        toolbar = toolbar
+            .push(tooltip_wrap(
+                button(
+                    row![
+                        render_icon(Icon::ArrowUpToLine, 13.0, tokens.text),
+                        text(match lang {
+                            AppLanguage::De => format!("Nach vorne ({n})"),
+                            AppLanguage::En => format!("Move to Front ({n})"),
+                        })
+                        .size(12),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 10])
+                .style(secondary_button_style(tokens))
+                .on_press(QueueMsg::MoveSelectedToFront(movable_selected_ids.clone())),
+                pick(
+                    lang,
+                    "Ausgewählte Videos ganz an den Anfang der Warteschlange verschieben",
+                    "Move selected videos to the front of the queue",
+                ),
+                tokens,
+            ))
+            .push(tooltip_wrap(
+                button(
+                    row![
+                        render_icon(Icon::ArrowDownToLine, 13.0, tokens.text),
+                        text(match lang {
+                            AppLanguage::De => format!("Nach hinten ({n})"),
+                            AppLanguage::En => format!("Move to Back ({n})"),
+                        })
+                        .size(12),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 10])
+                .style(secondary_button_style(tokens))
+                .on_press(QueueMsg::MoveSelectedToBack(movable_selected_ids)),
+                pick(
+                    lang,
+                    "Ausgewählte Videos ganz ans Ende der Warteschlange verschieben",
+                    "Move selected videos to the back of the queue",
+                ),
+                tokens,
+            ));
+    }
 
     if !retryable_selected_ids.is_empty() {
         let n = retryable_selected_ids.len();

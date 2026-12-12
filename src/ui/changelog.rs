@@ -43,6 +43,44 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.2.2",
+        date: "2026-12-12",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Warteschlange an Anfang/Ende verschieben, Verlauf & Statistik getrennt zurücksetzen, klarere Dashboard-Labels und robusteres History-Update.",
+            "Move selected queue jobs to front/back, separate history clearing from lifetime stats reset, clearer dashboard worker labels, and normalized history updates.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Added,
+                items: &[
+                    LocalizedText::new(
+                        "Warteschlange: Einzelne oder mehrere ausgewählte Videos lassen sich per „Nach vorne“ / „Nach hinten“ direkt an den Anfang oder ans Ende der Jobreihenfolge verschieben.",
+                        "Queue: Single or multiple selected videos can now be moved directly to the front or back of the processing order via 'Move to Front' / 'Move to Back'.",
+                    ),
+                    LocalizedText::new(
+                        "Verlauf & Statistik getrennt: „Verlauf leeren“ behält den gesamten eingesparten Platz seit Installation bei; „Statistik zurücksetzen“ setzt nur die Langzeitzähler zurück.",
+                        "History & stats separated: 'Clear History' preserves total space saved since installation; 'Reset Stats' resets cumulative counters without deleting history entries.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[LocalizedText::new(
+                    "Aktive Dashboard-Worker zeigen jetzt kurze, klar benannte Angaben (z. B. „Video: 1080p“, „Stufe: CQ 37“, „Ziel: VMAF 95,5“, „Job: 42 %“) mit erklärenden Tooltips.",
+                    "Active dashboard workers now show concise, self-explanatory labels (e.g. 'Video: 1080p', 'Level: CQ 37', 'Target: VMAF 95.5', 'Job: 42%') with helpful tooltips.",
+                )],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[LocalizedText::new(
+                    "Fehlgeschlagene Verlaufseinträge werden beim erfolgreichen Neuversuch auch bei abweichender Pfad-Schreibweise automatisch aktualisiert; Alt-Fälle werden beim Start bereinigt.",
+                    "Failed history entries are now reliably updated on successful retry even across path casing/separator variants, and stale entries are reconciled on startup.",
+                )],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.2.1",
         date: "2026-12-12",
         is_preview: false,

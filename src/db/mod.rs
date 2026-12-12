@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -13,7 +13,45 @@ use crate::models::{
 };
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
-const CURRENT_SCHEMA_VERSION: i64 = 1;
+const CURRENT_SCHEMA_VERSION: i64 = 2;
+
+/// Normalisiert Dateipfade für einen robusten Abgleich (Groß-/Kleinschreibung, Slashes, `\\?\`-Präfix).
+pub(crate) fn normalize_path_key(path: &str) -> String {
+    let trimmed = path.trim().replace('/', "\\");
+    let without_verbatim = if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        trimmed
+    };
+
+    let is_unc = without_verbatim.starts_with(r"\\");
+    let body = if is_unc {
+        &without_verbatim[2..]
+    } else {
+        without_verbatim.as_str()
+    };
+
+    let mut collapsed = String::with_capacity(without_verbatim.len());
+    if is_unc {
+        collapsed.push_str(r"\\");
+    }
+    let mut prev_slash = false;
+    for ch in body.chars() {
+        if ch == '\\' {
+            if !prev_slash {
+                collapsed.push('\\');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
+        }
+    }
+
+    collapsed.to_lowercase()
+}
 
 /// Thread-sichere SQLite-Verwaltung für Warteschlange, Verlauf, Merkliste und Einstellungen.
 pub struct Database {
@@ -71,10 +109,31 @@ impl Database {
         let conn = self.lock()?;
         conn.execute_batch(SCHEMA_SQL)?;
 
+        let existing_cols: HashSet<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(app_stats)")?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<Result<HashSet<String>, _>>()?;
+            rows
+        };
+
+        if !existing_cols.contains("total_dry_run_saved") {
+            conn.execute(
+                "ALTER TABLE app_stats ADD COLUMN total_dry_run_saved INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+        if !existing_cols.contains("total_old_bytes") {
+            conn.execute(
+                "ALTER TABLE app_stats ADD COLUMN total_old_bytes INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+        }
+
         let now = Utc::now().to_rfc3339();
         conn.execute(
-            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
-            params![CURRENT_SCHEMA_VERSION, &now],
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
+            params![&now],
         )?;
 
         let default_json = serde_json::to_string(&AppSettings::default())?;
@@ -87,6 +146,41 @@ impl Database {
             "INSERT OR IGNORE INTO app_stats (id, updated_at) VALUES (1, ?1)",
             params![&now],
         )?;
+
+        let has_v2: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+                params![CURRENT_SCHEMA_VERSION],
+                |row| row.get(0),
+            )?;
+
+        if !has_v2 {
+            let (hist_dry_run, hist_old_bytes): (i64, i64) = conn
+                .query_row(
+                    "SELECT
+                        COALESCE(SUM(CASE WHEN status = 'dryRunSaved' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN status IN ('replaced', 'dryRunSaved') THEN MAX(0, old_size_bytes) ELSE 0 END), 0)
+                     FROM job_history",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?
+                .unwrap_or((0, 0));
+
+            conn.execute(
+                "UPDATE app_stats SET
+                    total_dry_run_saved = CASE WHEN total_dry_run_saved = 0 THEN ?1 ELSE total_dry_run_saved END,
+                    total_old_bytes = CASE WHEN total_old_bytes = 0 THEN ?2 ELSE total_old_bytes END,
+                    updated_at = ?3
+                 WHERE id = 1",
+                params![hist_dry_run, hist_old_bytes, &now],
+            )?;
+
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![CURRENT_SCHEMA_VERSION, &now],
+            )?;
+        }
 
         Ok(())
     }
@@ -159,14 +253,34 @@ impl Database {
             .optional()?
             .unwrap_or((0, 0, 0));
 
-        let (total_saved_bytes, total_encode_secs): (i64, f64) = conn
+        let (
+            total_saved_bytes,
+            total_old_bytes,
+            total_encode_secs,
+            lifetime_replaced_count,
+            lifetime_dry_run_count,
+            lifetime_skipped_count,
+            lifetime_failed_count,
+        ): (i64, i64, f64, i64, i64, i64, i64) = conn
             .query_row(
-                "SELECT total_saved_bytes, total_encode_secs FROM app_stats WHERE id = 1",
+                "SELECT total_saved_bytes, total_old_bytes, total_encode_secs,
+                        total_replaced, total_dry_run_saved, total_skipped, total_failed
+                 FROM app_stats WHERE id = 1",
                 [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
             )
             .optional()?
-            .unwrap_or((0, 0.0));
+            .unwrap_or((0, 0, 0.0, 0, 0, 0, 0));
 
         Ok(DashboardSummary {
             pending_count,
@@ -177,6 +291,11 @@ impl Database {
             total_saved_bytes,
             total_encode_secs,
             dry_run: settings.dry_run,
+            total_old_bytes,
+            lifetime_replaced_count,
+            lifetime_dry_run_count,
+            lifetime_skipped_count,
+            lifetime_failed_count,
         })
     }
 
@@ -700,28 +819,42 @@ impl Database {
         tx: &rusqlite::Transaction<'_>,
         entry: &JobHistoryEntry,
     ) -> Result<(), AppError> {
+        let target_key = normalize_path_key(&entry.source_path);
         let failed_ids: Vec<String> = {
             let mut stmt = tx.prepare(
-                "SELECT id FROM job_history
-                 WHERE source_path = ?1 AND status = 'failed'
+                "SELECT id, source_path FROM job_history
+                 WHERE status = 'failed'
                  ORDER BY finished_at DESC, id DESC",
             )?;
             let rows = stmt
-                .query_map(params![entry.source_path], |row| row.get(0))?
-                .collect::<Result<Vec<String>, _>>()?;
-            rows
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<(String, String)>, _>>()?;
+            rows.into_iter()
+                .filter(|(_, src)| normalize_path_key(src) == target_key)
+                .map(|(id, _)| id)
+                .collect()
         };
 
         let replaced_inc = i64::from(entry.status == HistoryStatus::Replaced);
+        let dry_run_inc = i64::from(entry.status == HistoryStatus::DryRunSaved);
         let skipped_inc = i64::from(entry.status == HistoryStatus::Skipped);
         let failed_inc = i64::from(entry.status == HistoryStatus::Failed);
         let saved_inc = entry.savings_bytes.max(0);
+        let old_bytes_inc = if matches!(
+            entry.status,
+            HistoryStatus::Replaced | HistoryStatus::DryRunSaved
+        ) {
+            entry.old_size_bytes.max(0)
+        } else {
+            0
+        };
         let now = Utc::now().to_rfc3339();
 
         let (processed_delta, failed_delta) = if let Some(latest_failed_id) = failed_ids.first() {
             tx.execute(
                 "UPDATE job_history
-                 SET output_path = ?2,
+                 SET source_path = ?16,
+                     output_path = ?2,
                      file_name = ?3,
                      old_size_bytes = ?4,
                      new_size_bytes = ?5,
@@ -752,15 +885,12 @@ impl Database {
                     entry.status.as_str(),
                     entry.error_log,
                     entry.finished_at,
+                    entry.source_path,
                 ],
             )?;
 
-            if failed_ids.len() > 1 {
-                tx.execute(
-                    "DELETE FROM job_history
-                     WHERE source_path = ?1 AND status = 'failed' AND id != ?2",
-                    params![entry.source_path, latest_failed_id],
-                )?;
+            for extra_id in failed_ids.iter().skip(1) {
+                tx.execute("DELETE FROM job_history WHERE id = ?1", params![extra_id])?;
             }
 
             let resolved_failed = failed_ids.len() as i64;
@@ -805,18 +935,22 @@ impl Database {
             "UPDATE app_stats SET
                 total_processed = MAX(0, total_processed + ?1),
                 total_replaced = total_replaced + ?2,
-                total_skipped = total_skipped + ?3,
-                total_failed = MAX(0, total_failed + ?4),
-                total_saved_bytes = total_saved_bytes + ?5,
-                total_encode_secs = total_encode_secs + ?6,
-                updated_at = ?7
+                total_dry_run_saved = total_dry_run_saved + ?3,
+                total_skipped = total_skipped + ?4,
+                total_failed = MAX(0, total_failed + ?5),
+                total_saved_bytes = total_saved_bytes + ?6,
+                total_old_bytes = total_old_bytes + ?7,
+                total_encode_secs = total_encode_secs + ?8,
+                updated_at = ?9
              WHERE id = 1",
             params![
                 processed_delta,
                 replaced_inc,
+                dry_run_inc,
                 skipped_inc,
                 failed_delta,
                 saved_inc,
+                old_bytes_inc,
                 entry.duration_secs.max(0.0),
                 now,
             ],
@@ -947,6 +1081,79 @@ impl Database {
 
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Verschiebt mehrere ausgewählte `pending`/`paused`-Jobs gemeinsam ganz an den Anfang
+    /// (`to_front = true`) oder ganz ans Ende (`to_front = false`) der Warteschlange.
+    pub fn move_queue_jobs_to_edge(
+        &self,
+        job_ids: &[String],
+        to_front: bool,
+    ) -> Result<usize, AppError> {
+        if job_ids.is_empty() {
+            return Ok(0);
+        }
+        let target_ids: HashSet<&str> = job_ids.iter().map(String::as_str).collect();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let items: Vec<(String, i32)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, priority
+                 FROM queue_jobs
+                 WHERE status IN ('pending', 'paused')
+                 ORDER BY priority DESC, sort_order ASC, created_at ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+
+        let mut selected: Vec<(String, i32)> = Vec::new();
+        let mut unselected: Vec<(String, i32)> = Vec::new();
+        for item in items {
+            if target_ids.contains(item.0.as_str()) {
+                selected.push(item);
+            } else {
+                unselected.push(item);
+            }
+        }
+
+        if selected.is_empty() || unselected.is_empty() {
+            return Ok(0);
+        }
+
+        let moved_count = selected.len();
+        let now = Utc::now().to_rfc3339();
+        let mut ordered: Vec<(String, i32)> = Vec::with_capacity(moved_count + unselected.len());
+
+        if to_front {
+            let max_unselected_prio = unselected.iter().map(|(_, p)| *p).max().unwrap_or(0);
+            for (id, prio) in selected {
+                ordered.push((id, prio.max(max_unselected_prio)));
+            }
+            ordered.extend(unselected);
+        } else {
+            let min_unselected_prio = unselected.iter().map(|(_, p)| *p).min().unwrap_or(0);
+            ordered.extend(unselected);
+            for (id, prio) in selected {
+                ordered.push((id, prio.min(min_unselected_prio)));
+            }
+        }
+
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE queue_jobs SET priority = ?2, sort_order = ?3, updated_at = ?4 WHERE id = ?1",
+            )?;
+            for (idx, (id, prio)) in ordered.into_iter().enumerate() {
+                let order = (idx + 1) as i64;
+                stmt.execute(params![id, prio, order, &now])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok(moved_count)
     }
 
     /// Entfernt abgeschlossene, übersprungene und fehlgeschlagene sowie verwaiste Geister-Jobs aus
@@ -1256,23 +1463,26 @@ impl Database {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
 
-        let entries: Vec<(String, String, i64)> = {
+        let all_rows: Vec<(String, String, i64, String)> = {
             let mut stmt = tx.prepare(
-                "SELECT h.source_path, h.file_name, h.old_size_bytes
-                 FROM job_history h
-                 WHERE h.status = 'failed'
-                   AND NOT EXISTS (
-                     SELECT 1 FROM job_history newer
-                     WHERE newer.source_path = h.source_path
-                       AND (newer.finished_at > h.finished_at
-                            OR (newer.finished_at = h.finished_at AND newer.id > h.id))
-                   )",
+                "SELECT source_path, file_name, old_size_bytes, status
+                 FROM job_history
+                 ORDER BY finished_at DESC, id DESC",
             )?;
             let rows = stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
             rows
         };
+
+        let mut seen_paths = HashSet::new();
+        let mut entries: Vec<(String, String, i64)> = Vec::new();
+        for (source_path, file_name, old_size_bytes, status) in all_rows {
+            let key = normalize_path_key(&source_path);
+            if seen_paths.insert(key) && status == "failed" {
+                entries.push((source_path, file_name, old_size_bytes));
+            }
+        }
 
         let now = Utc::now().to_rfc3339();
         let mut count = 0usize;
@@ -1295,26 +1505,107 @@ impl Database {
         Ok(count)
     }
 
-    /// Leert den gesamten Verlauf und setzt die kumulierten Statistik-Zähler zurück.
-    pub fn clear_history(&self) -> Result<usize, AppError> {
+    /// Bereinigt veraltete `failed`-Einträge im Verlauf, wenn für denselben normalisierten
+    /// Quellpfad bereits ein späterer erfolgreicher Eintrag (`replaced`/`dryRunSaved`) vorliegt.
+    pub fn reconcile_resolved_failed_history(&self) -> Result<usize, AppError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
-        let deleted = tx.execute("DELETE FROM job_history", [])?;
+
+        let rows: Vec<(String, String, String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, source_path, status, finished_at
+                 FROM job_history",
+            )?;
+            let mapped = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            mapped
+        };
+
+        let mut latest_success_by_key: HashMap<String, String> = HashMap::new();
+        for (_, source_path, status, finished_at) in &rows {
+            if matches!(status.as_str(), "replaced" | "dryRunSaved") {
+                let key = normalize_path_key(source_path);
+                match latest_success_by_key.get_mut(&key) {
+                    Some(existing) if *existing < *finished_at => {
+                        *existing = finished_at.clone();
+                    }
+                    None => {
+                        latest_success_by_key.insert(key, finished_at.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let stale_failed_ids: Vec<String> = rows
+            .into_iter()
+            .filter_map(|(id, source_path, status, finished_at)| {
+                if status != "failed" {
+                    return None;
+                }
+                let key = normalize_path_key(&source_path);
+                latest_success_by_key
+                    .get(&key)
+                    .filter(|succ_ts| *succ_ts >= &finished_at)
+                    .map(|_| id)
+            })
+            .collect();
+
+        if stale_failed_ids.is_empty() {
+            return Ok(0);
+        }
+
+        {
+            let mut del_stmt = tx.prepare("DELETE FROM job_history WHERE id = ?1")?;
+            for id in &stale_failed_ids {
+                del_stmt.execute(params![id])?;
+            }
+        }
+
+        let removed = stale_failed_ids.len() as i64;
         let now = Utc::now().to_rfc3339();
         tx.execute(
             "UPDATE app_stats SET
+                total_processed = MAX(0, total_processed - ?1),
+                total_failed = MAX(0, total_failed - ?1),
+                updated_at = ?2
+             WHERE id = 1",
+            params![removed, now],
+        )?;
+
+        tx.commit()?;
+        Ok(stale_failed_ids.len())
+    }
+
+    /// Leert ausschließlich die Verlaufstabelle (`job_history`).
+    /// Die kumulierten Lebenszeit-Statistiken in `app_stats` bleiben bewusst erhalten.
+    pub fn clear_history(&self) -> Result<usize, AppError> {
+        let conn = self.lock()?;
+        let deleted = conn.execute("DELETE FROM job_history", [])?;
+        Ok(deleted)
+    }
+
+    /// Setzt ausschließlich die kumulierten Lebenszeit-Statistiken (`app_stats`) zurück.
+    /// Der Verlauf (`job_history`) bleibt davon unberührt.
+    pub fn reset_stats(&self) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE app_stats SET
                 total_processed = 0,
                 total_replaced = 0,
+                total_dry_run_saved = 0,
                 total_skipped = 0,
                 total_failed = 0,
                 total_saved_bytes = 0,
+                total_old_bytes = 0,
                 total_encode_secs = 0.0,
                 updated_at = ?1
              WHERE id = 1",
             params![now],
         )?;
-        tx.commit()?;
-        Ok(deleted)
+        Ok(())
     }
 }
 
@@ -1770,7 +2061,41 @@ mod tests {
 
         assert_eq!(db.clear_history().expect("Clear-History"), 1);
         assert!(db.list_history(50).unwrap().is_empty());
-        assert_eq!(db.get_dashboard_summary().unwrap().total_saved_bytes, 0);
+
+        // Verlauf leeren lässt die Langzeitstatistik unberührt
+        let summary_after_clear = db.get_dashboard_summary().unwrap();
+        assert_eq!(summary_after_clear.total_saved_bytes, 1_200_000);
+        assert_eq!(summary_after_clear.total_old_bytes, 2_000_000);
+        assert_eq!(summary_after_clear.lifetime_dry_run_count, 1);
+
+        // Statistik zurücksetzen lässt den Verlauf unberührt
+        db.record_job_history(&JobHistoryEntry {
+            id: "h2".to_string(),
+            source_path: r"\\NAS\Filme\2.mkv".to_string(),
+            output_path: Some(r"\\NAS\Filme\2.av1.mkv".to_string()),
+            file_name: "2.mkv".to_string(),
+            old_size_bytes: 3_000_000,
+            new_size_bytes: Some(1_000_000),
+            savings_bytes: 2_000_000,
+            savings_pct: Some(66.7),
+            determined_cq: Some(29),
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: Some(96.0),
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 30.0,
+            status: HistoryStatus::Replaced,
+            error_log: None,
+            finished_at: Utc::now().to_rfc3339(),
+        })
+        .unwrap();
+
+        db.reset_stats().expect("Reset-Stats");
+        assert_eq!(db.list_history(50).unwrap().len(), 1);
+        let summary_after_reset = db.get_dashboard_summary().unwrap();
+        assert_eq!(summary_after_reset.total_saved_bytes, 0);
+        assert_eq!(summary_after_reset.total_old_bytes, 0);
+        assert_eq!(summary_after_reset.lifetime_replaced_count, 0);
+        assert_eq!(summary_after_reset.lifetime_dry_run_count, 0);
     }
 
     #[test]
@@ -2128,5 +2453,142 @@ mod tests {
             .unwrap();
         assert_eq!(processed, 1);
         assert_eq!(failed, 1);
+    }
+
+    #[test]
+    fn move_queue_jobs_to_front_and_back_preserves_order_and_handles_priority() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        let mut j1 = make_test_job("j1", r"\\NAS\Filme\1.mkv", QueueStatus::Pending);
+        j1.priority = 10; // bereits priorisiert
+        let j2 = make_test_job("j2", r"\\NAS\Filme\2.mkv", QueueStatus::Pending);
+        let j3 = make_test_job("j3", r"\\NAS\Filme\3.mkv", QueueStatus::Pending);
+        let j4 = make_test_job("j4", r"\\NAS\Filme\4.mkv", QueueStatus::Paused);
+        let j5 = make_test_job("j5", r"\\NAS\Filme\5.mkv", QueueStatus::Encoding);
+
+        db.enqueue_job(&j1).unwrap();
+        db.enqueue_job(&j2).unwrap();
+        db.enqueue_job(&j3).unwrap();
+        db.enqueue_job(&j4).unwrap();
+        db.enqueue_job(&j5).unwrap();
+
+        // j3 und j4 ganz nach vorne verschieben (müssen sogar vor priorisiertem j1 stehen)
+        let moved_front = db
+            .move_queue_jobs_to_edge(&["j3".to_string(), "j4".to_string()], true)
+            .unwrap();
+        assert_eq!(moved_front, 2);
+
+        let ordered_front: Vec<String> = db
+            .list_queue_jobs()
+            .unwrap()
+            .into_iter()
+            .filter(|j| j.status != QueueStatus::Encoding)
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(ordered_front, vec!["j3", "j4", "j1", "j2"]);
+
+        // j1 und j3 ganz nach hinten verschieben
+        let moved_back = db
+            .move_queue_jobs_to_edge(&["j1".to_string(), "j3".to_string()], false)
+            .unwrap();
+        assert_eq!(moved_back, 2);
+
+        let ordered_back: Vec<String> = db
+            .list_queue_jobs()
+            .unwrap()
+            .into_iter()
+            .filter(|j| j.status != QueueStatus::Encoding)
+            .map(|j| j.id)
+            .collect();
+        assert_eq!(ordered_back, vec!["j4", "j2", "j3", "j1"]);
+    }
+
+    #[test]
+    fn record_job_history_updates_failed_entry_across_path_variants() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        db.record_job_history(&JobHistoryEntry {
+            id: "h-fail-variant".to_string(),
+            source_path: r"\\?\d:\Videos\Clip.MKV".to_string(),
+            output_path: None,
+            file_name: "Clip.MKV".to_string(),
+            old_size_bytes: 10_000_000,
+            new_size_bytes: None,
+            savings_bytes: 0,
+            savings_pct: None,
+            determined_cq: None,
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: None,
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 2.0,
+            status: HistoryStatus::Failed,
+            error_log: Some("Old error".to_string()),
+            finished_at: "2026-12-10T20:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        db.record_job_history(&JobHistoryEntry {
+            id: "h-ok-variant".to_string(),
+            source_path: "D:/videos/clip.mkv".to_string(),
+            output_path: Some(r"D:\videos\clip.mkv".to_string()),
+            file_name: "clip.mkv".to_string(),
+            old_size_bytes: 10_000_000,
+            new_size_bytes: Some(4_500_000),
+            savings_bytes: 5_500_000,
+            savings_pct: Some(55.0),
+            determined_cq: Some(29),
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: Some(95.9),
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 20.0,
+            status: HistoryStatus::Replaced,
+            error_log: None,
+            finished_at: "2026-12-10T20:10:00Z".to_string(),
+        })
+        .unwrap();
+
+        let history = db.list_history(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, HistoryStatus::Replaced);
+        assert_eq!(history[0].source_path, "D:/videos/clip.mkv");
+        assert_eq!(history[0].error_log, None);
+        let summary = db.get_dashboard_summary().unwrap();
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.lifetime_failed_count, 0);
+        assert_eq!(summary.lifetime_replaced_count, 1);
+    }
+
+    #[test]
+    fn reconcile_resolved_failed_history_removes_stale_failed_rows() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        {
+            let conn = db.lock().unwrap();
+            conn.execute(
+                "INSERT INTO job_history (id, source_path, file_name, old_size_bytes, savings_bytes, duration_secs, status, error_log, finished_at)
+                 VALUES ('old-fail', 'Z:\\Filme\\Test.mkv', 'Test.mkv', 1000, 0, 1.0, 'failed', 'err', '2026-12-10T10:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO job_history (id, source_path, output_path, file_name, old_size_bytes, new_size_bytes, savings_bytes, savings_pct, duration_secs, status, finished_at)
+                 VALUES ('new-ok', 'z:/filme/test.mkv', 'z:/filme/test.mkv', 'Test.mkv', 1000, 500, 500, 50.0, 5.0, 'replaced', '2026-12-10T11:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE app_stats SET total_processed = 2, total_replaced = 1, total_failed = 1 WHERE id = 1",
+                [],
+            )
+            .unwrap();
+        }
+
+        let cleaned = db.reconcile_resolved_failed_history().unwrap();
+        assert_eq!(cleaned, 1);
+        let history = db.list_history(10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].id, "new-ok");
+
+        let summary = db.get_dashboard_summary().unwrap();
+        assert_eq!(summary.failed_count, 0);
+        assert_eq!(summary.lifetime_failed_count, 0);
+        assert_eq!(summary.lifetime_replaced_count, 1);
     }
 }

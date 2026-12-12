@@ -94,7 +94,11 @@ pub fn view<'a>(
             acc
         }
     });
-    let overall_savings_pct = if old_bytes_sum > 0 {
+    let overall_savings_pct = if let Some(sum) = summary
+        && sum.total_old_bytes > 0
+    {
+        (sum.total_saved_bytes.max(0) as f64 / sum.total_old_bytes as f64) * 100.0
+    } else if old_bytes_sum > 0 {
         (saved_bytes_sum as f64 / old_bytes_sum as f64) * 100.0
     } else {
         0.0
@@ -402,15 +406,21 @@ pub fn view<'a>(
     );
 
     let saved_pct_str = format_decimal(overall_savings_pct, 1, lang);
+    let lifetime_skipped = summary.map(|s| s.lifetime_skipped_count).unwrap_or(skipped);
+    let lifetime_failed = summary.map(|s| s.lifetime_failed_count).unwrap_or(failed);
     let saved_card = metric_card(
-        pick(lang, "Eingesparter Speicherplatz", "Disk Space Saved"),
+        pick(lang, "Eingesparter Platz (gesamt)", "Total Space Saved"),
         format_gb_precise(summary.map(|s| s.total_saved_bytes).unwrap_or(0), lang),
         match lang {
             AppLanguage::De => {
-                format!("Ersparnis: {saved_pct_str} % · Übersprungen: {skipped} · Fehler: {failed}")
+                format!(
+                    "Ersparnis: {saved_pct_str} % · Übersprungen: {lifetime_skipped} · Fehler: {lifetime_failed}"
+                )
             }
             AppLanguage::En => {
-                format!("Saved: {saved_pct_str}% · Skipped: {skipped} · Failed: {failed}")
+                format!(
+                    "Saved: {saved_pct_str}% · Skipped: {lifetime_skipped} · Failed: {lifetime_failed}"
+                )
             }
         },
         tokens,
@@ -803,42 +813,87 @@ fn worker_row<'a>(
     .width(Length::Fill);
 
     if let Some(loc) = w.staging_location {
-        let (lbl, tone) = match loc {
-            StagingLocation::Ram => ("RAM", Tone::Accent),
-            StagingLocation::Ssd => ("SSD", Tone::Warn),
+        let (lbl, tone, tip) = match loc {
+            StagingLocation::Ram => (
+                "RAM",
+                Tone::Accent,
+                pick(
+                    lang,
+                    "Temporäre Arbeitskopie auf der RAM-Disk (schnell)",
+                    "Temporary working copy on RAM disk (fast)",
+                ),
+            ),
+            StagingLocation::Ssd => (
+                "SSD",
+                Tone::Warn,
+                pick(
+                    lang,
+                    "Temporäre Arbeitskopie auf der SSD",
+                    "Temporary working copy on SSD",
+                ),
+            ),
         };
-        left_info = left_info.push(badge(lbl, tone, tokens));
+        left_info = left_info.push(tooltip_wrap(badge(lbl, tone, tokens), tip, tokens));
     }
 
+    let res_str = format!("Video: {}", format_resolution(w.width, w.height));
     let cq_str = w
         .determined_cq
-        .map(|c| format!("CQ: {c}"))
-        .unwrap_or_else(|| "CQ: —".to_string());
+        .map(|c| format!("{}: CQ {c}", pick(lang, "Stufe", "Level")))
+        .unwrap_or_else(|| format!("{}: —", pick(lang, "Stufe", "Level")));
     let metric_str = format!(
-        "{} {}",
+        "{}: {} {}",
+        pick(lang, "Ziel", "Target"),
         w.quality_metric,
         format_decimal(w.quality_target, 1, lang)
     );
     let total_str = format!(
-        "{}: {:.0}{}",
-        pick(lang, "Gesamt", "Total"),
+        "Job: {:.0}{}",
         total_pct,
         pick(lang, " %", "%")
     );
 
     let right_info = row![
-        text(format_resolution(w.width, w.height))
-            .size(11)
-            .font(MONO_FONT)
-            .color(tokens.text_muted),
-        text(cq_str).size(11).font(MONO_FONT).color(tokens.text_muted),
-        text(metric_str)
-            .size(11)
-            .font(MONO_FONT)
-            .color(tokens.text_muted),
-        badge(total_str, Tone::Neutral, tokens),
+        tooltip_wrap(
+            text(res_str)
+                .size(11)
+                .font(MONO_FONT)
+                .color(tokens.text_muted),
+            pick(lang, "Auflösung des Videos", "Video resolution"),
+            tokens,
+        ),
+        tooltip_wrap(
+            text(cq_str).size(11).font(MONO_FONT).color(tokens.text_muted),
+            pick(
+                lang,
+                "Qualitätsstufe (CQ) – kleiner = schärfer, größer = kleinere Datei",
+                "Quality level (CQ) – lower = sharper, higher = smaller file",
+            ),
+            tokens,
+        ),
+        tooltip_wrap(
+            text(metric_str)
+                .size(11)
+                .font(MONO_FONT)
+                .color(tokens.text_muted),
+            pick(
+                lang,
+                "Ziel-Bildqualität aus den Einstellungen",
+                "Target visual quality from Settings",
+            ),
+            tokens,
+        ),
+        tooltip_wrap(
+            badge(total_str, Tone::Neutral, tokens),
+            pick(
+                lang,
+                "Gesamtfortschritt dieses Videos über alle 5 Schritte",
+                "Overall progress of this video across all 5 steps",
+            ),
+            tokens,
+        ),
     ]
-    .spacing(12)
+    .spacing(10)
     .align_y(Alignment::Center);
 
     let top_row = row![left_info, right_info]

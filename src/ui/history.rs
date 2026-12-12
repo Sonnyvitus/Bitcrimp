@@ -3,7 +3,9 @@ use iced::widget::{
 };
 use iced::{Alignment, Element, Length};
 
-use crate::models::{AppLanguage, HistoryStatus, JobHistoryEntry, SkipListEntry};
+use crate::models::{
+    AppLanguage, DashboardSummary, HistoryStatus, JobHistoryEntry, SkipListEntry,
+};
 use crate::ui::i18n::{
     format_decimal, format_duration_f64_hms, format_gb_precise, format_history_short_reason,
     format_history_status, format_mb, format_predicted_savings, format_skip_reason,
@@ -76,6 +78,7 @@ pub enum HistoryMsg {
     PageSizeChanged(usize),
     RetryFailedHistory,
     RequestClearHistory,
+    RequestResetStats,
     RequestClearSkipList,
     RevealPath(String),
     RetryHistoryEntry(String),
@@ -130,6 +133,7 @@ pub fn view<'a>(
     state: &'a HistoryViewState,
     history: &'a [JobHistoryEntry],
     skip_list: &'a [SkipListEntry],
+    summary: Option<&'a DashboardSummary>,
     lang: AppLanguage,
     tokens: PaletteTokens,
 ) -> Element<'a, HistoryMsg> {
@@ -212,8 +216,18 @@ pub fn view<'a>(
         ));
     }
 
+    let has_lifetime_stats = summary.is_some_and(|s| {
+        s.total_saved_bytes > 0
+            || s.total_old_bytes > 0
+            || s.total_encode_secs > 0.0
+            || s.lifetime_replaced_count > 0
+            || s.lifetime_dry_run_count > 0
+            || s.lifetime_skipped_count > 0
+            || s.lifetime_failed_count > 0
+    });
+
     if state.active_tab == HistoryTab::History && !history.is_empty() {
-        header_actions = header_actions.push(
+        header_actions = header_actions.push(tooltip_wrap(
             button(
                 row![
                     render_icon(Icon::Trash, 13.0, tokens.status_err),
@@ -225,7 +239,35 @@ pub fn view<'a>(
             .padding([5, 10])
             .style(danger_button_style(tokens))
             .on_press(HistoryMsg::RequestClearHistory),
-        );
+            pick(
+                lang,
+                "Nur die Verlaufsliste leeren – gesamte Platzersparnis & Langzeitstatistik bleiben erhalten",
+                "Clear history list only – total space saved & lifetime stats remain intact",
+            ),
+            tokens,
+        ));
+    }
+
+    if state.active_tab == HistoryTab::History && has_lifetime_stats {
+        header_actions = header_actions.push(tooltip_wrap(
+            button(
+                row![
+                    render_icon(Icon::RotateCcw, 13.0, tokens.status_err),
+                    text(pick(lang, "Statistik zurücksetzen", "Reset Stats")).size(12),
+                ]
+                .spacing(5)
+                .align_y(Alignment::Center),
+            )
+            .padding([5, 10])
+            .style(danger_button_style(tokens))
+            .on_press(HistoryMsg::RequestResetStats),
+            pick(
+                lang,
+                "Nur die Langzeitstatistik seit Installation auf 0 zurücksetzen – Verlaufsliste bleibt erhalten",
+                "Reset cumulative lifetime stats since installation to 0 – history list remains intact",
+            ),
+            tokens,
+        ));
     }
 
     if state.active_tab == HistoryTab::SkipList && !skip_list.is_empty() {
@@ -272,6 +314,23 @@ pub fn view<'a>(
     let mut root = Column::new().spacing(14).push(header);
 
     if state.active_tab == HistoryTab::History {
+        let lifetime_saved_bytes = summary.map(|s| s.total_saved_bytes).unwrap_or(saved_bytes_total);
+        let savings_summary_text = if !history.is_empty() && lifetime_saved_bytes != saved_bytes_total {
+            format!(
+                "{}: {} · {}: {}",
+                pick(lang, "Verlauf", "History"),
+                format_gb_precise(saved_bytes_total, lang),
+                pick(lang, "Seit Installation", "Since Install"),
+                format_gb_precise(lifetime_saved_bytes, lang)
+            )
+        } else {
+            format!(
+                "{}: {}",
+                pick(lang, "Gesamt seit Installation", "Total Since Install"),
+                format_gb_precise(lifetime_saved_bytes, lang)
+            )
+        };
+
         root = root.push(
             container(
                 row![
@@ -300,14 +359,10 @@ pub fn view<'a>(
                         .size(12)
                         .color(tokens.status_err),
                     Space::new().width(Length::Fill),
-                    text(format!(
-                        "{}: {}",
-                        pick(lang, "Gesamt gespart", "Total Saved"),
-                        format_gb_precise(saved_bytes_total, lang)
-                    ))
-                    .size(12)
-                    .font(MONO_FONT)
-                    .color(tokens.text),
+                    text(savings_summary_text)
+                        .size(12)
+                        .font(MONO_FONT)
+                        .color(tokens.text),
                 ]
                 .spacing(10)
                 .align_y(Alignment::Center),
