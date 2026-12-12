@@ -4,6 +4,20 @@ Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
 ## [Unreleased]
 
+## [1.2.0] – 2026-12-12
+
+### Hinzugefügt
+- **100 % native Rust-GUI (`iced 0.14` mit `wgpu` + `tiny-skia` Fallback):** Tauri 2, TypeScript, React, Vite und WebView2 wurden vollständig entfernt. Das gesamte Projekt läuft jetzt als schlankes natives Rust-Binary direkt auf dem OS-Grafiktreiber (`DirectX 12`/`Vulkan`) mit 0 % Leerlauf-Redraws.
+- **GPU-beschleunigte Live-Graphen im Dashboard & Ablauf (`src/ui/charts.rs`, `src/ui/dashboard.rs`, `src/ui/pipeline.rs`):**
+  - 2-Minuten-Live-Verlaufsgraph (`TelemetryChart`) mit Umschalter (`FPS` vs. `GPU & CPU %` inkl. VRAM-Linie), Eased-Gradient-Fills und interaktiven Hover-Tooltips.
+  - Ersparnis- & Ergebnis-Chart (`SavingsChart`) für die letzten 24 abgeschlossenen Encodes (mit Ø-Referenzlinie und Hover-Details zu Dateiname, GB-Ersparnis & CQ) sowie Verteilungs-Ansicht.
+  - Kompakte Auslastungs-Gauges (`mini_gauge`) unter jedem Hardware-Sensor und ein Vektor-Flussdiagramm (`pipeline_flow_chart`) unter „Ablauf & Logik“.
+- **Nativer Rust-Auto-Updater & schlanker NSIS-Workflow (`src/updater.rs`, `installer/bitcrimp.nsi`, `.github/workflows/release.yml`):** GitHub-Update-Check (`latest.json` + Releases-API-Fallback), SHA-256-Prüfung, Streaming-Download mit Retry sowie native Ordnerdialoge über `rfd` und automatische Windows-Light/Dark-Theme-Erkennung über `dark-light`.
+
+### Geändert
+- **Projektstruktur in den Repository-Root verschoben (`Cargo.toml`, `build.rs`, `src/`):** Kein `src-tauri/`-Unterordner und kein `node_modules/` mehr nötig; direkte Anbindung der UI an `AppCore` (`src/service.rs`) ohne IPC-/JSON-Serialisierung.
+- **Alle 5 Views, Modals & Workflows vollständig in Rust portiert (`src/ui/*.rs`):** Inklusive Windows-11-Workstation-Palette, gestochen scharfer SVG-Icons, Sortierung, Paginierung, Shift+Klick-Mehrfachauswahl, Drag-&-Drop-Ordnerscan, `LogModal` (mit Clipboard-Copy), `ChangelogModal`, `ConfirmDialog` und DE/EN-Umschaltung.
+
 ## [1.1.4] – 2026-12-12
 
 ### Hinzugefügt
@@ -90,34 +104,6 @@ Erstes öffentliches Release mit Windows-NSIS-Installer (`Bitcrimp_1.0.0_x64-set
 - **`ab-av1` 10-Bit Pixelformat (`media/ab_av1.rs`):** `--pix-format yuv420p10le` statt `--enc pix_fmt=p010le` verwendet, da `ab-av1 0.12.0` `-pix_fmt` über `--enc` blockiert und `yuv420p10le` sauber in `av1_nvenc` einspeist.
 - **Start-Crash ohne Tokio-Kontext (`commands/mod.rs`, `scheduler/engine.rs`):** `start_scheduler` läuft nun als `async`-Tauri-Command, und `SchedulerEngine::start` nutzt außerhalb einer direkten Tokio-Runtime automatisch `tauri::async_runtime::spawn`.
 
-## [Unreleased]
-
-## [1.1.4] – 2026-12-12
-
-### Hinzugefügt
-- **Netzlaufwerk- & Laufwerks-Ausfallschutz (`media/tools.rs`, `models/mod.rs`, `scheduler/engine.rs`, `views/DashboardView.tsx`):** Ist ein Laufwerk oder UNC-Share (z. B. `Z:\` oder `\\NAS\Share`) plötzlich nicht mehr erreichbar, pausiert der Scheduler automatisch mit einem Hinweisbanner im Dashboard (inkl. „Fortsetzen“-Button) statt die Warteschlange mit Hunderten Fehlern abzuarbeiten.
-
-### Behoben
-- **Vollständiger Prozessbaum-Abbruch beim Klick auf „Abbrechen“ (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/idet.rs`, `media/mod.rs`):** Unter Windows beendet Bitcrimp laufende Jobs jetzt per `taskkill /F /T /PID` inklusive aller von `ab-av1.exe` gestarteten `ffmpeg.exe`-Unterprozesse, und auch die Interlace-Prüfung (`idet`) ist direkt abbrechbar – es bleiben keine verwaisten FFmpeg-Worker mehr aktiv.
-- **Größenschutz nach Kodierung als „Übersprungen“ statt „Fehler“ (`error.rs`, `media/safe_replace.rs`, `media/mod.rs`):** Unterschreitet das fertig kodierte Video die konfigurierte Mindestersparnis oder wird größer als das Original (`AppError::InsufficientSavings`), verbucht Bitcrimp den Job nun sauber als „Übersprungen“ inkl. Merkliste statt als roten Fehler.
-
-### Geändert
-- **Kurzbegründung im Verlauf auf einen Blick (`lib/format.ts`, `views/HistoryView.tsx`):** Unter dem Status-Badge bei „Übersprungen“ und bekannten „Fehler“-Fällen zeigt der Verlauf jetzt direkt eine knappe, einzeilige Ursache (z. B. `Wäre größer`, `Unter Minimum (< 12 %)`, `Bereits AV1`, `Datei/Laufwerk nicht gefunden`).
-
-## [1.1.3] – 2026-12-12
-
-### Behoben
-- **Windows-Neustart-/Shutdown-Abbruch nicht mehr als Job-Fehler gewertet (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/ffprobe.rs`, `media/idet.rs`, `scheduler/engine.rs`):** Wird ein laufender Encode- oder Analyse-Prozess beim Herunterfahren bzw. Windows-Update-Neustart vom Betriebssystem beendet (z. B. Exit-Code `1073807364` / `0x40010004`), erkennt Bitcrimp dies jetzt als Unterbrechung (`Cancelled`) und setzt die betroffenen Jobs sauber zurück auf `Wartend` statt sie als fehlgeschlagen zu markieren.
-- **Panic-Crash-Log ergänzt (`src-tauri/src/lib.rs`):** Unerwartete Rust-Panics werden zusätzlich mit UTC-Zeitstempel in `crash.log` neben `bitcrimp.db` protokolliert.
-
-### Geändert
-- **Fehlgeschlagene Jobs direkt in den Verlauf verschoben (`scheduler/engine.rs`, `db/mod.rs`, `views/QueueView.tsx`, `App.tsx`):** Jobs, die mit einem echten Fehler abbrechen, werden nun sofort aus der Warteschlange entfernt und nur noch im Bereich „Verlauf & Statistik“ geführt (inkl. Neustart-Möglichkeit). In der Warteschlange bleiben ausschließlich anstehende und aktuell laufende Jobs; bestehende Alt-Fehler aus der Warteschlange werden beim App-Start automatisch in den Verlauf überführt und dort bereinigt.
-
-## [1.1.2] – 2026-12-11
-
-### Behoben
-- **Auto-Updater unter Windows stabilisiert (`src-tauri/Cargo.toml`, `src/App.tsx`, `src/views/DashboardView.tsx`):** Updater und HTTP-Client nutzen unter Windows jetzt natives Schannel-TLS (`native-tls`) statt `rustls`, wiederholen fehlgeschlagene Downloads automatisch einmalig und zeigen eventuelle Update-Fehler inkl. „Erneut versuchen“ direkt im Dashboard-Banner an.
-
 ## [1.1.1] – 2026-12-11 – Phase 3 (Dynamischer Worker-Scheduler, NVML-Monitoring & Graceful Shutdown)
 
 ### Hinzugefügt
@@ -126,34 +112,6 @@ Erstes öffentliches Release mit Windows-NSIS-Installer (`Bitcrimp_1.0.0_x64-set
 - **Dynamischer Worker-Scheduler (`scheduler/engine.rs`):** Asynchroner Worker-Pool mit `Start`, `Pause`, `Nach aktuellem Job stoppen`, sekündlichen Telemetrie-Events (`bitcrimp://telemetry`) und Durchsatz-/Restzeit-Berechnung.
 - **Abbrechbare Pipeline & Graceful Shutdown (`media/ab_av1.rs`, `media/mod.rs`, `lib.rs`):** Laufender Live-Fortschrittsparser (`fps`, `%`, `ETA`), sofortiges Beenden laufender `ab-av1`/`ffmpeg`-Prozesse bei Abbruch oder App-Exit, Zurücksetzen unterbrochener Jobs auf `pending` und Aufräumen von Temp-Ordnern.
 - **Erweiterte Warteschlangen-Steuerung (`db/mod.rs`, `commands/mod.rs`):** Tauri-Commands für Scheduler-Steuerung, Hardware-Schnappschuss und Warteschlangen-Aktionen (`move_queue_job`, `set_queue_job_priority`, `skip_queue_job`, `retry_queue_job`).
-
-## [Unreleased]
-
-## [1.1.4] – 2026-12-12
-
-### Hinzugefügt
-- **Netzlaufwerk- & Laufwerks-Ausfallschutz (`media/tools.rs`, `models/mod.rs`, `scheduler/engine.rs`, `views/DashboardView.tsx`):** Ist ein Laufwerk oder UNC-Share (z. B. `Z:\` oder `\\NAS\Share`) plötzlich nicht mehr erreichbar, pausiert der Scheduler automatisch mit einem Hinweisbanner im Dashboard (inkl. „Fortsetzen“-Button) statt die Warteschlange mit Hunderten Fehlern abzuarbeiten.
-
-### Behoben
-- **Vollständiger Prozessbaum-Abbruch beim Klick auf „Abbrechen“ (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/idet.rs`, `media/mod.rs`):** Unter Windows beendet Bitcrimp laufende Jobs jetzt per `taskkill /F /T /PID` inklusive aller von `ab-av1.exe` gestarteten `ffmpeg.exe`-Unterprozesse, und auch die Interlace-Prüfung (`idet`) ist direkt abbrechbar – es bleiben keine verwaisten FFmpeg-Worker mehr aktiv.
-- **Größenschutz nach Kodierung als „Übersprungen“ statt „Fehler“ (`error.rs`, `media/safe_replace.rs`, `media/mod.rs`):** Unterschreitet das fertig kodierte Video die konfigurierte Mindestersparnis oder wird größer als das Original (`AppError::InsufficientSavings`), verbucht Bitcrimp den Job nun sauber als „Übersprungen“ inkl. Merkliste statt als roten Fehler.
-
-### Geändert
-- **Kurzbegründung im Verlauf auf einen Blick (`lib/format.ts`, `views/HistoryView.tsx`):** Unter dem Status-Badge bei „Übersprungen“ und bekannten „Fehler“-Fällen zeigt der Verlauf jetzt direkt eine knappe, einzeilige Ursache (z. B. `Wäre größer`, `Unter Minimum (< 12 %)`, `Bereits AV1`, `Datei/Laufwerk nicht gefunden`).
-
-## [1.1.3] – 2026-12-12
-
-### Behoben
-- **Windows-Neustart-/Shutdown-Abbruch nicht mehr als Job-Fehler gewertet (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/ffprobe.rs`, `media/idet.rs`, `scheduler/engine.rs`):** Wird ein laufender Encode- oder Analyse-Prozess beim Herunterfahren bzw. Windows-Update-Neustart vom Betriebssystem beendet (z. B. Exit-Code `1073807364` / `0x40010004`), erkennt Bitcrimp dies jetzt als Unterbrechung (`Cancelled`) und setzt die betroffenen Jobs sauber zurück auf `Wartend` statt sie als fehlgeschlagen zu markieren.
-- **Panic-Crash-Log ergänzt (`src-tauri/src/lib.rs`):** Unerwartete Rust-Panics werden zusätzlich mit UTC-Zeitstempel in `crash.log` neben `bitcrimp.db` protokolliert.
-
-### Geändert
-- **Fehlgeschlagene Jobs direkt in den Verlauf verschoben (`scheduler/engine.rs`, `db/mod.rs`, `views/QueueView.tsx`, `App.tsx`):** Jobs, die mit einem echten Fehler abbrechen, werden nun sofort aus der Warteschlange entfernt und nur noch im Bereich „Verlauf & Statistik“ geführt (inkl. Neustart-Möglichkeit). In der Warteschlange bleiben ausschließlich anstehende und aktuell laufende Jobs; bestehende Alt-Fehler aus der Warteschlange werden beim App-Start automatisch in den Verlauf überführt und dort bereinigt.
-
-## [1.1.2] – 2026-12-11
-
-### Behoben
-- **Auto-Updater unter Windows stabilisiert (`src-tauri/Cargo.toml`, `src/App.tsx`, `src/views/DashboardView.tsx`):** Updater und HTTP-Client nutzen unter Windows jetzt natives Schannel-TLS (`native-tls`) statt `rustls`, wiederholen fehlgeschlagene Downloads automatisch einmalig und zeigen eventuelle Update-Fehler inkl. „Erneut versuchen“ direkt im Dashboard-Banner an.
 
 ## [1.1.1] – 2026-12-11 – Phase 2 (Rust-Medienkern)
 

@@ -1,0 +1,269 @@
+use crate::models::AppLanguage;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChangelogSectionType {
+    Added,
+    Fixed,
+    Changed,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LocalizedText {
+    pub de: &'static str,
+    pub en: &'static str,
+}
+
+impl LocalizedText {
+    pub const fn new(de: &'static str, en: &'static str) -> Self {
+        Self { de, en }
+    }
+
+    pub fn get(self, lang: AppLanguage) -> &'static str {
+        match lang {
+            AppLanguage::De => self.de,
+            AppLanguage::En => self.en,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ChangelogSection {
+    pub section_type: ChangelogSectionType,
+    pub items: &'static [LocalizedText],
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ChangelogRelease {
+    pub version: &'static str,
+    pub date: &'static str,
+    pub is_preview: bool,
+    pub summary: LocalizedText,
+    pub sections: &'static [ChangelogSection],
+}
+
+pub const APP_CHANGELOG: &[ChangelogRelease] = &[
+    ChangelogRelease {
+        version: "1.2.0",
+        date: "2026-12-12",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Kompletter Umbau auf 100 % natives Rust (Iced 0.14) ohne TypeScript/WebView2, GPU-beschleunigte Live-Graphen im Dashboard und nativer Rust-Auto-Updater.",
+            "Complete rewrite to 100% native Rust (Iced 0.14) without TypeScript/WebView2, GPU-accelerated live dashboard charts, and native Rust auto-updater.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Added,
+                items: &[
+                    LocalizedText::new(
+                        "GPU-beschleunigte Live-Graphen im Dashboard: 2-Minuten-Verlauf für FPS, GPU-Encode, CPU und VRAM mit Hover-Tooltips sowie ein interaktiver Ersparnis- & Ergebnis-Chart für abgeschlossene Encodes.",
+                        "GPU-accelerated live dashboard charts: 2-minute timeline for FPS, GPU encode, CPU, and VRAM with hover tooltips, plus an interactive space-savings & outcome chart for finished encodes.",
+                    ),
+                    LocalizedText::new(
+                        "Interaktives Vektor-Pipeline-Diagramm unter „Ablauf & Logik“ und kompakte Auslastungs-Gauges direkt unter den Hardware-Sensoren.",
+                        "Interactive vector pipeline diagram in 'Workflow & Logic' and compact utilization gauges beneath each hardware sensor.",
+                    ),
+                    LocalizedText::new(
+                        "Nativer Rust-Auto-Updater mit SHA-256-Prüfung, nativen Windows-Ordnerdialogen (rfd) und direkter Systemtheme-Erkennung.",
+                        "Native Rust auto-updater with SHA-256 verification, native Windows folder dialogs (rfd), and automatic OS theme detection.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[
+                    LocalizedText::new(
+                        "Tauri, TypeScript, React und WebView2 wurden vollständig entfernt – Bitcrimp läuft jetzt als 100 % native Rust-Binary mit deutlich geringerem RAM-Bedarf und 0 % Leerlauf-Redraws.",
+                        "Tauri, TypeScript, React, and WebView2 have been completely removed — Bitcrimp now runs as a 100% native Rust binary with lower memory usage and 0% idle redraws.",
+                    ),
+                ],
+            },
+        ],
+    },
+    ChangelogRelease {
+        version: "1.1.4",
+        date: "2026-12-12",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Automatische Pause bei getrenntem Netzlaufwerk, Größenschutz nach dem Encode als „Übersprungen“, echte Prozessbaum-Abbrüche für FFmpeg-Worker und sofort sichtbare Kurzbegründungen im Verlauf.",
+            "Automatic pause on disconnected storage, post-encode size guard counted as Skipped, full process-tree abort for FFmpeg workers, and at-a-glance short reasons in History.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Added,
+                items: &[LocalizedText::new(
+                    "Netzlaufwerk- & Laufwerks-Ausfallschutz: Ist ein Speicherort (z. B. Z:\\ oder \\\\NAS\\Share) nicht erreichbar, pausiert Bitcrimp den Scheduler automatisch mit Hinweisbanner und „Fortsetzen“-Button im Dashboard, statt Massen-Fehler zu erzeugen.",
+                    "Storage disconnect guard: When a drive or network share (e.g. Z:\\ or \\\\NAS\\Share) becomes unreachable, Bitcrimp automatically pauses the scheduler with a dashboard banner and Resume button instead of failing the queue.",
+                )],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[
+                    LocalizedText::new(
+                        "Klick auf „Abbrechen“ beendet laufende Jobs unter Windows jetzt inklusive des gesamten Prozessbaums (taskkill /F /T /PID), sodass keine verwaisten ffmpeg.exe-Worker mehr weiterlaufen; auch die Interlace-Prüfung (idet) ist direkt abbrechbar.",
+                        "Clicking 'Abort' on Windows now terminates the entire process tree (taskkill /F /T /PID) so no orphaned ffmpeg.exe workers keep running; interlace detection (idet) is also cancellable.",
+                    ),
+                    LocalizedText::new(
+                        "Unterschreitet ein fertig kodiertes Video das Ersparnis-Minimum oder wird größer als das Original, landet es nun sauber als „Übersprungen“ in Verlauf und Merkliste statt als roter Fehler.",
+                        "If a finished encode falls below the minimum space savings or ends up larger than the original, it is now recorded as 'Skipped' in History and the Skip List instead of failing.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[LocalizedText::new(
+                    "Der Verlauf zeigt direkt unter dem Status-Badge eine knappe Kurzbegründung für übersprungene und bekannte Fehlerfälle (z. B. „Wäre größer“, „Unter Minimum (< 12 %)“, „Bereits AV1“, „Datei/Laufwerk nicht gefunden“).",
+                    "History now displays a concise one-line reason directly beneath the status badge for skipped and known failed entries (e.g. 'Would be larger', 'Below min. (< 12%)', 'Already AV1', 'File/drive not found').",
+                )],
+            },
+        ],
+    },
+    ChangelogRelease {
+        version: "1.1.3",
+        date: "2026-12-12",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Windows-Shutdown-Abbrüche sauber als Pause/Wartend behandeln, Panic-Crash-Log ergänzen und fehlgeschlagene Jobs direkt in den Verlauf verschieben.",
+            "Treat Windows shutdown process terminations cleanly as interrupted/queued jobs, add a panic crash log, and move failed jobs directly to History.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[
+                    LocalizedText::new(
+                        "Prozessabbrüche durch Windows-Neustarts oder Herunterfahren (z. B. Exit-Code 1073807364 / 0x40010004) werden jetzt als Unterbrechung erkannt – die betroffenen Jobs bleiben auf „Wartend“ statt als Fehler zu landen.",
+                        "Subprocess terminations caused by Windows reboots or shutdowns (e.g. exit code 1073807364 / 0x40010004) are now recognized as interruptions and reset to 'Queued' instead of failing.",
+                    ),
+                    LocalizedText::new(
+                        "Unerwartete Rust-Panics werden zusätzlich mit Zeitstempel in crash.log neben bitcrimp.db protokolliert.",
+                        "Unexpected Rust panics are now logged with a timestamp to crash.log next to bitcrimp.db.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[LocalizedText::new(
+                    "Fehlgeschlagene Jobs werden sofort aus der Warteschlange entfernt und stehen mit Fehlerdetails sowie Neustart-Button im Bereich „Verlauf & Statistik“.",
+                    "Failed jobs are now removed from the Queue immediately and kept in History & Stats with error logs and retry actions.",
+                )],
+            },
+        ],
+    },
+    ChangelogRelease {
+        version: "1.1.2",
+        date: "2026-12-11",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Stabilerer Windows-Auto-Updater über natives Schannel-TLS, automatischen Download-Retry und direkte Fehleranzeige im Dashboard-Banner.",
+            "More reliable Windows auto-updater using native Schannel TLS, automatic download retry, and inline error reporting in the dashboard update banner.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Fixed,
+            items: &[LocalizedText::new(
+                "Auto-Updater und HTTP-Client nutzen unter Windows natives Schannel-TLS (native-tls), versuchen fehlgeschlagene Downloads automatisch ein zweites Mal und zeigen Fehler direkt im Dashboard-Banner an.",
+                "Auto-updater and HTTP client on Windows use native Schannel TLS (native-tls), automatically retry failed downloads once, and display errors directly in the dashboard banner.",
+            )],
+        }],
+    },
+    ChangelogRelease {
+        version: "1.1.1",
+        date: "2026-12-11",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Laufwerksneutrale Dashboard-Begriffe, direkter Update-Hinweis im Dashboard, aktualisierte Verlaufs-Fehlereinträge bei Neustart, freundlichere Analyse-Texte und flüssigere Restzeitanzeige.",
+            "Storage-agnostic dashboard labels, direct startup update banner on the dashboard, in-place history updates when retrying failed jobs, friendlier quality search messages, and smoother ETA countdowns.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Added,
+                items: &[LocalizedText::new(
+                    "Update-Hinweis direkt im Dashboard: Verfügbare GitHub-Updates erscheinen nach dem Start als Banner mit „Jetzt aktualisieren“, „Was ist neu?“ und Ausblenden-Button.",
+                    "Dashboard update banner: Available GitHub updates appear right at the top of the dashboard after startup with 'Update Now', 'What's New', and dismiss controls.",
+                )],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[
+                    LocalizedText::new(
+                        "Laufwerksneutrale Begriffe im Dashboard, Ablauf & Einstellungen (z. B. „5. Speichern“ und „Speicher-I/O frei“ statt NAS-spezifischer Labels).",
+                        "Storage-agnostic terminology across Dashboard, Workflow, and Settings (e.g. '5. Save' and 'Storage I/O idle' instead of NAS-only labels).",
+                    ),
+                    LocalizedText::new(
+                        "Verlauf aktualisiert bestehende Fehlereinträge direkt, sobald ein neu angestoßener Job abgeschlossen wird oder erneut fehlschlägt.",
+                        "History updates the existing failed entry in place once a retried job finishes or fails again.",
+                    ),
+                    LocalizedText::new(
+                        "Freundlichere Statusanzeige während der Qualitätsermittlung und weich geglättete, sekundengenau herunterzählende Restdaueranzeige.",
+                        "Friendlier quality search status text and smoothed, second-by-second ETA countdowns.",
+                    ),
+                ],
+            },
+        ],
+    },
+    ChangelogRelease {
+        version: "1.1.0",
+        date: "2026-12-10",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Universelle Unterstützung für NVIDIA, Intel, AMD und CPU-Encoding (AV1, HEVC, H.264), Verlaufs-Neustart für fehlgeschlagene Videos sowie Container- & Audio-Fixes.",
+            "Universal support for NVIDIA, Intel, AMD, and CPU encoding (AV1, HEVC, H.264), retry for failed history entries, plus container & audio fixes.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Added,
+                items: &[
+                    LocalizedText::new(
+                        "Optionaler Sprachfilter für Tonspuren & Untertitel mit automatischem Stumm-Schutz.",
+                        "Optional language filter for audio tracks & subtitles with automatic mute protection.",
+                    ),
+                    LocalizedText::new(
+                        "Universelle GPU- & Codec-Auswahl (AV1, HEVC, H.264; .mkv / .mp4; NVIDIA NVENC, Intel QSV, AMD AMF, CPU) mit Hardware-Erkennung.",
+                        "Universal GPU, codec & container selection (AV1, HEVC, H.264; .mkv / .mp4; NVIDIA NVENC, Intel QSV, AMD AMF, CPU) with live hardware detection.",
+                    ),
+                    LocalizedText::new(
+                        "Fehlgeschlagene Videos direkt im Verlauf neu starten sowie In-App-Changelog-Ansicht.",
+                        "Restart failed videos directly from History plus in-app changelog viewer.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[
+                    LocalizedText::new(
+                        "Eingebettete Vorschaubilder (attached_pic) und Legacy-Container werden vor ab-av1 verlustfrei nach MKV bereinigt.",
+                        "Embedded cover streams (attached_pic) and legacy containers are losslessly remuxed to MKV before ab-av1.",
+                    ),
+                    LocalizedText::new(
+                        "Alle libopus-Tonumwandlungen nutzen automatisch af=aresample=async=1 gegen rückwärts springende Audio-Timestamps.",
+                        "All libopus audio encodes automatically apply af=aresample=async=1 to prevent Non-monotonic DTS errors.",
+                    ),
+                ],
+            },
+        ],
+    },
+    ChangelogRelease {
+        version: "1.0.0",
+        date: "2026-12-10",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Erstes öffentliches Windows-Release mit NSIS-Installer, signiertem GitHub-Auto-Updater, 5-Schritte-Dashboard, Smart Audio und Stichproben-Beschleunigung.",
+            "First public Windows release with NSIS installer, signed GitHub auto-updater, 5-step dashboard, Smart Audio, and accelerated sample search.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Added,
+            items: &[
+                LocalizedText::new(
+                    "Intelligente Stichproben-Beschleunigung („Ausgewogen“ / „Schnell“ / „Gründlich“) verkürzt besonders 4K-Analysen deutlich.",
+                    "Smart sample-search acceleration (Balanced / Fast / Thorough) significantly speeds up 4K analysis.",
+                ),
+                LocalizedText::new(
+                    "5-Schritte-Live-Dashboard mit GPU-/VRAM-/CPU-/RAM-Telemetrie und RAM-Disk-/SSD-Staging.",
+                    "5-step live dashboard with GPU/VRAM/CPU/RAM telemetry and RAM-disk/SSD staging.",
+                ),
+                LocalizedText::new(
+                    "Smart Audio (Opus/Passthrough), automatischer HDR10-/HLG-/BT.2020-Farbraum-Erhalt, Blitz-Ordnerscan, Tool-Downloader sowie DE/EN-Oberfläche.",
+                    "Smart Audio (Opus/passthrough), automatic HDR10/HLG/BT.2020 preservation, fast folder scan, tool downloader, and DE/EN UI.",
+                ),
+            ],
+        }],
+    },
+];

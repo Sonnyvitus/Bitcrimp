@@ -7,9 +7,9 @@ Diese Datei wird von KI-Assistenten (Antigravity/Gemini, Codex, Claude über `CL
 - **Universell nutzbar:** Unterstützt alle gängigen Grafikkarten (**NVIDIA NVENC**, **Intel QSV**, **AMD AMF**) sowie **CPU-Software-Encoding** (`libsvtav1`, `libx265`, `libx264`), wählbare Ziel-Codecs (**AV1**, **HEVC**, **H.264**), Zielformate (`.mkv`, `.mp4`) und optionale Sprachfilter.
 
 ## 2. Technik & Ressourcenschonung
-- **Schneller Rust-Kern:** Rechenintensive Logik, Scanner, Datenbankzugriffe und Prozesssteuerung gehören ins Rust-Backend (Tauri 2) – asynchron (`tokio`) und ohne Blockieren des UI-Threads.
+- **100 % natives Rust (Core + Iced-0.14-GUI):** Rechenintensive Logik, Scanner, Datenbankzugriffe, Prozesssteuerung sowie die komplette GPU-beschleunigte Oberfläche (`iced 0.14` mit `wgpu`/`tiny-skia`) laufen in reinem Rust – asynchron (`tokio`) und ohne WebView2/TypeScript/Node.js.
 - **Ressourcenschonend arbeiten:**
-  - Geringer RAM-, CPU- und I/O-Footprint (keine unnötigen Polling-Schleifen, gedrosselte UI-Updates, Pagination in großen Tabellen, RAM-Disk-Staging mit SSD-Fallback).
+  - Geringer RAM-, CPU- und I/O-Footprint (reaktives Rendering ohne Leerlauf-Redraws, gecachte `canvas`-Graphen, Pagination in großen Tabellen, RAM-Disk-Staging mit SSD-Fallback).
   - Strenger Schutz von System & NAS: sequenzielle NAS-I/O-Sperre (`NasIoLock`), VRAM- und Auflösungsgrenzen im Scheduler sowie gedrosselte Worker-Limits bei CPU-Encoding.
 
 ## 3. GUI, Verständlichkeit & Design („kein AI Slop“)
@@ -35,10 +35,10 @@ Diese Datei wird von KI-Assistenten (Antigravity/Gemini, Codex, Claude über `CL
 
 ## 7. Wartbarkeit, Tests & Rückwärtskompatibilität
 - **Keine Breaking Upgrades:** Neue Felder in `AppSettings` oder `ProbeResult` immer mit `#[serde(default)]` (und DB-Änderungen über kompatible Migrationen) anlegen, damit bestehende SQLite-Datenbanken beim Update weiter funktionieren.
-- **Jede Logik testen:** Neue Kernfunktionen im Rust-Backend immer mit Unit-Tests absichern und vor jedem Abschluss `cargo test` sowie `npm run build` fehlerfrei ausführen.
+- **Jede Logik testen:** Neue Kernfunktionen im Rust-Code immer mit Unit-Tests absichern und vor jedem Abschluss `cargo test` sowie `cargo build --release` fehlerfrei ausführen.
 
 ## 8. Pflege-, Doku- & Git-Regeln
-- **Changelogs immer mitpflegen:** Bei jeder relevanten Änderung sowohl `CHANGELOG.md` als auch den In-App-Changelog (`src/lib/changelog.ts`) aktuell halten.
+- **Changelogs immer mitpflegen:** Bei jeder relevanten Änderung sowohl `CHANGELOG.md` als auch den In-App-Changelog (`src/ui/changelog.rs`) aktuell halten.
 - **GitHub-Hauptseite & About pflegen:** `README.md` (Englisch) und `README.de.md` (Deutsch) aktuell, grafisch sauber und zweisprachig halten; bei Bedarf auch den GitHub-„About“-Bereich aktualisieren.
-- **Erst sammeln, nicht sofort pushen:** Änderungen lokal sammeln, testen (`cargo test`, `npm run build`) und **vor dem Commit/Push auf GitHub um Freigabe fragen**.
-- **Version bei jedem Push anheben & Tag pushen:** Sobald Änderungen auf GitHub gepusht werden, immer die Version entsprechend SemVer in `package.json`, `src-tauri/tauri.conf.json`, `src-tauri/Cargo.toml`, `CHANGELOG.md` und `src/lib/changelog.ts` (ohne `isPreview`) anheben, committen und den passenden Release-Tag (`vX.Y.Z`) mit pushen, damit das Auto-Update ausgelöst wird.
+- **Erst sammeln, nicht sofort pushen:** Änderungen lokal sammeln, testen (`cargo test`, `cargo build --release`) und **vor dem Commit/Push auf GitHub um Freigabe fragen**.
+- **Version bei jedem Push anheben & Tag pushen:** Sobald Änderungen auf GitHub gepusht werden, immer die Version entsprechend SemVer in `Cargo.toml`, `CHANGELOG.md` und `src/ui/changelog.rs` (ohne `is_preview`) anheben, committen und den passenden Release-Tag (`vX.Y.Z`) mit pushen, damit das Auto-Update ausgelöst wird.

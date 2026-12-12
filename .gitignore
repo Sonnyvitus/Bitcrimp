@@ -1,6 +1,6 @@
-node_modules/
-dist/
-src-tauri/target/
+/target/
+installer/*.exe
+latest.json
 *.db
 *.db-wal
 *.db-shm

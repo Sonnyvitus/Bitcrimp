@@ -1,0 +1,1752 @@
+pub mod changelog;
+pub mod charts;
+pub mod dashboard;
+pub mod history;
+pub mod i18n;
+pub mod icons;
+pub mod pipeline;
+pub mod queue;
+pub mod settings;
+pub mod sidebar;
+pub mod theme;
+pub mod widgets;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use iced::keyboard::{self, Key};
+use iced::widget::{Column, container, row, scrollable, text};
+use iced::{Element, Event, Length, Subscription, Task, Theme, event, time, window};
+
+use crate::media::scanner::{ScanPhase, ScanProgress, ScanReport};
+use crate::media::tools::ToolsStatus;
+use crate::models::{
+    AppInfo, AppLanguage, AppSettings, DashboardSummary, EncoderCapabilities, JobHistoryEntry,
+    QueueJob, SchedulerSnapshot, SchedulerState, SkipListEntry,
+};
+use crate::service::AppCore;
+use crate::ui::charts::{SavingsChartMode, TelemetryChartMode, TelemetryHistory};
+use crate::ui::dashboard::DashboardMsg;
+use crate::ui::history::{HistoryMsg, HistoryViewState};
+use crate::ui::i18n::{format_status_note, pick};
+use crate::ui::pipeline::PipelineMsg;
+use crate::ui::queue::{QueueMsg, QueueViewState, apply_row_selection, is_active_status};
+use crate::ui::settings::{FolderPickerTarget, SettingsMsg, SettingsViewState, format_cleanup_result};
+use crate::ui::sidebar::{NavSection, SidebarMsg};
+use crate::ui::theme::{
+    PaletteTokens, Tone, banner_style, canvas_style, iced_theme, resolve_is_dark, scrollable_style,
+};
+use crate::ui::widgets::{changelog_modal_overlay, confirm_dialog_overlay, log_modal_overlay};
+use crate::updater::{self, AvailableUpdate};
+
+#[derive(Debug, Clone)]
+pub enum ConfirmModal {
+    AbortScheduler,
+    ClearQueue(usize),
+    ClearHistory,
+    ClearSkipList,
+    EnableReplaceMode,
+}
+
+#[derive(Debug, Clone)]
+pub struct LogModalState {
+    pub title: String,
+    pub subtitle: String,
+    pub body: String,
+    pub copied: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum Message {
+    BootLoaded(Result<Box<BootPayload>, String>),
+    Refreshed(Result<RefreshPayload, String>),
+    TelemetryTick,
+    AnimTick,
+    Sidebar(SidebarMsg),
+    Dashboard(DashboardMsg),
+    Queue(QueueMsg),
+    History(HistoryMsg),
+    Pipeline(PipelineMsg),
+    Settings(SettingsMsg),
+    FoldersPicked(Vec<PathBuf>),
+    SettingsFolderPicked(FolderPickerTarget, Option<PathBuf>),
+    ScanFinished(Result<ScanReport, String>),
+    ToolsChecked(Result<ToolsStatus, String>),
+    EncodersDetected(Result<EncoderCapabilities, String>),
+    ToolDownloaded(Result<crate::media::tools::ToolDownloadResult, String>),
+    TempCleaned(Result<crate::media::staging::CleanupReport, String>),
+    SettingsSaved(Result<Box<AppSettings>, String>),
+    SchedulerActionDone(Result<SchedulerSnapshot, String>),
+    AbortDone,
+    ActionRefreshed(Result<(), String>),
+    HistoryEntryRetried(Result<bool, String>),
+    FailedHistoryRetried(Result<usize, String>),
+    UpdateChecked {
+        silent: bool,
+        result: Result<Option<AvailableUpdate>, String>,
+    },
+    UpdateInstalled(Result<(), String>),
+    RevealResult(Result<(), String>),
+    ConfirmAccept,
+    ConfirmCancel,
+    CloseLogModal,
+    CopyLogModal,
+    CloseChangelogModal,
+    WindowEvent(window::Id, window::Event),
+    KeyboardModifiers(keyboard::Modifiers),
+    EscapePressed,
+    GracefulExitReady(window::Id),
+    Noop,
+}
+
+#[derive(Debug, Clone)]
+pub struct BootPayload {
+    pub info: AppInfo,
+    pub settings: AppSettings,
+    pub summary: DashboardSummary,
+    pub scheduler: SchedulerSnapshot,
+    pub history: Vec<JobHistoryEntry>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RefreshPayload {
+    pub summary: DashboardSummary,
+    pub queue: Option<Vec<QueueJob>>,
+    pub history: Option<Vec<JobHistoryEntry>>,
+    pub skips: Option<Vec<SkipListEntry>>,
+}
+
+pub struct BitcrimpApp {
+    core: Arc<AppCore>,
+    active_section: NavSection,
+    app_info: Option<AppInfo>,
+    settings: AppSettings,
+    summary: Option<DashboardSummary>,
+    scheduler: SchedulerSnapshot,
+    queue_jobs: Vec<QueueJob>,
+    history: Vec<JobHistoryEntry>,
+    skip_list: Vec<SkipListEntry>,
+    output_path_by_source: HashMap<String, String>,
+    load_error: Option<String>,
+
+    telemetry: TelemetryHistory,
+    telemetry_mode: TelemetryChartMode,
+    savings_mode: SavingsChartMode,
+
+    queue_state: QueueViewState,
+    history_state: HistoryViewState,
+    settings_state: SettingsViewState,
+
+    scanning: bool,
+    scan_progress_shared: Arc<Mutex<Option<ScanProgress>>>,
+    scan_progress: Option<ScanProgress>,
+    last_scan_report: Option<ScanReport>,
+    pending_drop_paths: Vec<String>,
+
+    pending_update: Option<AvailableUpdate>,
+    update_status_text: Option<String>,
+    checking_update: bool,
+    installing_update: bool,
+    update_progress_shared: Arc<AtomicU32>,
+    update_progress_pct: Option<f32>,
+    update_install_error: Option<String>,
+    dismissed_update_version: Option<String>,
+
+    changelog_open: bool,
+    confirm_modal: Option<ConfirmModal>,
+    log_modal: Option<LogModalState>,
+
+    shift_held: bool,
+    anim_phase: f32,
+    is_dark: bool,
+    last_completed_count: u64,
+    last_scheduler_state: SchedulerState,
+    last_refresh_at: Instant,
+    refresh_in_flight: bool,
+    refresh_pending: bool,
+    shutting_down_window: bool,
+}
+
+impl BitcrimpApp {
+    pub fn boot() -> (Self, Task<Message>) {
+        let core = AppCore::initialize()
+            .expect("Bitcrimp-Backend konnte nicht initialisiert werden");
+        let initial_settings = core.db.get_settings().unwrap_or_default();
+        let initial_snap = core.get_scheduler_snapshot();
+        let is_dark = resolve_is_dark(initial_settings.theme);
+
+        let mut settings_state = SettingsViewState::default();
+        settings_state.sync_from_settings(&initial_settings);
+        settings_state.checking_tools = true;
+        settings_state.checking_encoders = true;
+
+        let mut telemetry = TelemetryHistory::new();
+        telemetry.push(&initial_snap);
+
+        let app = Self {
+            core: Arc::clone(&core),
+            active_section: NavSection::Dashboard,
+            app_info: None,
+            settings: initial_settings.clone(),
+            summary: None,
+            scheduler: initial_snap.clone(),
+            queue_jobs: Vec::new(),
+            history: Vec::new(),
+            skip_list: Vec::new(),
+            output_path_by_source: HashMap::new(),
+            load_error: None,
+            telemetry,
+            telemetry_mode: TelemetryChartMode::ThroughputFps,
+            savings_mode: SavingsChartMode::PerVideo,
+            queue_state: QueueViewState::default(),
+            history_state: HistoryViewState::default(),
+            settings_state,
+            scanning: false,
+            scan_progress_shared: Arc::new(Mutex::new(None)),
+            scan_progress: None,
+            last_scan_report: None,
+            pending_drop_paths: Vec::new(),
+            pending_update: None,
+            update_status_text: None,
+            checking_update: false,
+            installing_update: false,
+            update_progress_shared: Arc::new(AtomicU32::new(0)),
+            update_progress_pct: None,
+            update_install_error: None,
+            dismissed_update_version: None,
+            changelog_open: false,
+            confirm_modal: None,
+            log_modal: None,
+            shift_held: false,
+            anim_phase: 0.0,
+            is_dark,
+            last_completed_count: initial_snap.session_completed_count,
+            last_scheduler_state: initial_snap.state,
+            last_refresh_at: Instant::now(),
+            refresh_in_flight: false,
+            refresh_pending: false,
+            shutting_down_window: false,
+        };
+
+        let core_boot = Arc::clone(&core);
+        let boot_task = Task::perform(
+            async move {
+                let info = core_boot.get_app_info().await.map_err(|e| e.to_string())?;
+                let settings = core_boot.get_settings().await.map_err(|e| e.to_string())?;
+                let summary = core_boot
+                    .get_dashboard_summary()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let scheduler = core_boot.get_scheduler_snapshot();
+                let history = core_boot
+                    .get_history(Some(300))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(Box::new(BootPayload {
+                    info,
+                    settings,
+                    summary,
+                    scheduler,
+                    history,
+                }))
+            },
+            Message::BootLoaded,
+        );
+
+        let core_tools = Arc::clone(&core);
+        let tools_task = Task::perform(
+            async move { core_tools.check_tools().await.map_err(|e| e.to_string()) },
+            Message::ToolsChecked,
+        );
+
+        let core_enc = Arc::clone(&core);
+        let enc_task = Task::perform(
+            async move {
+                core_enc
+                    .detect_encoders(false)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::EncodersDetected,
+        );
+
+        (app, Task::batch([boot_task, tools_task, enc_task]))
+    }
+
+    pub fn title(&self) -> String {
+        let ver = self
+            .app_info
+            .as_ref()
+            .map(|i| i.version.as_str())
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+        format!("Bitcrimp v{ver}")
+    }
+
+    pub fn theme(&self) -> Theme {
+        iced_theme(self.tokens())
+    }
+
+    fn tokens(&self) -> PaletteTokens {
+        PaletteTokens::from_dark(self.is_dark)
+    }
+
+    fn lang(&self) -> AppLanguage {
+        self.settings.language
+    }
+
+    fn needs_animation_tick(&self) -> bool {
+        if self.scanning || self.installing_update {
+            return true;
+        }
+        self.scheduler
+            .active_workers
+            .iter()
+            .any(|w| w.stage_progress_pct.is_none())
+    }
+
+    pub fn subscription(&self) -> Subscription<Message> {
+        let mut subs = vec![
+            time::every(Duration::from_secs(1)).map(|_| Message::TelemetryTick),
+            window::events().map(|(id, ev)| Message::WindowEvent(id, ev)),
+            event::listen_with(|ev, _status, _id| match ev {
+                Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
+                    Some(Message::KeyboardModifiers(mods))
+                }
+                Event::Keyboard(keyboard::Event::KeyPressed {
+                    key: Key::Named(keyboard::key::Named::Escape),
+                    ..
+                }) => Some(Message::EscapePressed),
+                _ => None,
+            }),
+        ];
+
+        if self.needs_animation_tick() {
+            subs.push(time::every(Duration::from_millis(33)).map(|_| Message::AnimTick));
+        }
+
+        Subscription::batch(subs)
+    }
+
+    pub fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::BootLoaded(res) => match res {
+                Ok(payload) => {
+                    self.app_info = Some(payload.info);
+                    self.settings = payload.settings.clone();
+                    self.is_dark = resolve_is_dark(self.settings.theme);
+                    self.settings_state.sync_from_settings(&self.settings);
+                    self.summary = Some(payload.summary);
+                    self.scheduler = payload.scheduler.clone();
+                    self.last_completed_count = payload.scheduler.session_completed_count;
+                    self.last_scheduler_state = payload.scheduler.state;
+                    self.set_history(payload.history);
+                    self.telemetry.push(&self.scheduler);
+                    self.last_refresh_at = Instant::now();
+
+                    if self.settings.auto_check_updates {
+                        return self.spawn_update_check(true);
+                    }
+                }
+                Err(err) => {
+                    self.load_error = Some(format!("Backend-Initialisierung fehlgeschlagen: {err}"));
+                }
+            },
+
+            Message::TelemetryTick => {
+                let snap = self.core.get_scheduler_snapshot();
+                let finished_another = snap.session_completed_count != self.last_completed_count;
+                let transitioned_idle = snap.state == SchedulerState::Idle
+                    && self.last_scheduler_state != SchedulerState::Idle;
+                self.last_completed_count = snap.session_completed_count;
+                self.last_scheduler_state = snap.state;
+                self.scheduler = snap.clone();
+                self.telemetry.push(&snap);
+
+                // Aktive Jobs aus Mehrfachauswahl entfernen
+                if !self.queue_state.selected_ids.is_empty() {
+                    let active_ids: std::collections::HashSet<&str> = self
+                        .queue_jobs
+                        .iter()
+                        .filter(|j| is_active_status(j.status))
+                        .map(|j| j.id.as_str())
+                        .collect();
+                    self.queue_state
+                        .selected_ids
+                        .retain(|id| !active_ids.contains(id.as_str()));
+                }
+
+                if finished_another || transitioned_idle {
+                    return self.trigger_refresh(false);
+                }
+            }
+
+            Message::AnimTick => {
+                self.anim_phase = (self.anim_phase + 0.032).fract();
+                if self.scanning
+                    && let Ok(guard) = self.scan_progress_shared.lock()
+                    && let Some(prog) = guard.as_ref()
+                {
+                    self.scan_progress = Some(prog.clone());
+                }
+                if self.installing_update {
+                    let permille = self.update_progress_shared.load(Ordering::Relaxed);
+                    self.update_progress_pct = Some(permille as f32 / 10.0);
+                }
+            }
+
+            Message::Refreshed(res) => {
+                self.refresh_in_flight = false;
+                if let Ok(payload) = res {
+                    self.summary = Some(payload.summary);
+                    if let Some(q) = payload.queue {
+                        self.queue_jobs = q;
+                    }
+                    if let Some(h) = payload.history {
+                        self.set_history(h);
+                    }
+                    if let Some(s) = payload.skips {
+                        self.skip_list = s;
+                    }
+                    self.last_refresh_at = Instant::now();
+                }
+                if self.refresh_pending {
+                    self.refresh_pending = false;
+                    return self.trigger_refresh(false);
+                }
+            }
+
+            Message::Sidebar(smsg) => match smsg {
+                SidebarMsg::Select(sec) => {
+                    self.active_section = sec;
+                    if matches!(
+                        sec,
+                        NavSection::Dashboard | NavSection::Queue | NavSection::History
+                    ) {
+                        return self.trigger_refresh(false);
+                    }
+                }
+                SidebarMsg::ChangeLanguage(lang) => {
+                    if self.settings.language != lang {
+                        let mut updated = self.settings.clone();
+                        updated.language = lang;
+                        return self.save_settings_async(updated);
+                    }
+                }
+                SidebarMsg::OpenChangelog => {
+                    self.changelog_open = true;
+                }
+            },
+
+            Message::Dashboard(dmsg) => match dmsg {
+                DashboardMsg::Start => {
+                    self.load_error = None;
+                    match self.core.start_scheduler() {
+                        Ok(snap) => {
+                            self.scheduler = snap;
+                            return self.trigger_refresh(false);
+                        }
+                        Err(e) => self.load_error = Some(e.to_string()),
+                    }
+                }
+                DashboardMsg::Pause => {
+                    self.scheduler = self.core.pause_scheduler();
+                }
+                DashboardMsg::StopAfterCurrent => {
+                    self.scheduler = self.core.stop_after_current();
+                }
+                DashboardMsg::RequestAbort => {
+                    self.confirm_modal = Some(ConfirmModal::AbortScheduler);
+                }
+                DashboardMsg::InstallUpdate => return self.spawn_install_update(),
+                DashboardMsg::OpenChangelog => self.changelog_open = true,
+                DashboardMsg::DismissUpdateBanner => {
+                    self.dismissed_update_version =
+                        self.pending_update.as_ref().map(|u| u.version.clone());
+                }
+                DashboardMsg::SetTelemetryMode(mode) => {
+                    self.telemetry_mode = mode;
+                    self.telemetry.clear_cache();
+                }
+                DashboardMsg::SetSavingsMode(mode) => {
+                    self.savings_mode = mode;
+                }
+            },
+
+            Message::Queue(qmsg) => match qmsg {
+                QueueMsg::ChooseFolders => {
+                    let title = pick(
+                        self.lang(),
+                        "Medienordner zur Warteschlange hinzufügen",
+                        "Add media folders to queue",
+                    )
+                    .to_string();
+                    return Task::perform(
+                        async move {
+                            rfd::AsyncFileDialog::new()
+                                .set_title(title)
+                                .pick_folders()
+                                .await
+                                .map(|handles| {
+                                    handles
+                                        .into_iter()
+                                        .map(|h| h.path().to_path_buf())
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default()
+                        },
+                        Message::FoldersPicked,
+                    );
+                }
+                QueueMsg::UncInputChanged(v) => self.queue_state.unc_input = v,
+                QueueMsg::ScanUncSubmit => {
+                    let path = self.queue_state.unc_input.trim().to_string();
+                    if !path.is_empty() && !self.scanning {
+                        self.queue_state.unc_input.clear();
+                        return self.start_scan_paths(vec![path]);
+                    }
+                }
+                QueueMsg::DismissScanReport => self.last_scan_report = None,
+                QueueMsg::OpenHistory => {
+                    self.active_section = NavSection::History;
+                    return self.trigger_refresh(false);
+                }
+                QueueMsg::QueryChanged(q) => {
+                    self.queue_state.query = q;
+                    self.queue_state.page = 1;
+                }
+                QueueMsg::StatusFilterChanged(f) => {
+                    self.queue_state.status_filter = f;
+                    self.queue_state.page = 1;
+                }
+                QueueMsg::ToggleSort(field) => {
+                    if self.queue_state.sort_field == field {
+                        self.queue_state.sort_dir = self.queue_state.sort_dir.toggle();
+                    } else {
+                        self.queue_state.sort_field = field;
+                        self.queue_state.sort_dir = match field {
+                            queue::QueueSortField::Name | queue::QueueSortField::Order => {
+                                queue::SortDir::Asc
+                            }
+                            queue::QueueSortField::Resolution | queue::QueueSortField::Size => {
+                                queue::SortDir::Desc
+                            }
+                        };
+                    }
+                    self.queue_state.page = 1;
+                }
+                QueueMsg::PageChanged(p) => self.queue_state.page = p,
+                QueueMsg::PageSizeChanged(ps) => {
+                    self.queue_state.page_size = ps;
+                    self.queue_state.page = 1;
+                }
+                QueueMsg::ToggleSelectAll(visible_ids) => {
+                    let all_selected = !visible_ids.is_empty()
+                        && visible_ids
+                            .iter()
+                            .all(|id| self.queue_state.selected_ids.contains(id));
+                    if all_selected {
+                        for id in visible_ids {
+                            self.queue_state.selected_ids.remove(&id);
+                        }
+                    } else {
+                        for id in visible_ids {
+                            self.queue_state.selected_ids.insert(id);
+                        }
+                    }
+                }
+                QueueMsg::ToggleSelectRow(job_id, page_ids) => {
+                    apply_row_selection(&mut self.queue_state, job_id, &page_ids, self.shift_held);
+                }
+                QueueMsg::RetrySelected(ids) => {
+                    let core = Arc::clone(&self.core);
+                    self.queue_state.selected_ids.clear();
+                    return Task::perform(
+                        async move {
+                            core.retry_queue_jobs(ids).await.map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                        Message::ActionRefreshed,
+                    );
+                }
+                QueueMsg::RemoveSelected(ids) => {
+                    let core = Arc::clone(&self.core);
+                    for id in &ids {
+                        self.queue_state.selected_ids.remove(id);
+                    }
+                    return Task::perform(
+                        async move {
+                            core.remove_queue_jobs(ids).await.map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                        Message::ActionRefreshed,
+                    );
+                }
+                QueueMsg::RequestClearQueue(cnt) => {
+                    self.confirm_modal = Some(ConfirmModal::ClearQueue(cnt));
+                }
+                QueueMsg::RevealPath(p) => return self.spawn_reveal_path(p),
+                QueueMsg::TogglePriority(id, prio) => {
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move {
+                            core.set_queue_job_priority(id, prio)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                        Message::ActionRefreshed,
+                    );
+                }
+                QueueMsg::MoveJob(id, dir) => {
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move {
+                            core.move_queue_job(id, dir.to_string())
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                        Message::ActionRefreshed,
+                    );
+                }
+                QueueMsg::SkipJob(id) => {
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move {
+                            core.skip_queue_job(id).await.map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                        Message::ActionRefreshed,
+                    );
+                }
+                QueueMsg::RetryJob(id) => {
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move {
+                            core.retry_queue_job(id).await.map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                        Message::ActionRefreshed,
+                    );
+                }
+                QueueMsg::RemoveJob(id) => {
+                    let core = Arc::clone(&self.core);
+                    self.queue_state.selected_ids.remove(&id);
+                    return Task::perform(
+                        async move {
+                            core.remove_queue_job(id).await.map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                        Message::ActionRefreshed,
+                    );
+                }
+            },
+
+            Message::FoldersPicked(paths) => {
+                if !paths.is_empty() {
+                    let strings: Vec<String> = paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    return self.start_scan_paths(strings);
+                }
+            }
+
+            Message::ScanFinished(res) => {
+                self.scanning = false;
+                self.scan_progress = None;
+                if let Ok(mut guard) = self.scan_progress_shared.lock() {
+                    *guard = None;
+                }
+                match res {
+                    Ok(report) => {
+                        self.last_scan_report = Some(report);
+                    }
+                    Err(err) => {
+                        self.load_error = Some(match self.lang() {
+                            AppLanguage::En => format!("Folder scan failed: {err}"),
+                            AppLanguage::De => format!("Ordner-Scan fehlgeschlagen: {err}"),
+                        });
+                    }
+                }
+                if !self.pending_drop_paths.is_empty() {
+                    let next = std::mem::take(&mut self.pending_drop_paths);
+                    return Task::batch([
+                        self.trigger_refresh(false),
+                        self.start_scan_paths(next),
+                    ]);
+                }
+                return self.trigger_refresh(false);
+            }
+
+            Message::History(hmsg) => match hmsg {
+                HistoryMsg::SetTab(tab) => {
+                    self.history_state.active_tab = tab;
+                    self.history_state.page = 1;
+                    return self.trigger_refresh(false);
+                }
+                HistoryMsg::QueryChanged(q) => {
+                    self.history_state.query = q;
+                    self.history_state.page = 1;
+                }
+                HistoryMsg::StatusFilterChanged(f) => {
+                    self.history_state.status_filter = f;
+                    self.history_state.page = 1;
+                }
+                HistoryMsg::ToggleSort(field) => {
+                    if self.history_state.sort_field == field {
+                        self.history_state.sort_dir = self.history_state.sort_dir.toggle();
+                    } else {
+                        self.history_state.sort_field = field;
+                        self.history_state.sort_dir = match field {
+                            history::HistorySortField::FileName => queue::SortDir::Asc,
+                            _ => queue::SortDir::Desc,
+                        };
+                    }
+                    self.history_state.page = 1;
+                }
+                HistoryMsg::PageChanged(p) => self.history_state.page = p,
+                HistoryMsg::PageSizeChanged(ps) => {
+                    self.history_state.page_size = ps;
+                    self.history_state.page = 1;
+                }
+                HistoryMsg::RetryFailedHistory => {
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move {
+                            core.retry_failed_history_entries()
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::FailedHistoryRetried,
+                    );
+                }
+                HistoryMsg::RequestClearHistory => {
+                    self.confirm_modal = Some(ConfirmModal::ClearHistory);
+                }
+                HistoryMsg::RequestClearSkipList => {
+                    self.confirm_modal = Some(ConfirmModal::ClearSkipList);
+                }
+                HistoryMsg::RevealPath(p) => return self.spawn_reveal_path(p),
+                HistoryMsg::RetryHistoryEntry(id) => {
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move {
+                            core.retry_history_entry(id)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::HistoryEntryRetried,
+                    );
+                }
+                HistoryMsg::OpenLogModal(id) => {
+                    if let Some(entry) = self.history.iter().find(|h| h.id == id) {
+                        let lang = self.lang();
+                        let title = if entry.status == crate::models::HistoryStatus::Skipped {
+                            format!(
+                                "{}: {}",
+                                pick(lang, "Hinweis (Übersprungen)", "Note (Skipped)"),
+                                entry.file_name
+                            )
+                        } else {
+                            format!("Log: {}", entry.file_name)
+                        };
+                        let body = format_status_note(
+                            entry.error_log.as_deref(),
+                            entry.savings_pct,
+                            lang,
+                        )
+                        .unwrap_or_default();
+                        self.log_modal = Some(LogModalState {
+                            title,
+                            subtitle: entry.source_path.clone(),
+                            body,
+                            copied: false,
+                        });
+                    }
+                }
+                HistoryMsg::RemoveSkipEntry(src) => {
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move {
+                            core.remove_skip_entry(src)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            Ok(())
+                        },
+                        Message::ActionRefreshed,
+                    );
+                }
+            },
+
+            Message::HistoryEntryRetried(res) => {
+                if let Ok(true) = res
+                    && self.scheduler.state == SchedulerState::Idle
+                    && let Ok(snap) = self.core.start_scheduler()
+                {
+                    self.scheduler = snap;
+                }
+                return self.trigger_refresh(false);
+            }
+
+            Message::FailedHistoryRetried(res) => {
+                if let Ok(cnt) = res
+                    && cnt > 0
+                    && self.scheduler.state == SchedulerState::Idle
+                    && let Ok(snap) = self.core.start_scheduler()
+                {
+                    self.scheduler = snap;
+                }
+                return self.trigger_refresh(false);
+            }
+
+            Message::Pipeline(PipelineMsg::OpenSettings) => {
+                self.active_section = NavSection::Settings;
+            }
+
+            Message::Settings(smsg) => match smsg {
+                SettingsMsg::OpenPipeline => {
+                    self.active_section = NavSection::Pipeline;
+                }
+                SettingsMsg::Save => {
+                    let updated = self.settings_state.build_settings_for_save();
+                    self.settings_state.saving = true;
+                    self.settings_state.save_message = None;
+                    return self.save_settings_async(updated);
+                }
+                SettingsMsg::ToggleDryRun(checked) => {
+                    if checked {
+                        self.settings_state.draft.dry_run = true;
+                        self.settings_state.draft.replace_originals = false;
+                    } else {
+                        self.confirm_modal = Some(ConfirmModal::EnableReplaceMode);
+                    }
+                }
+                SettingsMsg::ToggleReplaceOriginals(checked) => {
+                    if checked {
+                        self.confirm_modal = Some(ConfirmModal::EnableReplaceMode);
+                    } else {
+                        self.settings_state.draft.dry_run = true;
+                        self.settings_state.draft.replace_originals = false;
+                    }
+                }
+                SettingsMsg::DryRunOutputDirChanged(v) => {
+                    self.settings_state.draft.dry_run_output_dir = v;
+                }
+                SettingsMsg::BrowseFolder(target) => {
+                    let title = pick(self.lang(), "Ordner auswählen", "Select Folder").to_string();
+                    return Task::perform(
+                        async move {
+                            let picked = rfd::AsyncFileDialog::new()
+                                .set_title(title)
+                                .pick_folder()
+                                .await
+                                .map(|h| h.path().to_path_buf());
+                            (target, picked)
+                        },
+                        |(t, p)| Message::SettingsFolderPicked(t, p),
+                    );
+                }
+                SettingsMsg::VideoCodecChanged(c) => self.settings_state.draft.video_codec = c,
+                SettingsMsg::EncoderBackendChanged(b) => {
+                    self.settings_state.draft.encoder_backend = b
+                }
+                SettingsMsg::OutputFormatChanged(f) => self.settings_state.draft.output_format = f,
+                SettingsMsg::AudioModeChanged(m) => self.settings_state.draft.audio_mode = m,
+                SettingsMsg::SmartAudioSurroundChanged(s) => {
+                    self.settings_state.draft.smart_audio_surround = s
+                }
+                SettingsMsg::KeepAudioLangsChanged(v) => {
+                    self.settings_state.keep_audio_langs_input = v
+                }
+                SettingsMsg::KeepSubtitleLangsChanged(v) => {
+                    self.settings_state.keep_subtitle_langs_input = v
+                }
+                SettingsMsg::SearchSpeedChanged(s) => self.settings_state.draft.search_speed = s,
+                SettingsMsg::PreserveHdrChanged(v) => {
+                    self.settings_state.draft.preserve_hdr_metadata = v
+                }
+                SettingsMsg::RefreshEncoders => {
+                    self.settings_state.checking_encoders = true;
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move {
+                            core.detect_encoders(true)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::EncodersDetected,
+                    );
+                }
+                SettingsMsg::LanguageChanged(l) => self.settings_state.draft.language = l,
+                SettingsMsg::ThemeChanged(t) => {
+                    self.settings_state.draft.theme = t;
+                    self.is_dark = resolve_is_dark(t);
+                    self.telemetry.clear_cache();
+                }
+                SettingsMsg::RamdiskPathChanged(v) => self.settings_state.draft.ramdisk_path = v,
+                SettingsMsg::SsdFallbackPathChanged(v) => {
+                    self.settings_state.draft.ssd_fallback_path = v
+                }
+                SettingsMsg::CleanupTempFiles => {
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move {
+                            core.cleanup_temp_files()
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::TempCleaned,
+                    );
+                }
+                SettingsMsg::CheckTools => {
+                    self.settings_state.checking_tools = true;
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move { core.check_tools().await.map_err(|e| e.to_string()) },
+                        Message::ToolsChecked,
+                    );
+                }
+                SettingsMsg::DownloadTool(name) => {
+                    self.settings_state.downloading_tool = Some(name.to_string());
+                    self.settings_state.tool_message = None;
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move {
+                            core.download_tool(name.to_string())
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::ToolDownloaded,
+                    );
+                }
+                SettingsMsg::ToggleAdvanced => {
+                    self.settings_state.advanced_open = !self.settings_state.advanced_open;
+                }
+                SettingsMsg::QualityMetricChanged(m) => {
+                    self.settings_state.draft.quality_metric = m;
+                    self.settings_state.sync_quality_target_input();
+                }
+                SettingsMsg::QualityTargetInputChanged(v) => {
+                    self.settings_state.quality_target_input = v
+                }
+                SettingsMsg::MinSavingsInputChanged(v) => {
+                    self.settings_state.min_savings_input = v
+                }
+                SettingsMsg::EncoderProfileChanged(p) => {
+                    self.settings_state.draft.encoder_profile = p
+                }
+                SettingsMsg::AqStrengthInputChanged(v) => {
+                    self.settings_state.aq_strength_input = v
+                }
+                SettingsMsg::RamdiskReserveInputChanged(v) => {
+                    self.settings_state.ramdisk_reserve_input = v
+                }
+                SettingsMsg::MaxWorkers4kInputChanged(v) => {
+                    self.settings_state.max_workers_4k_input = v
+                }
+                SettingsMsg::MaxWorkersHdInputChanged(v) => {
+                    self.settings_state.max_workers_hd_input = v
+                }
+                SettingsMsg::SkipCodecsInputChanged(v) => {
+                    self.settings_state.skip_codecs_input = v
+                }
+                SettingsMsg::AbAv1PathChanged(v) => self.settings_state.draft.ab_av1_path = v,
+                SettingsMsg::FfmpegPathChanged(v) => self.settings_state.draft.ffmpeg_path = v,
+                SettingsMsg::FfprobePathChanged(v) => self.settings_state.draft.ffprobe_path = v,
+                SettingsMsg::AutoCheckUpdatesChanged(v) => {
+                    self.settings_state.draft.auto_check_updates = v
+                }
+                SettingsMsg::OpenChangelog => self.changelog_open = true,
+                SettingsMsg::CheckUpdates => return self.spawn_update_check(false),
+                SettingsMsg::InstallUpdate => return self.spawn_install_update(),
+            },
+
+            Message::SettingsFolderPicked(target, path_opt) => {
+                if let Some(p) = path_opt {
+                    let s = p.to_string_lossy().into_owned();
+                    match target {
+                        FolderPickerTarget::DryRunOutputDir => {
+                            self.settings_state.draft.dry_run_output_dir = s
+                        }
+                        FolderPickerTarget::RamdiskPath => {
+                            self.settings_state.draft.ramdisk_path = s
+                        }
+                        FolderPickerTarget::SsdFallbackPath => {
+                            self.settings_state.draft.ssd_fallback_path = s
+                        }
+                    }
+                }
+            }
+
+            Message::SettingsSaved(res) => {
+                self.settings_state.saving = false;
+                match res {
+                    Ok(saved) => {
+                        let saved = *saved;
+                        self.settings = saved.clone();
+                        self.is_dark = resolve_is_dark(saved.theme);
+                        self.telemetry.clear_cache();
+                        self.settings_state.sync_from_settings(&saved);
+                        self.settings_state.save_message = Some((
+                            pick(
+                                self.lang(),
+                                "Einstellungen in SQLite gespeichert.",
+                                "Settings saved to SQLite.",
+                            )
+                            .to_string(),
+                            false,
+                        ));
+                        let core1 = Arc::clone(&self.core);
+                        let core2 = Arc::clone(&self.core);
+                        return Task::batch([
+                            self.trigger_refresh(false),
+                            Task::perform(
+                                async move { core1.check_tools().await.map_err(|e| e.to_string()) },
+                                Message::ToolsChecked,
+                            ),
+                            Task::perform(
+                                async move {
+                                    core2
+                                        .detect_encoders(false)
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                },
+                                Message::EncodersDetected,
+                            ),
+                        ]);
+                    }
+                    Err(err) => {
+                        self.settings_state.save_message = Some((
+                            format!("{}: {err}", pick(self.lang(), "Fehler", "Error")),
+                            true,
+                        ));
+                    }
+                }
+            }
+
+            Message::ToolsChecked(res) => {
+                self.settings_state.checking_tools = false;
+                if let Ok(ts) = res {
+                    self.settings_state.tools_status = Some(ts);
+                }
+            }
+
+            Message::EncodersDetected(res) => {
+                self.settings_state.checking_encoders = false;
+                self.settings_state.encoder_caps = res.ok();
+            }
+
+            Message::ToolDownloaded(res) => {
+                self.settings_state.downloading_tool = None;
+                let lang = self.lang();
+                match res {
+                    Ok(dl) => {
+                        let ver = dl
+                            .version
+                            .as_deref()
+                            .map(|v| format!(" ({v})"))
+                            .unwrap_or_default();
+                        self.settings_state.tool_message = Some(match lang {
+                            AppLanguage::De => format!("{} geladen{ver}.", dl.tool),
+                            AppLanguage::En => format!("{} downloaded{ver}.", dl.tool),
+                        });
+                        let core1 = Arc::clone(&self.core);
+                        let core2 = Arc::clone(&self.core);
+                        return Task::batch([
+                            Task::perform(
+                                async move { core1.check_tools().await.map_err(|e| e.to_string()) },
+                                Message::ToolsChecked,
+                            ),
+                            Task::perform(
+                                async move {
+                                    core2
+                                        .detect_encoders(false)
+                                        .await
+                                        .map_err(|e| e.to_string())
+                                },
+                                Message::EncodersDetected,
+                            ),
+                        ]);
+                    }
+                    Err(err) => {
+                        self.settings_state.tool_message = Some(format!(
+                            "{}: {err}",
+                            pick(lang, "Download fehlgeschlagen", "Download failed")
+                        ));
+                    }
+                }
+            }
+
+            Message::TempCleaned(res) => {
+                let lang = self.lang();
+                self.settings_state.cleanup_message = Some(match res {
+                    Ok(rep) => format_cleanup_result(rep.removed_dirs, rep.freed_bytes, lang),
+                    Err(err) => format!(
+                        "{}: {err}",
+                        pick(lang, "Bereinigung fehlgeschlagen", "Cleanup failed")
+                    ),
+                });
+            }
+
+            Message::SchedulerActionDone(res) => {
+                if let Ok(snap) = res {
+                    self.scheduler = snap;
+                }
+                return self.trigger_refresh(false);
+            }
+
+            Message::AbortDone => {
+                self.scheduler = self.core.get_scheduler_snapshot();
+                return self.trigger_refresh(false);
+            }
+
+            Message::ActionRefreshed(res) => {
+                if let Err(err) = res {
+                    self.load_error = Some(err);
+                }
+                return self.trigger_refresh(false);
+            }
+
+            Message::UpdateChecked { silent, result } => {
+                self.checking_update = false;
+                let lang = self.lang();
+                match result {
+                    Ok(Some(upd)) => {
+                        self.update_status_text = Some(match lang {
+                            AppLanguage::De => format!("Neue Version v{} verfügbar.", upd.version),
+                            AppLanguage::En => format!("New version v{} available.", upd.version),
+                        });
+                        self.pending_update = Some(upd);
+                    }
+                    Ok(None) => {
+                        self.pending_update = None;
+                        if !silent {
+                            self.update_status_text = Some(
+                                pick(
+                                    lang,
+                                    "Bitcrimp ist auf dem neuesten Stand.",
+                                    "Bitcrimp is up to date.",
+                                )
+                                .to_string(),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if !silent {
+                            self.update_status_text = Some(match lang {
+                                AppLanguage::De => format!(
+                                    "Update-Prüfung nicht möglich (GitHub Release fehlt oder offline): {err}"
+                                ),
+                                AppLanguage::En => format!(
+                                    "Update check failed (GitHub release missing or offline): {err}"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+
+            Message::UpdateInstalled(res) => {
+                match res {
+                    Ok(()) => {
+                        // Installer wurde gestartet; App sauber herunterfahren
+                        let core = Arc::clone(&self.core);
+                        return Task::perform(
+                            async move {
+                                core.abort_and_cleanup().await;
+                            },
+                            |_| Message::Noop,
+                        )
+                        .chain(iced::exit());
+                    }
+                    Err(err) => {
+                        let lang = self.lang();
+                        let msg = match lang {
+                            AppLanguage::De => format!("Update-Installation fehlgeschlagen: {err}"),
+                            AppLanguage::En => format!("Update installation failed: {err}"),
+                        };
+                        self.update_status_text = Some(msg.clone());
+                        self.update_install_error = Some(msg);
+                        self.update_progress_pct = None;
+                        self.installing_update = false;
+                    }
+                }
+            }
+
+            Message::RevealResult(res) => {
+                if let Err(err) = res {
+                    let lang = self.lang();
+                    self.load_error = Some(match lang {
+                        AppLanguage::De => {
+                            format!("Ordner konnte nicht im Explorer geöffnet werden: {err}")
+                        }
+                        AppLanguage::En => format!("Could not open folder in Explorer: {err}"),
+                    });
+                }
+            }
+
+            Message::ConfirmAccept => {
+                let Some(kind) = self.confirm_modal.take() else {
+                    return Task::none();
+                };
+                match kind {
+                    ConfirmModal::AbortScheduler => {
+                        let core = Arc::clone(&self.core);
+                        return Task::perform(
+                            async move {
+                                core.abort_and_cleanup().await;
+                            },
+                            |_| Message::AbortDone,
+                        );
+                    }
+                    ConfirmModal::ClearQueue(_) => {
+                        let core = Arc::clone(&self.core);
+                        self.queue_state.selected_ids.clear();
+                        return Task::perform(
+                            async move {
+                                core.clear_queue().await.map_err(|e| e.to_string())?;
+                                Ok(())
+                            },
+                            Message::ActionRefreshed,
+                        );
+                    }
+                    ConfirmModal::ClearHistory => {
+                        let core = Arc::clone(&self.core);
+                        return Task::perform(
+                            async move {
+                                core.clear_history().await.map_err(|e| e.to_string())?;
+                                Ok(())
+                            },
+                            Message::ActionRefreshed,
+                        );
+                    }
+                    ConfirmModal::ClearSkipList => {
+                        let core = Arc::clone(&self.core);
+                        return Task::perform(
+                            async move {
+                                core.clear_skip_list().await.map_err(|e| e.to_string())?;
+                                Ok(())
+                            },
+                            Message::ActionRefreshed,
+                        );
+                    }
+                    ConfirmModal::EnableReplaceMode => {
+                        self.settings_state.draft.dry_run = false;
+                        self.settings_state.draft.replace_originals = true;
+                    }
+                }
+            }
+
+            Message::ConfirmCancel => {
+                self.confirm_modal = None;
+            }
+
+            Message::CloseLogModal => {
+                self.log_modal = None;
+            }
+
+            Message::CopyLogModal => {
+                if let Some(modal) = &mut self.log_modal {
+                    modal.copied = true;
+                    return iced::clipboard::write(modal.body.clone());
+                }
+            }
+
+            Message::CloseChangelogModal => {
+                self.changelog_open = false;
+            }
+
+            Message::KeyboardModifiers(mods) => {
+                self.shift_held = mods.shift();
+            }
+
+            Message::EscapePressed => {
+                if self.confirm_modal.is_some() {
+                    self.confirm_modal = None;
+                } else if self.log_modal.is_some() {
+                    self.log_modal = None;
+                } else if self.changelog_open {
+                    self.changelog_open = false;
+                }
+            }
+
+            Message::WindowEvent(id, ev) => match ev {
+                window::Event::FileHovered(_) => {
+                    self.queue_state.is_drag_over = true;
+                }
+                window::Event::FilesHoveredLeft => {
+                    self.queue_state.is_drag_over = false;
+                }
+                window::Event::FileDropped(path) => {
+                    self.queue_state.is_drag_over = false;
+                    let folder = if path.is_dir() {
+                        path
+                    } else {
+                        path.parent().map(PathBuf::from).unwrap_or(path)
+                    };
+                    let folder_str = folder.to_string_lossy().into_owned();
+                    if self.scanning {
+                        if !self.pending_drop_paths.contains(&folder_str) {
+                            self.pending_drop_paths.push(folder_str);
+                        }
+                    } else {
+                        self.active_section = NavSection::Queue;
+                        return self.start_scan_paths(vec![folder_str]);
+                    }
+                }
+                window::Event::CloseRequested if !self.shutting_down_window => {
+                    self.shutting_down_window = true;
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move {
+                            core.scheduler.graceful_shutdown().await;
+                            id
+                        },
+                        Message::GracefulExitReady,
+                    );
+                }
+                _ => {}
+            },
+
+            Message::GracefulExitReady(id) => {
+                return window::close(id);
+            }
+
+            Message::Noop => {}
+        }
+
+        Task::none()
+    }
+
+    pub fn view(&self) -> Element<'_, Message> {
+        let tokens = self.tokens();
+        let lang = self.lang();
+
+        let queue_open_count = self.summary.as_ref().map(|s| s.pending_count).unwrap_or(0)
+            + self
+                .summary
+                .as_ref()
+                .map(|s| s.active_count)
+                .unwrap_or(0)
+                .max(self.scheduler.active_workers.len() as i64);
+
+        let version = self
+            .app_info
+            .as_ref()
+            .map(|i| i.version.as_str())
+            .unwrap_or(env!("CARGO_PKG_VERSION"));
+
+        let sidebar_el = sidebar::view(
+            self.active_section,
+            version,
+            self.settings.dry_run,
+            queue_open_count,
+            self.scheduler.state,
+            self.pending_update.is_some(),
+            lang,
+            tokens,
+        )
+        .map(Message::Sidebar);
+
+        let mut main_col = Column::new().spacing(12).width(Length::Fill);
+
+        if let Some(err) = &self.load_error {
+            main_col = main_col.push(
+                container(text(err.as_str()).size(12).color(tokens.status_err))
+                    .width(Length::Fill)
+                    .padding([8, 12])
+                    .style(banner_style(tokens, Tone::Err)),
+            );
+        }
+
+        let section_view: Element<'_, Message> = match self.active_section {
+            NavSection::Dashboard => dashboard::view(
+                self.summary.as_ref(),
+                &self.scheduler,
+                &self.history,
+                &self.telemetry,
+                self.telemetry_mode,
+                self.savings_mode,
+                self.pending_update.as_ref(),
+                self.installing_update,
+                self.update_progress_pct,
+                self.update_install_error.as_deref(),
+                self.pending_update
+                    .as_ref()
+                    .is_some_and(|u| self.dismissed_update_version.as_deref() == Some(&u.version)),
+                self.anim_phase,
+                lang,
+                tokens,
+            )
+            .map(Message::Dashboard),
+            NavSection::Queue => queue::view(
+                &self.queue_state,
+                &self.queue_jobs,
+                self.scanning,
+                self.scan_progress.as_ref(),
+                self.last_scan_report.as_ref(),
+                &self.output_path_by_source,
+                self.anim_phase,
+                lang,
+                tokens,
+            )
+            .map(Message::Queue),
+            NavSection::History => history::view(
+                &self.history_state,
+                &self.history,
+                &self.skip_list,
+                lang,
+                tokens,
+            )
+            .map(Message::History),
+            NavSection::Pipeline => pipeline::view(&self.settings, lang, tokens)
+                .map(Message::Pipeline),
+            NavSection::Settings => settings::view(
+                &self.settings_state,
+                self.app_info.as_ref(),
+                self.pending_update.as_ref(),
+                self.update_status_text.as_deref(),
+                self.checking_update,
+                self.installing_update,
+                self.update_progress_pct,
+                lang,
+                tokens,
+            )
+            .map(Message::Settings),
+        };
+
+        main_col = main_col.push(section_view);
+
+        let main_scroll = scrollable(
+            container(main_col)
+                .width(Length::Fill)
+                .padding(16),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(scrollable_style(tokens));
+
+        let mut base: Element<'_, Message> = container(
+            row![sidebar_el, main_scroll]
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(canvas_style(tokens))
+        .into();
+
+        if self.changelog_open {
+            base = changelog_modal_overlay(
+                base,
+                version,
+                self.pending_update.as_ref(),
+                lang,
+                Message::CloseChangelogModal,
+                tokens,
+            );
+        }
+
+        if let Some(modal) = &self.log_modal {
+            base = log_modal_overlay(
+                base,
+                modal.title.clone(),
+                modal.subtitle.clone(),
+                modal.body.clone(),
+                modal.copied,
+                lang,
+                Message::CopyLogModal,
+                Message::CloseLogModal,
+                tokens,
+            );
+        }
+
+        if let Some(confirm) = &self.confirm_modal {
+            let (title, desc, confirm_lbl, destructive) = match confirm {
+                ConfirmModal::AbortScheduler => (
+                    pick(
+                        lang,
+                        "Laufende Jobs sofort abbrechen?",
+                        "Abort running jobs immediately?",
+                    )
+                    .to_string(),
+                    pick(
+                        lang,
+                        "Alle aktiven ab-av1- und FFmpeg-Prozesse werden beendet, unterbrochene Jobs wieder auf 'Wartend' gesetzt und temporäre Arbeitsordner auf RAM-Disk und SSD aufgeräumt.",
+                        "All active ab-av1 and FFmpeg processes will be terminated, interrupted jobs reset to 'Queued', and temporary folders on RAM disk and SSD cleaned up.",
+                    )
+                    .to_string(),
+                    pick(lang, "Sofort abbrechen", "Abort Immediately").to_string(),
+                    true,
+                ),
+                ConfirmModal::ClearQueue(cnt) => (
+                    pick(lang, "Gesamte Warteschlange leeren?", "Clear entire queue?")
+                        .to_string(),
+                    match lang {
+                        AppLanguage::De => format!(
+                            "Es werden {cnt} nicht-aktive Einträge aus der Warteschlange entfernt. Gerade laufende Worker bleiben unberührt."
+                        ),
+                        AppLanguage::En => format!(
+                            "{cnt} non-active entries will be removed from the queue. Currently running workers remain untouched."
+                        ),
+                    },
+                    pick(lang, "Warteschlange leeren", "Clear Queue").to_string(),
+                    true,
+                ),
+                ConfirmModal::ClearHistory => (
+                    pick(lang, "Gesamten Verlauf leeren?", "Clear entire history?")
+                        .to_string(),
+                    pick(
+                        lang,
+                        "Alle Verlaufs- und Statistik-Einträge werden unwiderruflich aus SQLite gelöscht. Videos auf deinen Laufwerken bleiben unberührt.",
+                        "All history and statistics entries will be permanently deleted from SQLite. Video files on your drives remain untouched.",
+                    )
+                    .to_string(),
+                    pick(lang, "Verlauf leeren", "Clear History").to_string(),
+                    true,
+                ),
+                ConfirmModal::ClearSkipList => (
+                    pick(
+                        lang,
+                        "Gesamte Merkliste zurücksetzen?",
+                        "Reset entire Skip List?",
+                    )
+                    .to_string(),
+                    pick(
+                        lang,
+                        "Alle gemerkten Dateien werden beim nächsten Ordner-Scan erneut geprüft.",
+                        "All remembered files will be re-evaluated on the next folder scan.",
+                    )
+                    .to_string(),
+                    pick(lang, "Alle zurücksetzen", "Reset All").to_string(),
+                    true,
+                ),
+                ConfirmModal::EnableReplaceMode => {
+                    let fmt = self.settings_state.draft.output_format.extension();
+                    (
+                        pick(
+                            lang,
+                            "Ersetzen-Modus wirklich aktivieren?",
+                            "Really enable Replace Mode?",
+                        )
+                        .to_string(),
+                        match lang {
+                            AppLanguage::De => format!(
+                                "Wenn du den Testmodus verlässt, werden Originaldateien nach erfolgreicher Konvertierung und Prüfung (Laufzeit, Mindestersparnis, *_tmp.{fmt} + exakter Byte-Vergleich) endgültig gelöscht."
+                            ),
+                            AppLanguage::En => format!(
+                                "When leaving Dry-Run Mode, original files will be permanently deleted after conversion and verification (duration, minimum savings, *_tmp.{fmt} + exact byte comparison)."
+                            ),
+                        },
+                        pick(lang, "Ersetzen-Modus aktivieren", "Enable Replace Mode").to_string(),
+                        true,
+                    )
+                }
+            };
+
+            base = confirm_dialog_overlay(
+                base,
+                title,
+                desc,
+                confirm_lbl,
+                pick(lang, "Abbrechen", "Cancel"),
+                destructive,
+                Message::ConfirmAccept,
+                Message::ConfirmCancel,
+                tokens,
+            );
+        }
+
+        base
+    }
+
+    fn set_history(&mut self, history: Vec<JobHistoryEntry>) {
+        let mut map = HashMap::new();
+        for item in &history {
+            if matches!(
+                item.status,
+                crate::models::HistoryStatus::Replaced
+                    | crate::models::HistoryStatus::DryRunSaved
+            ) && let Some(out_p) = &item.output_path
+            {
+                map.entry(item.source_path.clone())
+                    .or_insert_with(|| out_p.clone());
+            }
+        }
+        self.output_path_by_source = map;
+        self.history = history;
+    }
+
+    fn trigger_refresh(&mut self, force_all: bool) -> Task<Message> {
+        if self.refresh_in_flight {
+            self.refresh_pending = true;
+            return Task::none();
+        }
+        self.refresh_in_flight = true;
+        let active = self.active_section;
+        let need_queue = force_all || active == NavSection::Queue;
+        let need_hist =
+            force_all || active == NavSection::History || active == NavSection::Dashboard;
+        let need_skip = force_all || active == NavSection::History;
+
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                let summary = core
+                    .get_dashboard_summary()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let queue = if need_queue {
+                    Some(core.get_queue_jobs().await.map_err(|e| e.to_string())?)
+                } else {
+                    None
+                };
+                let history = if need_hist {
+                    Some(
+                        core.get_history(Some(300))
+                            .await
+                            .map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    None
+                };
+                let skips = if need_skip {
+                    Some(core.get_skip_list().await.map_err(|e| e.to_string())?)
+                } else {
+                    None
+                };
+                Ok(RefreshPayload {
+                    summary,
+                    queue,
+                    history,
+                    skips,
+                })
+            },
+            Message::Refreshed,
+        )
+    }
+
+    fn save_settings_async(&self, updated: AppSettings) -> Task<Message> {
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.update_settings(updated)
+                    .await
+                    .map(Box::new)
+                    .map_err(|e| e.to_string())
+            },
+            Message::SettingsSaved,
+        )
+    }
+
+    fn start_scan_paths(&mut self, paths: Vec<String>) -> Task<Message> {
+        if paths.is_empty() {
+            return Task::none();
+        }
+        self.scanning = true;
+        self.load_error = None;
+        let initial = ScanProgress {
+            folder_path: paths[0].clone(),
+            phase: ScanPhase::Discovering,
+            discovered_files: 0,
+            processed_files: 0,
+            total_files: 0,
+            enqueued_count: 0,
+            skipped_count: 0,
+            error_count: 0,
+            current_file: None,
+        };
+        self.scan_progress = Some(initial.clone());
+        if let Ok(mut guard) = self.scan_progress_shared.lock() {
+            *guard = Some(initial);
+        }
+
+        let core = Arc::clone(&self.core);
+        let shared = Arc::clone(&self.scan_progress_shared);
+
+        Task::perform(
+            async move {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let fwd = tokio::spawn(async move {
+                    while let Some(prog) = rx.recv().await {
+                        if let Ok(mut g) = shared.lock() {
+                            *g = Some(prog);
+                        }
+                    }
+                });
+
+                let mut latest: Option<ScanReport> = None;
+                for folder in paths {
+                    let rep = core
+                        .scan_folder(folder, Some(tx.clone()))
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    latest = Some(rep);
+                }
+                drop(tx);
+                let _ = fwd.await;
+                latest.ok_or_else(|| "Kein Scan-Bericht erzeugt".to_string())
+            },
+            Message::ScanFinished,
+        )
+    }
+
+    fn spawn_reveal_path(&mut self, path: String) -> Task<Message> {
+        self.load_error = None;
+        let core = Arc::clone(&self.core);
+        Task::perform(
+            async move {
+                core.reveal_in_explorer(path)
+                    .await
+                    .map_err(|e| e.to_string())
+            },
+            Message::RevealResult,
+        )
+    }
+
+    fn spawn_update_check(&mut self, silent: bool) -> Task<Message> {
+        self.checking_update = true;
+        self.update_install_error = None;
+        if !silent {
+            self.update_status_text = None;
+        }
+        let ver = self
+            .app_info
+            .as_ref()
+            .map(|i| i.version.as_str())
+            .unwrap_or(env!("CARGO_PKG_VERSION"))
+            .to_string();
+
+        Task::perform(
+            async move { updater::check_for_update(&ver).await },
+            move |result| Message::UpdateChecked { silent, result },
+        )
+    }
+
+    fn spawn_install_update(&mut self) -> Task<Message> {
+        let Some(upd) = self.pending_update.clone() else {
+            return Task::none();
+        };
+        self.installing_update = true;
+        self.update_install_error = None;
+        self.update_progress_pct = Some(0.0);
+        self.update_progress_shared.store(0, Ordering::Relaxed);
+
+        let shared_pct = Arc::clone(&self.update_progress_shared);
+        Task::perform(
+            async move {
+                updater::download_and_launch_installer(&upd, |pct| {
+                    let permille = (pct.clamp(0.0, 100.0) * 10.0).round() as u32;
+                    shared_pct.store(permille, Ordering::Relaxed);
+                })
+                .await
+                .map(|_| ())
+            },
+            Message::UpdateInstalled,
+        )
+    }
+}

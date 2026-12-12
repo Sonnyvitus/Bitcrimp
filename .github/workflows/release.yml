@@ -16,32 +16,63 @@ jobs:
       - name: Repository auschecken
         uses: actions/checkout@v4
 
-      - name: Node.js einrichten
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
       - name: Rust-Toolchain einrichten
         uses: dtolnay/rust-toolchain@stable
 
       - name: Rust-Cache laden
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: './src-tauri -> target'
 
-      - name: Frontend-Abhängigkeiten installieren
-        run: npm ci
+      - name: Alle Rust-Tests ausführen
+        run: cargo test
 
-      - name: NSIS-Installer, Signatur und latest.json bauen & veröffentlichen
-        uses: tauri-apps/tauri-action@v0
+      - name: Release-Binary bauen (100 % natives Rust)
+        run: cargo build --release
+
+      - name: NSIS-Installer und latest.json erzeugen
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $ver = $Matches[1]
+          } else {
+            throw "Version in Cargo.toml nicht gefunden"
+          }
+
+          makensis /DVERSION=$ver installer/bitcrimp.nsi
+          $setupName = "Bitcrimp_${ver}_x64-setup.exe"
+          Move-Item -Path "installer\$setupName" -Destination $setupName -Force
+
+          $hash = (Get-FileHash -Path $setupName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $downloadUrl = "https://github.com/${{ github.repository }}/releases/download/v${ver}/$setupName"
+
+          $manifest = [ordered]@{
+            version = $ver
+            pub_date = $pubDate
+            notes = "Siehe CHANGELOG.md für alle Änderungen dieser Version."
+            url = $downloadUrl
+            sha256 = $hash
+            platforms = @{
+              "windows-x86_64" = @{
+                url = $downloadUrl
+              }
+            }
+          } | ConvertTo-Json -Depth 4
+          Set-Content -Path "latest.json" -Value $manifest -Encoding utf8
+
+          "SETUP_FILE=$setupName" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: GitHub Release veröffentlichen
+        uses: softprops/action-gh-release@v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         with:
-          tagName: v__VERSION__
-          releaseName: Bitcrimp v__VERSION__
-          releaseBody: 'Siehe CHANGELOG.md für alle Änderungen dieser Version.'
-          releaseDraft: false
+          tag_name: v${{ env.VERSION }}
+          name: Bitcrimp v${{ env.VERSION }}
+          body: 'Siehe CHANGELOG.md für alle Änderungen dieser Version.'
+          draft: false
           prerelease: false
-          args: --bundles nsis
+          files: |
+            ${{ env.SETUP_FILE }}
+            latest.json

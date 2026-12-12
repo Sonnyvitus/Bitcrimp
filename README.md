@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="src-tauri/icons/128x128.png" alt="Bitcrimp Logo" width="96" height="96" />
+<img src="assets/icons/128x128.png" alt="Bitcrimp Logo" width="96" height="96" />
 
 # Bitcrimp
 
@@ -11,7 +11,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/Sonnyvitus/Bitcrimp?style=for-the-badge&color=2563eb&label=Release)](https://github.com/Sonnyvitus/Bitcrimp/releases/latest)
 [![License](https://img.shields.io/badge/License-Apache--2.0-16a34a?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0ea5e9?style=for-the-badge&logo=windows)](https://github.com/Sonnyvitus/Bitcrimp/releases/latest)
-[![Stack](https://img.shields.io/badge/Tauri%202-Rust%20%2B%20React-f59e0b?style=for-the-badge&logo=tauri)](https://tauri.app/)
+[![Stack](https://img.shields.io/badge/100%25%20Rust-Iced%200.14%20(wgpu)-f59e0b?style=for-the-badge&logo=rust)](https://iced.rs/)
 
 [![Codecs](https://img.shields.io/badge/Codecs-AV1%20%C2%B7%20HEVC%20%C2%B7%20H.264-6366f1?style=flat-square)](#hardware--codec-matrix)
 [![Backends](https://img.shields.io/badge/Hardware-NVIDIA%20NVENC%20%C2%B7%20Intel%20QSV%20%C2%B7%20AMD%20AMF%20%C2%B7%20CPU-10b981?style=flat-square)](#hardware--codec-matrix)
@@ -74,10 +74,10 @@ flowchart LR
 |---|---|
 | **Smart Automation** | Accelerated sample search (`Balanced`, `Fast`, `Thorough`), automatic deinterlacing (`idet` → `bwdif` below 4K), Smart Audio (`Auto` → Opus/Passthrough), **optional audio & subtitle language filters**, and `aresample=async=1` against broken audio timestamps. |
 | **Container & Error Guard** | Strips embedded cover images (`attached_pic`) and losslessly remuxes legacy containers (`.wmv`, `.asf`, `.avi`, `.flv`, `.mpg`, `.mpeg`, `.vob`) to MKV before `ab-av1`. |
-| **Live Dashboard** | 5-step worker progress bar (`1. Stage` → `2. Analyze` → `3. Encode` → `4. Verify` → `5. NAS`), per-second GPU/VRAM/CPU/RAM telemetry, and dynamic worker limits. |
+| **Live Dashboard** | GPU-accelerated live charts (2-min FPS / GPU / CPU / VRAM timeline & per-video savings chart with hover tooltips), 5-step worker progress bar, per-second hardware gauges, and dynamic worker limits. |
 | **NAS & RAM Disk Workflow** | Atomic staging to a RAM disk with automatic SSD fallback, serialized NAS I/O lock, and exact byte-size verification before replacing originals. |
 | **Queue & History** | Instant drag-and-drop folder scanning, searchable/sortable history with log viewer, Windows Explorer reveal, and **one-click retry for failed videos** directly from History. |
-| **Tool Manager & Updates** | One-click download of `ab-av1` and `ffmpeg`/`ffprobe`, bilingual UI (**EN / DE**, light/dark theme), in-app changelog modal, and signed GitHub auto-updater. |
+| **Tool Manager & Updates** | One-click download of `ab-av1` and `ffmpeg`/`ffprobe`, bilingual UI (**EN / DE**, system light/dark theme), in-app changelog modal, and native GitHub auto-updater with SHA-256 verification. |
 
 ---
 
@@ -96,7 +96,7 @@ flowchart LR
 3. Verify target codec (default: `AV1`), output format (`MKV`/`MP4`), and backend (`Automatic`), add a media folder to the queue, and start in **Dry-Run Mode** first.
 
 > [!NOTE]
-> **Auto-Updater:** New releases are published via GitHub Releases with signed `latest.json` manifests. Bitcrimp checks for updates on startup and can install them directly from the app.
+> **Auto-Updater:** New releases are published via GitHub Releases with `latest.json` manifests and SHA-256 verification. Bitcrimp checks for updates on startup and can install them directly from the app.
 
 ---
 
@@ -105,23 +105,20 @@ flowchart LR
 <details>
 <summary>Show commands for local development, tests, and NSIS installer build</summary>
 
-Requirements: **Node.js** (v20.19+ / v22.12+), **Rust toolchain** (`stable`), and Tauri Windows prerequisites (WebView2 & MSVC Build Tools).
+Requirements: **Rust toolchain** (`stable`, MSVC target on Windows) — no Node.js or WebView2 required. Optional for installer builds: **NSIS** (`makensis`).
 
 ```powershell
-# Install dependencies
-npm install
+# Run all unit tests
+cargo test
 
-# Start development mode
-npm run tauri dev
+# Start debug build
+cargo run
 
-# Type-check & build frontend
-npm run build
+# Build optimized native Windows release binary
+cargo build --release
 
-# Run Rust unit tests
-cargo test --manifest-path src-tauri/Cargo.toml
-
-# Build signed Windows NSIS installer
-npx tauri build --bundles nsis
+# Build NSIS installer (requires makensis)
+makensis /DVERSION=1.2.0 installer/bitcrimp.nsi
 ```
 
 </details>
