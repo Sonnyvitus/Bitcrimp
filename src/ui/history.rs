@@ -4,7 +4,7 @@ use iced::widget::{
 use iced::{Alignment, Element, Length};
 
 use crate::models::{
-    AppLanguage, DashboardSummary, HistoryStatus, JobHistoryEntry, SkipListEntry,
+    AppLanguage, DashboardSummary, HistoryStatus, JobHistoryEntry, SkipListEntry, SkipReason,
 };
 use crate::ui::i18n::{
     format_decimal, format_duration_f64_hms, format_gb_precise, format_history_short_reason,
@@ -95,12 +95,52 @@ impl std::fmt::Display for HistFilterOption {
     }
 }
 
-fn history_status_tone(status: HistoryStatus) -> Tone {
-    match status {
+fn classify_low_savings_tone(details: Option<&str>, savings_pct: Option<f64>) -> Tone {
+    let normalized = details.unwrap_or("").trim().to_lowercase();
+    if normalized.contains("höchster getesteter qualität")
+        || normalized.contains("highest tested quality")
+    {
+        return Tone::Purple;
+    }
+    if savings_pct.is_some_and(|v| v.is_finite() && v < 0.0)
+        || normalized.contains("größer")
+        || normalized.contains("larger")
+    {
+        return Tone::DeepWarn;
+    }
+    if normalized.contains("codec ist bereits")
+        || normalized.contains("codec is already")
+        || normalized.contains("kleiner als 1 mb")
+        || normalized.contains("smaller than 1 mb")
+        || normalized.contains("manuell")
+        || normalized.contains("manual")
+    {
+        return Tone::Neutral;
+    }
+    Tone::Warn
+}
+
+fn history_entry_tone(entry: &JobHistoryEntry) -> Tone {
+    match entry.status {
         HistoryStatus::Replaced => Tone::Ok,
         HistoryStatus::DryRunSaved => Tone::Accent,
-        HistoryStatus::Skipped => Tone::Warn,
         HistoryStatus::Failed => Tone::Err,
+        HistoryStatus::Skipped => {
+            classify_low_savings_tone(entry.error_log.as_deref(), entry.savings_pct)
+        }
+    }
+}
+
+fn skip_entry_tone(entry: &SkipListEntry) -> Tone {
+    match entry.reason {
+        SkipReason::VerificationFailed => Tone::Err,
+        SkipReason::NameCollision => Tone::Accent,
+        SkipReason::AlreadyTargetCodec | SkipReason::DiscStructure | SkipReason::ManualSkip => {
+            Tone::Neutral
+        }
+        SkipReason::LowSavings => {
+            classify_low_savings_tone(entry.details.as_deref(), entry.predicted_savings_pct)
+        }
     }
 }
 
@@ -632,14 +672,22 @@ pub fn view<'a>(
                             .into()
                     };
 
+                    let entry_tone = history_entry_tone(item);
+                    let (_, _, tone_fg) = tokens.tone_colors(entry_tone);
+
                     let savings_cell: Element<'a, HistoryMsg> =
                         if item.status == HistoryStatus::Skipped
                             || item.savings_pct.is_some_and(|v| v < 0.0)
                         {
+                            let cell_color = if item.savings_pct.is_some_and(|v| v.is_finite()) {
+                                tone_fg
+                            } else {
+                                tokens.text_muted
+                            };
                             text(format_predicted_savings(item.savings_pct, lang))
                                 .size(11)
                                 .font(MONO_FONT)
-                                .color(tokens.status_warn)
+                                .color(cell_color)
                                 .into()
                         } else if let Some(pct) = item.savings_pct {
                             let s = format_decimal(pct, 1, lang);
@@ -674,7 +722,7 @@ pub fn view<'a>(
                         row![
                             badge(
                                 format_history_status(item.status, lang),
-                                history_status_tone(item.status),
+                                entry_tone,
                                 tokens
                             ),
                             help_tip(build_status_tooltip(item, lang), tokens),
@@ -688,12 +736,7 @@ pub fn view<'a>(
                         item.savings_pct,
                         lang,
                     ) {
-                        let reason_col = if item.status == HistoryStatus::Failed {
-                            tokens.status_err
-                        } else {
-                            tokens.text_muted
-                        };
-                        status_col = status_col.push(text(short_reason).size(11).color(reason_col));
+                        status_col = status_col.push(text(short_reason).size(11).color(tone_fg));
                     }
 
                     let mut actions = Row::new()
@@ -723,7 +766,7 @@ pub fn view<'a>(
                         let (ic, ic_color, tip) = if item.status == HistoryStatus::Skipped {
                             (
                                 Icon::Info,
-                                tokens.status_warn,
+                                tone_fg,
                                 pick(
                                     lang,
                                     "Grund für das Überspringen anzeigen",
@@ -733,7 +776,7 @@ pub fn view<'a>(
                         } else {
                             (
                                 Icon::FileWarning,
-                                tokens.status_err,
+                                tone_fg,
                                 pick(
                                     lang,
                                     "Fehler-/Status-Log anzeigen",
@@ -946,13 +989,21 @@ pub fn view<'a>(
                     .spacing(6)
                     .align_y(Alignment::Center);
 
+                    let skip_tone = skip_entry_tone(item);
+                    let (_, _, skip_fg) = tokens.tone_colors(skip_tone);
+                    let skip_savings_color = if item.predicted_savings_pct.is_some_and(|v| v.is_finite()) {
+                        skip_fg
+                    } else {
+                        tokens.text_muted
+                    };
+
                     table_col = table_col.push(
                         container(
                             row![
                                 container(file_col).width(Length::FillPortion(4)),
                                 container(badge(
                                     format_skip_reason(item.reason, lang),
-                                    Tone::Warn,
+                                    skip_tone,
                                     tokens
                                 ))
                                 .width(Length::Fixed(160.0)),
@@ -960,7 +1011,7 @@ pub fn view<'a>(
                                     text(format_predicted_savings(item.predicted_savings_pct, lang))
                                         .size(11)
                                         .font(MONO_FONT)
-                                        .color(tokens.text),
+                                        .color(skip_savings_color),
                                 )
                                 .width(Length::Fixed(140.0)),
                                 container(
@@ -1003,4 +1054,82 @@ pub fn view<'a>(
     }
 
     root.into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_history_entry(
+        status: HistoryStatus,
+        savings_pct: Option<f64>,
+        error_log: Option<&str>,
+    ) -> JobHistoryEntry {
+        JobHistoryEntry {
+            id: "test".to_string(),
+            source_path: "C:\\video.mp4".to_string(),
+            output_path: None,
+            file_name: "video.mp4".to_string(),
+            old_size_bytes: 1_000_000,
+            new_size_bytes: None,
+            savings_bytes: 0,
+            savings_pct,
+            determined_cq: None,
+            quality_metric: None,
+            quality_score: None,
+            encoder_profile: None,
+            duration_secs: 0.0,
+            status,
+            error_log: error_log.map(str::to_string),
+            finished_at: "2026-12-12T12:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn maps_history_entries_to_distinct_semantic_tones() {
+        assert_eq!(
+            history_entry_tone(&dummy_history_entry(HistoryStatus::Replaced, Some(45.0), None)),
+            Tone::Ok
+        );
+        assert_eq!(
+            history_entry_tone(&dummy_history_entry(HistoryStatus::DryRunSaved, Some(45.0), None)),
+            Tone::Accent
+        );
+        assert_eq!(
+            history_entry_tone(&dummy_history_entry(HistoryStatus::Failed, None, Some("boom"))),
+            Tone::Err
+        );
+        assert_eq!(
+            history_entry_tone(&dummy_history_entry(
+                HistoryStatus::Skipped,
+                Some(-12.5),
+                Some("wäre ca. 12,5 % größer")
+            )),
+            Tone::DeepWarn
+        );
+        assert_eq!(
+            history_entry_tone(&dummy_history_entry(
+                HistoryStatus::Skipped,
+                Some(2.1),
+                Some("nur ca. 2,1 % Platzersparnis möglich (Minimum: 5 %)")
+            )),
+            Tone::Warn
+        );
+        assert_eq!(
+            history_entry_tone(&dummy_history_entry(
+                HistoryStatus::Skipped,
+                None,
+                Some("Dein Qualitätsziel (VMAF 95,5) wurde selbst bei höchster getesteter Qualität (CQ 18: VMAF 94,3) nicht erreicht.")
+            )),
+            Tone::Purple
+        );
+        assert_eq!(
+            history_entry_tone(&dummy_history_entry(
+                HistoryStatus::Skipped,
+                None,
+                Some("Übersprungen: Codec ist bereits 'av1'")
+            )),
+            Tone::Neutral
+        );
+    }
 }

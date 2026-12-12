@@ -4,6 +4,14 @@ Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
 ## [Unreleased]
 
+## [1.2.4] – 2026-12-12
+
+### Behoben
+- **Widersprüchliche Ersparnis-Meldungen bei übersprungenen Videos (`src/media/ab_av1.rs`, `src/media/mod.rs`, `src/ui/i18n.rs`):** Nach einem Abbruch der `crf-search`-Stichprobe wertet Bitcrimp jetzt alle getesteten Stichproben statt blind dem letzten Zwischenversuch aus. Hatte ein Versuch das Qualitätsziel erreicht, wird nur dessen (tatsächlich unter dem Minimum liegende) Ersparnis gemeldet; wurde das Qualitätsziel bei keinem getesteten CQ erreicht, erscheint eine klare Meldung mit maximal erreichtem CQ/Score statt einer irreführenden Ersparnis-Zahl.
+
+### Geändert
+- **Klare Farbcodierung in Verlauf & Merkliste (`src/ui/theme.rs`, `src/ui/history.rs`):** Unterschiedliche Status- und Überspring-Gründe erhalten eigene ruhige Semantik-Farben (Grün: Ersetzt, Blau: Testmodus/Namenskollision, Rot: Fehler/Prüfung fehlgeschlagen, Amber: Ersparnis unter Minimum, Rostorange: Wäre größer als Original, Violett: Qualitätsziel nicht erreichbar, Grau: Bereits Ziel-Codec/Zu klein/Manuell) über Status-Badge, Kurzbegründung, Ersparnis-Wert und Log-Button.
+
 ## [1.2.3] – 2026-12-12
 
 ### Behoben

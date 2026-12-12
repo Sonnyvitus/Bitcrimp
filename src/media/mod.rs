@@ -124,6 +124,29 @@ pub fn format_insufficient_savings_reason(
     }
 }
 
+/// Erzeugt eine klare Begründung in der gewählten Sprache (`de`/`en`), wenn selbst bei der
+/// höchsten getesteten Qualitätsstufe im Suchbereich das Qualitätsziel nicht erreicht wurde.
+pub fn format_unreachable_quality_reason(
+    settings: &AppSettings,
+    best_cq: i32,
+    best_score: f64,
+) -> String {
+    let (metric_label, metric_target) = match settings.quality_metric {
+        QualityMetric::Vmaf => ("VMAF", format_decimal(settings.vmaf_target, 1, settings.language)),
+        QualityMetric::Xpsnr => ("XPSNR", format_decimal(settings.xpsnr_target, 1, settings.language)),
+    };
+    let achieved = format_decimal(best_score, 1, settings.language);
+
+    match settings.language {
+        AppLanguage::De => format!(
+            "Kein Fehler – Video wurde zum Schutz übersprungen: Dein Qualitätsziel ({metric_label} {metric_target}) wurde selbst bei höchster getesteter Qualität (CQ {best_cq}: {metric_label} {achieved}) nicht erreicht. Original bleibt unverändert."
+        ),
+        AppLanguage::En => format!(
+            "Not an error – video skipped to protect the original: Your quality target ({metric_label} {metric_target}) could not be reached even at the highest tested quality (CQ {best_cq}: {metric_label} {achieved}). Original remains untouched."
+        ),
+    }
+}
+
 /// Erzeugt eine verständliche Begründung in der gewählten Sprache (`de`/`en`), wenn ein Video
 /// nach dem vollständigen Encode den Größenschutz nicht erfüllt (z. B. Stichprobe lag knapp über
 /// dem Minimum, fertige Datei aber leicht darunter).
@@ -513,14 +536,35 @@ where
 
     let best = match search {
         CrfSearchOutcome::Found(found) => found,
-        CrfSearchOutcome::InsufficientSavings {
-            predicted_savings_pct,
-            ..
-        } => {
+        CrfSearchOutcome::InsufficientSavings { attempts, .. } => {
             lease.remove_staged_input(&working_input);
             let _ = lease.cleanup();
 
-            let reason_message = format_insufficient_savings_reason(settings, predicted_savings_pct);
+            let (predicted_savings_pct, determined_cq, quality_score, reason_message) =
+                match ab_av1::diagnose_failed_crf_search(&attempts, settings) {
+                    ab_av1::CrfSearchSkipDiagnosis::InsufficientSavings {
+                        predicted_savings_pct,
+                        ..
+                    } => (
+                        predicted_savings_pct,
+                        None,
+                        None,
+                        format_insufficient_savings_reason(settings, predicted_savings_pct),
+                    ),
+                    ab_av1::CrfSearchSkipDiagnosis::QualityTargetUnreachable {
+                        best_attempt,
+                        best_score,
+                    } => {
+                        let best_cq = best_attempt.crf.round() as i32;
+                        (
+                            None,
+                            Some(best_cq),
+                            Some(best_score),
+                            format_unreachable_quality_reason(settings, best_cq, best_score),
+                        )
+                    }
+                };
+
             let now = Utc::now().to_rfc3339();
             db.add_skip_entry(&SkipListEntry {
                 source_path: job.source_path.clone(),
@@ -541,9 +585,9 @@ where
                 new_size_bytes: None,
                 savings_bytes: 0,
                 savings_pct: predicted_savings_pct,
-                determined_cq: None,
+                determined_cq,
                 quality_metric: Some(settings.quality_metric.as_str().to_string()),
-                quality_score: None,
+                quality_score,
                 encoder_profile: Some(settings.encoder_profile.as_str().to_string()),
                 duration_secs: started.elapsed().as_secs_f64(),
                 status: HistoryStatus::Skipped,
@@ -957,5 +1001,23 @@ mod tests {
 
         let en_larger = format_post_encode_size_guard_reason(&settings, -3.2);
         assert!(en_larger.contains("3.2% larger"));
+    }
+
+    #[test]
+    fn formats_unreachable_quality_reason_in_de_and_en() {
+        let mut settings = AppSettings::default();
+        settings.quality_metric = QualityMetric::Vmaf;
+        settings.vmaf_target = 95.5;
+
+        let de = format_unreachable_quality_reason(&settings, 18, 94.32);
+        assert!(de.starts_with("Kein Fehler – Video wurde zum Schutz übersprungen:"));
+        assert!(de.contains("VMAF 95,5"));
+        assert!(de.contains("CQ 18: VMAF 94,3"));
+
+        settings.language = AppLanguage::En;
+        let en = format_unreachable_quality_reason(&settings, 18, 94.32);
+        assert!(en.starts_with("Not an error – video skipped to protect the original:"));
+        assert!(en.contains("VMAF 95.5"));
+        assert!(en.contains("CQ 18: VMAF 94.3"));
     }
 }

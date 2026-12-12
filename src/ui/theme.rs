@@ -22,6 +22,8 @@ pub enum Tone {
     Accent,
     Ok,
     Warn,
+    DeepWarn,
+    Purple,
     Err,
 }
 
@@ -47,6 +49,10 @@ pub struct PaletteTokens {
     pub status_ok_bg: Color,
     pub status_warn: Color,
     pub status_warn_bg: Color,
+    pub status_deep_warn: Color,
+    pub status_deep_warn_bg: Color,
+    pub status_purple: Color,
+    pub status_purple_bg: Color,
     pub status_err: Color,
     pub status_err_bg: Color,
     pub chart_vram: Color,
@@ -76,6 +82,10 @@ impl PaletteTokens {
         status_ok_bg: hex(0xecfdf5),
         status_warn: hex(0xb45309),
         status_warn_bg: hex(0xfffbeb),
+        status_deep_warn: hex(0xc2410c),
+        status_deep_warn_bg: hex(0xfff7ed),
+        status_purple: hex(0x6d28d9),
+        status_purple_bg: hex(0xf5f3ff),
         status_err: hex(0xb91c1c),
         status_err_bg: hex(0xfef2f2),
         chart_vram: hex(0x6366f1),
@@ -109,6 +119,10 @@ impl PaletteTokens {
         status_ok_bg: hex(0x142a1e),
         status_warn: hex(0xfbbf24),
         status_warn_bg: hex(0x2b2112),
+        status_deep_warn: hex(0xfb923c),
+        status_deep_warn_bg: hex(0x2c1c12),
+        status_purple: hex(0xa78bfa),
+        status_purple_bg: hex(0x221b33),
         status_err: hex(0xf87171),
         status_err_bg: hex(0x2d1719),
         chart_vram: hex(0x818cf8),
@@ -132,6 +146,16 @@ impl PaletteTokens {
             Tone::Accent => (self.accent_soft, self.accent, self.accent),
             Tone::Ok => (self.status_ok_bg, self.border, self.status_ok),
             Tone::Warn => (self.status_warn_bg, self.status_warn, self.status_warn),
+            Tone::DeepWarn => (
+                self.status_deep_warn_bg,
+                self.status_deep_warn,
+                self.status_deep_warn,
+            ),
+            Tone::Purple => (
+                self.status_purple_bg,
+                self.status_purple,
+                self.status_purple,
+            ),
             Tone::Err => (self.status_err_bg, self.status_err, self.status_err),
         }
     }
@@ -256,11 +280,19 @@ pub fn banner_style(tokens: PaletteTokens, tone: Tone) -> impl Fn(&Theme) -> con
 
 pub fn badge_style(tokens: PaletteTokens, tone: Tone) -> impl Fn(&Theme) -> container::Style {
     move |_| {
-        let (bg, _, fg) = tokens.tone_colors(tone);
+        let (bg, border_color, fg) = tokens.tone_colors(tone);
+        let border = if tone == Tone::Neutral {
+            tokens.border
+        } else {
+            Color {
+                a: 0.35,
+                ..border_color
+            }
+        };
         container::Style {
             background: Some(bg.into()),
             border: Border {
-                color: tokens.border,
+                color: border,
                 width: 1.0,
                 radius: Radius::from(4.0),
             },

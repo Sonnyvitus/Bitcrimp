@@ -43,6 +43,31 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.2.4",
+        date: "2026-12-12",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Widerspruchsfreie Skip-Diagnose bei der Qualitätsanalyse und klare Farbcodierung für verschiedene Fehler- & Überspring-Gründe in Verlauf und Merkliste.",
+            "Contradiction-free skip diagnosis during quality search and distinct semantic colors for failure and skip reasons in history and skip list.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[LocalizedText::new(
+                    "Stichproben-Analyse (`ab-av1 crf-search`): Bei Abbruch werden jetzt alle Versuche sauber ausgewertet, sodass keine Ersparnis-Werte eines Versuchs unterhalb des Qualitätsziels mehr als „unter Minimum“ gemeldet werden. Wird das Qualitätsziel bei keinem CQ erreicht, zeigt der Verlauf den besten erreichten CQ & Qualitätswert an.",
+                    "Sample analysis (`ab-av1 crf-search`): On search abort, all attempts are now evaluated properly so savings from attempts below the quality target are no longer reported as below minimum. When no CQ reaches the target, history shows the best achieved CQ and quality score.",
+                )],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[LocalizedText::new(
+                    "Farbliche Unterscheidung im Verlauf & in der Merkliste: Echte Fehler leuchten Rot, Ersparnis unter Minimum Amber, größere Ausgaben Rostorange, unerreichbare Qualitätsziele Violett, Testmodus/Namenskollision Blau und Bereits-Ziel-Codec/Zu-klein Grau.",
+                    "Semantic color coding in History & Skip List: real errors appear in red, below-minimum savings in amber, larger outputs in deep orange, unreachable quality targets in purple, dry-run/name collisions in blue, and already-target/too-small entries in neutral gray.",
+                )],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.2.3",
         date: "2026-12-12",
         is_preview: false,

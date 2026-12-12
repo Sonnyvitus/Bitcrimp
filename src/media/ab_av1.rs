@@ -29,6 +29,88 @@ pub struct SampleAttempt {
     pub xpsnr: Option<f64>,
 }
 
+impl SampleAttempt {
+    /// Liefert den Qualitätsscore für die konfigurierte Metrik.
+    pub fn score_for(&self, metric: QualityMetric) -> Option<f64> {
+        match metric {
+            QualityMetric::Vmaf => self.vmaf,
+            QualityMetric::Xpsnr => self.xpsnr,
+        }
+    }
+
+    /// Berechnet die geschätzte Platzersparnis in Prozent (negativ = größer als Original).
+    pub fn predicted_savings_pct(&self) -> f64 {
+        (100.0 - self.predicted_encode_percent).clamp(-100.0, 100.0)
+    }
+}
+
+/// Präzise Diagnose, warum `ab-av1 crf-search` keinen passenden CQ-Wert gefunden hat.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CrfSearchSkipDiagnosis {
+    InsufficientSavings {
+        predicted_savings_pct: Option<f64>,
+        best_qualifying_attempt: Option<SampleAttempt>,
+    },
+    QualityTargetUnreachable {
+        best_attempt: SampleAttempt,
+        best_score: f64,
+    },
+}
+
+/// Wertet alle Stichproben-Versuche nach einem `crf-search-error` aus, um Widersprüche
+/// (z. B. hohe Ersparnis eines unterlegenen Versuchs unterhalb des Qualitätsziels) zu verhindern.
+pub fn diagnose_failed_crf_search(
+    attempts: &[SampleAttempt],
+    settings: &AppSettings,
+) -> CrfSearchSkipDiagnosis {
+    let target = match settings.quality_metric {
+        QualityMetric::Vmaf => settings.vmaf_target,
+        QualityMetric::Xpsnr => settings.xpsnr_target,
+    };
+
+    let best_qualifying = attempts
+        .iter()
+        .filter(|a| {
+            a.score_for(settings.quality_metric)
+                .is_some_and(|s| s.is_finite() && s >= target)
+        })
+        .min_by(|a, b| {
+            a.predicted_encode_percent
+                .total_cmp(&b.predicted_encode_percent)
+                .then_with(|| a.crf.total_cmp(&b.crf))
+        });
+
+    if let Some(best_q) = best_qualifying {
+        let pct = best_q.predicted_savings_pct();
+        let safe_pct = (pct < settings.min_savings_percent).then_some(pct);
+        return CrfSearchSkipDiagnosis::InsufficientSavings {
+            predicted_savings_pct: safe_pct,
+            best_qualifying_attempt: Some(best_q.clone()),
+        };
+    }
+
+    let best_overall = attempts
+        .iter()
+        .filter_map(|a| {
+            a.score_for(settings.quality_metric)
+                .filter(|s| s.is_finite())
+                .map(|s| (a, s))
+        })
+        .max_by(|(a, sa), (b, sb)| sa.total_cmp(sb).then_with(|| b.crf.total_cmp(&a.crf)));
+
+    if let Some((best_attempt, best_score)) = best_overall {
+        return CrfSearchSkipDiagnosis::QualityTargetUnreachable {
+            best_attempt: best_attempt.clone(),
+            best_score,
+        };
+    }
+
+    CrfSearchSkipDiagnosis::InsufficientSavings {
+        predicted_savings_pct: None,
+        best_qualifying_attempt: None,
+    }
+}
+
 /// Erfolgreiches Ergebnis einer `ab-av1 crf-search`-Voranalyse.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -1688,5 +1770,90 @@ mod tests {
         assert!((estimate_crf_search_progress_pct(1, Some(0.0)) - 22.0).abs() < 0.01);
         assert!((estimate_crf_search_progress_pct(2, Some(50.0)) - 51.0).abs() < 0.01);
         assert!(estimate_crf_search_progress_pct(10, Some(100.0)) <= 95.0);
+    }
+
+    #[test]
+    fn diagnoses_failed_crf_search_without_contradictions() {
+        let mut settings = AppSettings::default();
+        settings.quality_metric = QualityMetric::Vmaf;
+        settings.vmaf_target = 95.5;
+        settings.min_savings_percent = 5.0;
+
+        // Szenario A: Binäre Suche endet auf einem Versuch mit 13,5 % Ersparnis,
+        // der aber VMAF 95,5 verfehlt. Nur CQ 21 hat VMAF >= 95,5 (mit 2,0 % Ersparnis).
+        let attempts_a = vec![
+            SampleAttempt {
+                crf: 21.0,
+                from_cache: false,
+                predicted_encode_percent: 98.0,
+                predicted_encode_seconds: 10.0,
+                predicted_encode_size: 980,
+                vmaf: Some(95.7),
+                xpsnr: None,
+            },
+            SampleAttempt {
+                crf: 22.0,
+                from_cache: false,
+                predicted_encode_percent: 86.5,
+                predicted_encode_seconds: 10.0,
+                predicted_encode_size: 865,
+                vmaf: Some(94.9),
+                xpsnr: None,
+            },
+        ];
+        match diagnose_failed_crf_search(&attempts_a, &settings) {
+            CrfSearchSkipDiagnosis::InsufficientSavings {
+                predicted_savings_pct,
+                best_qualifying_attempt,
+            } => {
+                assert!((predicted_savings_pct.unwrap() - 2.0).abs() < 0.001);
+                assert!((best_qualifying_attempt.unwrap().crf - 21.0).abs() < 0.001);
+            }
+            other => panic!("Erwartet InsufficientSavings, erhalten: {other:?}"),
+        }
+
+        // Szenario B: Kein einziger Versuch erreicht VMAF 95,5.
+        let attempts_b = vec![
+            SampleAttempt {
+                crf: 22.0,
+                from_cache: false,
+                predicted_encode_percent: 80.0,
+                predicted_encode_seconds: 10.0,
+                predicted_encode_size: 800,
+                vmaf: Some(93.9),
+                xpsnr: None,
+            },
+            SampleAttempt {
+                crf: 18.0,
+                from_cache: false,
+                predicted_encode_percent: 86.5,
+                predicted_encode_seconds: 10.0,
+                predicted_encode_size: 865,
+                vmaf: Some(94.8),
+                xpsnr: None,
+            },
+        ];
+        match diagnose_failed_crf_search(&attempts_b, &settings) {
+            CrfSearchSkipDiagnosis::QualityTargetUnreachable {
+                best_attempt,
+                best_score,
+            } => {
+                assert!((best_attempt.crf - 18.0).abs() < 0.001);
+                assert!((best_score - 94.8).abs() < 0.001);
+            }
+            other => panic!("Erwartet QualityTargetUnreachable, erhalten: {other:?}"),
+        }
+
+        // Szenario C: Leere Versuchsliste.
+        match diagnose_failed_crf_search(&[], &settings) {
+            CrfSearchSkipDiagnosis::InsufficientSavings {
+                predicted_savings_pct,
+                best_qualifying_attempt,
+            } => {
+                assert!(predicted_savings_pct.is_none());
+                assert!(best_qualifying_attempt.is_none());
+            }
+            other => panic!("Erwartet InsufficientSavings(None), erhalten: {other:?}"),
+        }
     }
 }

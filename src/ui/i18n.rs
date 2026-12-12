@@ -241,6 +241,20 @@ pub fn format_status_note(
 ) -> Option<String> {
     let raw_str = raw?;
     let normalized = raw_str.trim().to_lowercase();
+    let is_unreachable = normalized.contains("höchster getesteter qualität")
+        || normalized.contains("highest tested quality");
+    if is_unreachable {
+        if (lang == AppLanguage::De && normalized.contains("höchster getesteter qualität"))
+            || (lang == AppLanguage::En && normalized.contains("highest tested quality"))
+        {
+            return Some(raw_str.to_string());
+        }
+        return Some(match lang {
+            AppLanguage::De => "Kein Fehler – Video wurde zum Schutz übersprungen: Dein Qualitätsziel wurde selbst bei höchster getesteter Qualität nicht erreicht. Original bleibt unverändert.".to_string(),
+            AppLanguage::En => "Not an error – video skipped to protect the original: Your quality target could not be reached even at the highest tested quality. Original remains untouched.".to_string(),
+        });
+    }
+
     let is_insufficient = normalized.contains("failed to find a suitable crf")
         || normalized.contains("kein geeigneter crf-wert gefunden")
         || normalized.starts_with("kein fehler – video wurde zum schutz übersprungen")
@@ -331,6 +345,19 @@ pub fn format_history_short_reason(
 
         if normalized.contains("manuell") || normalized.contains("manual") {
             return Some(pick(lang, "Manuell", "Manual").to_string());
+        }
+
+        if normalized.contains("höchster getesteter qualität")
+            || normalized.contains("highest tested quality")
+        {
+            return Some(
+                pick(
+                    lang,
+                    "Qualitätsziel nicht erreicht",
+                    "Quality target unreachable",
+                )
+                .to_string(),
+            );
         }
 
         let is_post_encode = normalized.contains("nach kodierung geschützt")
@@ -463,6 +490,26 @@ mod tests {
             )
             .as_deref(),
             Some("Would be larger")
+        );
+        assert_eq!(
+            format_history_short_reason(
+                HistoryStatus::Skipped,
+                Some("Kein Fehler – Video wurde zum Schutz übersprungen: Dein Qualitätsziel (VMAF 95,5) wurde selbst bei höchster getesteter Qualität (CQ 18: VMAF 94,3) nicht erreicht."),
+                None,
+                AppLanguage::En
+            )
+            .as_deref(),
+            Some("Quality target unreachable")
+        );
+        assert_eq!(
+            format_history_short_reason(
+                HistoryStatus::Skipped,
+                Some("Not an error – video skipped to protect the original: Your quality target (VMAF 95.5) could not be reached even at the highest tested quality (CQ 18: VMAF 94.3)."),
+                None,
+                AppLanguage::De
+            )
+            .as_deref(),
+            Some("Qualitätsziel nicht erreicht")
         );
         assert_eq!(
             format_history_short_reason(
