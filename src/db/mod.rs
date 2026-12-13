@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 
 use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -57,6 +57,7 @@ pub(crate) fn normalize_path_key(path: &str) -> String {
 pub struct Database {
     conn: Mutex<Connection>,
     db_path: PathBuf,
+    settings_cache: RwLock<Option<AppSettings>>,
 }
 
 impl Database {
@@ -70,6 +71,9 @@ impl Database {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -65536;
+             PRAGMA mmap_size = 268435456;
              PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;",
         )?;
@@ -77,6 +81,7 @@ impl Database {
         let db = Self {
             conn: Mutex::new(conn),
             db_path: path.to_path_buf(),
+            settings_cache: RwLock::new(None),
         };
         db.initialize_schema()?;
         Ok(db)
@@ -85,11 +90,15 @@ impl Database {
     /// Öffnet eine In-Memory-Datenbank für isolierte Unit-Tests.
     pub fn open_in_memory() -> Result<Self, AppError> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+        conn.execute_batch(
+            "PRAGMA temp_store = MEMORY;
+             PRAGMA foreign_keys = ON;",
+        )?;
 
         let db = Self {
             conn: Mutex::new(conn),
             db_path: PathBuf::from(":memory:"),
+            settings_cache: RwLock::new(None),
         };
         db.initialize_schema()?;
         Ok(db)
@@ -186,6 +195,12 @@ impl Database {
     }
 
     pub fn get_settings(&self) -> Result<AppSettings, AppError> {
+        if let Ok(guard) = self.settings_cache.read()
+            && let Some(cached) = guard.as_ref()
+        {
+            return Ok(cached.clone());
+        }
+
         let conn = self.lock()?;
         let json_opt: Option<String> = conn
             .query_row("SELECT json_data FROM settings WHERE id = 1", [], |row| {
@@ -193,10 +208,14 @@ impl Database {
             })
             .optional()?;
 
-        match json_opt {
-            Some(json) => Ok(serde_json::from_str(&json)?),
-            None => Ok(AppSettings::default()),
+        let settings = match json_opt {
+            Some(json) => serde_json::from_str(&json)?,
+            None => AppSettings::default(),
+        };
+        if let Ok(mut guard) = self.settings_cache.write() {
+            *guard = Some(settings.clone());
         }
+        Ok(settings)
     }
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), AppError> {
@@ -210,6 +229,9 @@ impl Database {
              ON CONFLICT(id) DO UPDATE SET json_data = excluded.json_data, updated_at = excluded.updated_at",
             params![json, now],
         )?;
+        if let Ok(mut guard) = self.settings_cache.write() {
+            *guard = Some(settings.clone());
+        }
         Ok(())
     }
 

@@ -175,10 +175,10 @@ pub fn view<'a>(
                 .color(tokens.text),
                 text(match lang {
                     AppLanguage::De => format!(
-                        "Darum testet ab-av1 vor dem eigentlichen Encode in ~20–40 Sekunden verteilte Stichproben des Videos und sucht genau den höchsten (sparsamsten) CQ-Wert, der dein Qualitätsziel {metric_label} ≥ {metric_target} noch hält. Würde die fertige Datei größer als {max_encoded_pct:.0} % des Originals werden (also weniger als {min_save_str} % sparen), bricht Bitcrimp sofort nach den Stichproben ab und setzt die Datei auf die Merkliste – ohne eine Stunde Rechenzeit zu verschwenden."
+                        "Darum zieht Bitcrimp vor dem Kopieren der großen Datei zuerst nur 3–5 kurze Stichproben (8–10 s) direkt in deinen Arbeitsspeicher (RAM) und sucht dort mit 0 Bytes SSD-Schreiblast genau den sparsamsten CQ-Wert, der dein Qualitätsziel {metric_label} ≥ {metric_target} noch hält. Würde die fertige Datei größer als {max_encoded_pct:.0} % des Originals werden (also weniger als {min_save_str} % sparen), bricht Bitcrimp sofort im RAM ab – ohne die große Datei je auf die SSD zu kopieren."
                     ),
                     AppLanguage::En => format!(
-                        "That is why ab-av1 tests short clips across the video in ~20–40 seconds and finds the highest (smallest) CQ value that still maintains your quality target {metric_label} ≥ {metric_target}. If the predicted output exceeds {max_encoded_pct:.0}% of the original (saving less than {min_save_str}%), Bitcrimp aborts right after sampling and skips the file – without wasting an hour encoding."
+                        "That is why Bitcrimp first pulls only 3–5 short samples (8–10 s) directly into system RAM before copying the full file, finding the leanest CQ value that still meets {metric_label} ≥ {metric_target} with 0 bytes written to SSD. If the predicted output exceeds {max_encoded_pct:.0}% of the original (saving less than {min_save_str}%), Bitcrimp skips immediately in RAM without ever copying the large file."
                     ),
                 })
                 .size(12)
@@ -209,55 +209,40 @@ pub fn view<'a>(
         ),
         (
             2,
-            pick(lang, "Halbbild-Prüfung (idet)", "Interlace Detection (idet)"),
+            pick(lang, "Sample-First-Qualitätsmessung im RAM", "Sample-First Quality Search in RAM"),
             pick(
                 lang,
-                "Erkennt TV-Halbbilder automatisch über ~400 Frames. Bei < 4K wird bei Bedarf sauber mit bwdif deinterlaced; bei 4K bleibt es aus Tempo-Gründen deaktiviert.",
-                "Detects interlaced TV material across ~400 frames. Below 4K, bwdif deinterlacing is applied automatically; 4K stays progressive for speed."
-            ),
-            pick(lang, "bwdif automatisch < 4K", "bwdif automatic < 4K").to_string(),
-        ),
-        (
-            3,
-            pick(lang, "Laufwerksschutz & Vorladen", "Storage Guard & Staging"),
-            if settings.ramdisk_path.trim().is_empty() {
-                pick(
-                    lang,
-                    "Netzlaufwerke/Festplatten werden durch eine sequenzielle I/O-Sperre geschont. Jobs landen im SSD-Arbeitsordner (Windows nutzt freien RAM automatisch als Cache); der Scheduler schützt zudem freien VRAM und System-RAM.",
-                    "Network shares and drives are protected by a sequential I/O lock. Jobs stage in the SSD working folder (Windows uses free RAM as cache automatically); the scheduler also guards free VRAM and system RAM."
-                )
-            } else {
-                pick(
-                    lang,
-                    "Netzlaufwerke/Festplatten werden durch eine sequenzielle I/O-Sperre geschont. Dateien werden atomar auf die optionale RAM-Disk (oder bei Platzmangel auf die SSD) vorgeladen; der Scheduler schützt zudem VRAM und System-RAM.",
-                    "Network shares and drives are protected by a sequential I/O lock. Files stage atomically onto the optional RAM disk (or SSD if space is tight); the scheduler also guards VRAM and system RAM."
-                )
-            },
-            if settings.ramdisk_path.trim().is_empty() {
-                format!(
-                    "{} ({})",
-                    settings.ssd_fallback_path,
-                    pick(lang, "Windows-RAM-Cache aktiv", "Windows RAM cache active")
-                )
-            } else {
-                format!(
-                    "{} ({} MB Res.) → {}",
-                    settings.ramdisk_path, settings.ramdisk_reserve_mb, settings.ssd_fallback_path
-                )
-            },
-        ),
-        (
-            4,
-            pick(lang, "Stichproben-Suche (ab-av1)", "Sample Search (ab-av1)"),
-            pick(
-                lang,
-                "Ermittelt mit wenigen kurzen Stichproben per binärer Suche den sparsamsten CQ/CRF-Wert für dein Qualitätsziel – inklusive Vorab-Schutz vor zu geringer Platzersparnis.",
-                "Uses fast binary sample search to find the leanest CQ/CRF value meeting your quality target – aborting early if space savings are too small."
+                "Zieht vorab nur 3–5 kurze Ausschnitte (8–10 s) direkt in den System-RAM, prüft Halbbilder (idet) und testet CQ/VMAF/XPSNR komplett über Pipes im RAM – 0 Bytes SSD-Schreiblast für verworfene Messungen oder übersprungene Videos.",
+                "Extracts only 3–5 short clips (8–10 s) into system RAM first, runs interlace detection (idet), and evaluates CQ/VMAF/XPSNR entirely via in-memory pipes – 0 bytes written to SSD for discarded tests or skipped videos."
             ),
             format!(
                 "{metric_label} ≥ {metric_target} · ≥ {min_save_str}% {}",
-                pick(lang, "Ersparnis", "savings")
+                pick(lang, "Ersparnis (im RAM)", "savings (in RAM)")
             ),
+        ),
+        (
+            3,
+            pick(lang, "RAM-Quellpuffer & Laufwerksschutz", "RAM Source Buffer & Storage Guard"),
+            pick(
+                lang,
+                "Erst nach bestandener Qualitätsprüfung wird das Video unter der sequenziellen I/O-Sperre geladen. Passt die Quelle mit 8 GiB Sicherheitsreserve in den freien System-RAM, wird sie direkt aus dem RAM kodiert – sonst greift automatisch der SSD-Fallback mit Single-Pass-Remux.",
+                "Only after passing quality analysis is the full video loaded under the sequential I/O lock. If the source fits into free system RAM with an 8 GiB safety reserve, it encodes directly from RAM – otherwise the SSD fallback with single-pass remux takes over."
+            ),
+            format!(
+                "{} → {}",
+                pick(lang, "Dynamischer RAM-Puffer (≥ 8 GiB frei)", "Dynamic RAM buffer (≥ 8 GiB free)"),
+                settings.ssd_fallback_path
+            ),
+        ),
+        (
+            4,
+            pick(lang, "Halbbild- & Container-Schutz", "Interlace & Container Protection"),
+            pick(
+                lang,
+                "Erkennt TV-Halbbilder (< 4K → bwdif), entfernt eingebettete Cover-Bilder, glättet alte Container (AVI/WMV/MPG) und wendet Sprachfilter verlustfrei direkt beim Einlesen an – ohne doppelte Schreibvorgänge.",
+                "Detects interlaced TV video (< 4K → bwdif), strips embedded cover art, remuxes legacy containers (AVI/WMV/MPG), and applies language filters losslessly on the fly without double writes."
+            ),
+            pick(lang, "bwdif < 4K · Single-Pass-Remux", "bwdif < 4K · single-pass remux").to_string(),
         ),
         (
             5,

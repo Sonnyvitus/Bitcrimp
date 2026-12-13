@@ -77,7 +77,7 @@ flowchart LR
 | **Smart Automation** | Accelerated sample search (`Balanced`, `Fast`, `Thorough`), automatic deinterlacing (`idet` → `bwdif` below 4K), Smart Audio (`Auto` → Opus/Passthrough), **optional audio & subtitle language filters**, and `aresample=async=1` against broken audio timestamps. |
 | **Container & Error Guard** | Strips embedded cover images (`attached_pic`) and losslessly remuxes legacy containers (`.wmv`, `.asf`, `.avi`, `.flv`, `.mpg`, `.mpeg`, `.vob`) to MKV before `ab-av1`. |
 | **Live Dashboard** | GPU-accelerated live charts (2-min FPS / GPU / CPU / VRAM timeline & per-video savings chart with hover tooltips), 5-step worker progress bar, per-second hardware gauges, and dynamic worker limits. |
-| **NAS & Staging Workflow** | Fast SSD working directory (utilizing automatic Windows RAM caching), optional RAM disk in Advanced Settings, VRAM & system RAM worker guards, serialized NAS I/O lock, and exact byte-size verification before replacing originals. |
+| **SSD-Friendly RAM Workflow** | Sample-first quality search directly in system RAM (0 SSD writes for discarded tests & skipped videos), dynamic RAM source buffering (keeping ≥ 8 GiB free), automatic SSD fallback with single-pass remux, VRAM & RAM worker guards, serialized NAS I/O lock, and exact byte-size verification before replacing originals. |
 | **Queue & History** | Instant drag-and-drop folder scanning, searchable/sortable history with log viewer, Windows Explorer reveal, and **one-click retry for failed videos** directly from History. |
 | **Tool Manager & Updates** | One-click download of `ab-av1` and `ffmpeg`/`ffprobe`, bilingual UI (**EN / DE**, system light/dark theme), in-app changelog modal, and native GitHub auto-updater with SHA-256 verification. |
 

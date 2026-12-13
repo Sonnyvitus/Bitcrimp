@@ -927,7 +927,6 @@ impl BitcrimpApp {
                     self.is_dark = resolve_is_dark(t);
                     self.telemetry.clear_cache();
                 }
-                SettingsMsg::RamdiskPathChanged(v) => self.settings_state.draft.ramdisk_path = v,
                 SettingsMsg::SsdFallbackPathChanged(v) => {
                     self.settings_state.draft.ssd_fallback_path = v
                 }
@@ -983,9 +982,6 @@ impl BitcrimpApp {
                 SettingsMsg::AqStrengthInputChanged(v) => {
                     self.settings_state.aq_strength_input = v
                 }
-                SettingsMsg::RamdiskReserveInputChanged(v) => {
-                    self.settings_state.ramdisk_reserve_input = v
-                }
                 SettingsMsg::MaxWorkers4kInputChanged(v) => {
                     self.settings_state.max_workers_4k_input = v
                 }
@@ -1012,9 +1008,6 @@ impl BitcrimpApp {
                     match target {
                         FolderPickerTarget::DryRunOutputDir => {
                             self.settings_state.draft.dry_run_output_dir = s
-                        }
-                        FolderPickerTarget::RamdiskPath => {
-                            self.settings_state.draft.ramdisk_path = s
                         }
                         FolderPickerTarget::SsdFallbackPath => {
                             self.settings_state.draft.ssd_fallback_path = s
@@ -1571,8 +1564,8 @@ impl BitcrimpApp {
                     .to_string(),
                     pick(
                         lang,
-                        "Alle aktiven ab-av1- und FFmpeg-Prozesse werden beendet, unterbrochene Jobs wieder auf 'Wartend' gesetzt und temporäre Arbeitsordner auf RAM-Disk und SSD aufgeräumt.",
-                        "All active ab-av1 and FFmpeg processes will be terminated, interrupted jobs reset to 'Queued', and temporary folders on RAM disk and SSD cleaned up.",
+                        "Alle aktiven ab-av1- und FFmpeg-Prozesse werden beendet, unterbrochene Jobs wieder auf 'Wartend' gesetzt und temporäre Arbeitsordner aufgeräumt.",
+                        "All active ab-av1 and FFmpeg processes will be terminated, interrupted jobs reset to 'Queued', and temporary working folders cleaned up.",
                     )
                     .to_string(),
                     pick(lang, "Sofort abbrechen", "Abort Immediately").to_string(),

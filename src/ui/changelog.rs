@@ -43,6 +43,47 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.4.0",
+        date: "2026-12-13",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "SSD-schonende „Sample-First“-Qualitätsmessung direkt im System-RAM (0 SSD-Writes für verworfene Tests & übersprungene Videos), dynamischer RAM-Quellpuffer und noch einfachere Einstellungen ohne manuelle RAM-Disk.",
+            "SSD-friendly sample-first quality search directly in system RAM (0 SSD writes for discarded tests & skipped videos), dynamic RAM source buffering, and simplified settings without manual RAM disk setup.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Added,
+                items: &[
+                    LocalizedText::new(
+                        "Sample-First-Qualitätsmessung im RAM: Zieht vorab nur 3–5 kurze Ausschnitte (8–10 s) direkt in den System-RAM und führt Halbbild-Prüfung (idet) sowie die komplette VMAF-/XPSNR-Suche über Pipes rein im RAM aus. Übersprungene Videos erzeugen 0 Bytes SSD-Schreiblast.",
+                        "Sample-first quality search in RAM: extracts only 3–5 short clips (8–10 s) into system RAM first and runs interlace detection (idet) plus full VMAF/XPSNR search exclusively via in-memory pipes. Skipped videos cause 0 bytes of SSD writes.",
+                    ),
+                    LocalizedText::new(
+                        "Dynamischer RAM-Quellpuffer: Nach bestandener Analyse wird die Quelldatei bei genügend freiem System-RAM (inkl. 8 GiB Sicherheitsreserve) direkt im RAM gepuffert und per Pipe kodiert – nur die fertige, geschrumpfte Ausgabedatei landet noch lokal.",
+                        "Dynamic RAM source buffer: after passing analysis, sources that fit into free system RAM (keeping an 8 GiB safety reserve) are buffered in memory and piped into the encoder so only the final shrunk output file is written locally.",
+                    ),
+                    LocalizedText::new(
+                        "Single-Pass-Remux im SSD-Fallback: Container-Bereinigung und Sprachfilter schreiben direkt in einem Durchgang statt doppelt (`src_` + `clean_`).",
+                        "Single-pass remux on SSD fallback: container cleanup and language filtering now write in a single pass instead of duplicating source and cleaned files.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[
+                    LocalizedText::new(
+                        "Einstellungen & Dashboard vereinfacht: Die manuellen RAM-Disk-Optionen wurden entfernt, da Bitcrimp freien System-RAM jetzt vollautomatisch nutzt.",
+                        "Simplified Settings & Dashboard: removed manual RAM disk options since Bitcrimp now uses free system RAM automatically.",
+                    ),
+                    LocalizedText::new(
+                        "SQLite & ab-av1 SSD-schonend optimiert: `temp_store = MEMORY`, 64 MiB Page-Cache, `AppSettings`-RAM-Cache, weniger WAL-Status-Writes pro Job sowie `--cache false` im `ab-av1`-Fallback.",
+                        "Reduced SQLite & ab-av1 disk writes: `temp_store = MEMORY`, 64 MiB page cache, in-memory `AppSettings` cache, fewer per-job WAL status writes, and `--cache false` in the `ab-av1` fallback.",
+                    ),
+                ],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.3.0",
         date: "2026-12-12",
         is_preview: false,

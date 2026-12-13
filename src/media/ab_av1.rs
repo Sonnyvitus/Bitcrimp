@@ -484,6 +484,8 @@ pub fn build_crf_search_args(
         "crf-search".to_string(),
         "--stdout-format".to_string(),
         "json".to_string(),
+        "--cache".to_string(),
+        "false".to_string(),
         "-e".to_string(),
         encoder.ffmpeg_name.to_string(),
         "-i".to_string(),

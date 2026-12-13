@@ -1,0 +1,1356 @@
+//! Reine RAM-basierte „Sample-First“-Qualitätsmessung (0 Bytes SSD-Schreiblast).
+//!
+//! Ablauf:
+//! 1. Schneidet nur 3–5 kurze Ausschnitte (8–10 s, zusammen ~40–180 MB) direkt per Keyframe-Seek
+//!    von der Quelle in den Rust-Arbeitsspeicher (`Vec<u8>`).
+//! 2. Führt `idet` (Halbbild-Prüfung) direkt auf einem der RAM-Ausschnitte aus.
+//! 3. Führt die komplette CQ-/VMAF-/XPSNR-Suche über `ffmpeg`-Pipes und Windows Named Pipes
+//!    ausschließlich im RAM aus – alle verworfenen Test-Encodes berühren niemals die SSD.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use regex::Regex;
+use sysinfo::{MemoryRefreshKind, RefreshKind, System};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::watch;
+
+use crate::error::AppError;
+use crate::media::ab_av1::{
+    CrfSearchOutcome, CrfSearchProgress, CrfSearchResult, SampleAttempt,
+};
+use crate::media::encoders::ResolvedEncoder;
+use crate::media::ffprobe::ProbeResult;
+use crate::media::idet::{IdetResult, is_4k_or_above, parse_idet_output};
+use crate::media::nas_lock::NasIoLock;
+use crate::media::tools::{is_os_termination_exit_status, kill_child_process_tree, silent_command};
+use crate::models::{
+    AppSettings, AudioMode, EncoderBackend, EncoderProfile, QualityMetric, SearchSpeed,
+    SmartAudioSurround, VideoCodec,
+};
+
+/// Mindestens benötigter freier System-RAM für die RAM-Voranalyse (2 GiB Sicherheitsreserve).
+pub const MIN_FREE_RAM_FOR_SAMPLE_SEARCH_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Maximale Gesamtgröße aller gezogenen Referenz-Samples im RAM (1,5 GiB Schutzgrenze).
+pub const MAX_TOTAL_SAMPLE_RAM_BYTES: usize = 1536 * 1024 * 1024;
+
+/// Mindestens erforderliche Videolänge (in Sekunden), damit Sample-Slicing sinnvoll ist.
+pub const MIN_DURATION_FOR_SAMPLE_SEARCH_SECS: f64 = 30.0;
+
+/// Im RAM gehaltene Video-Ausschnitte für Halbbild-Check & Qualitätsmessung.
+#[derive(Debug, Clone)]
+pub struct RamSampleSet {
+    pub samples: Vec<Vec<u8>>,
+    pub sample_duration_secs: f64,
+    pub total_bytes: usize,
+}
+
+impl RamSampleSet {
+    pub fn total_duration_secs(&self) -> f64 {
+        self.samples.len() as f64 * self.sample_duration_secs
+    }
+}
+
+/// Ermittelt den aktuell verfügbaren System-RAM in Bytes.
+pub fn query_available_ram_bytes() -> u64 {
+    let Ok(sys) = System::new_with_specifics(
+        RefreshKind::nothing().with_memory(MemoryRefreshKind::everything()),
+    ) else {
+        return 0;
+    };
+    let avail = sys.available_memory();
+    if avail > 0 {
+        avail
+    } else {
+        sys.total_memory().saturating_sub(sys.used_memory())
+    }
+}
+
+/// Prüft, ob die RAM-Voranalyse für dieses Video sinnvoll und speicherseitig sicher ist.
+pub fn can_use_ram_sample_search(probe: &ProbeResult, free_ram_bytes: u64) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    if free_ram_bytes < MIN_FREE_RAM_FOR_SAMPLE_SEARCH_BYTES {
+        return false;
+    }
+    probe.duration_secs >= MIN_DURATION_FOR_SAMPLE_SEARCH_SECS && probe.file_size_bytes > 0
+}
+
+/// Berechnet gleichmäßig verteilte Startzeitpunkte (in Sekunden) sowie die Clip-Dauer.
+pub fn plan_sample_timestamps(probe: &ProbeResult, speed: SearchSpeed) -> (Vec<f64>, f64) {
+    let duration = probe.duration_secs.max(0.0);
+    let is_4k = probe.width >= 3000 || probe.height >= 1600;
+
+    let (count, sample_dur) = match speed {
+        SearchSpeed::Fast => (3_usize, 8.0_f64),
+        SearchSpeed::Balanced => {
+            let n = if duration < 900.0 {
+                3
+            } else if is_4k || duration < 3600.0 {
+                4
+            } else {
+                5
+            };
+            (n, 10.0_f64)
+        }
+        SearchSpeed::Thorough => {
+            let n = ((duration / 720.0).ceil() as usize).clamp(3, 8);
+            (n, 15.0_f64)
+        }
+    };
+
+    let effective_dur = sample_dur.min((duration / (count as f64 + 1.0)).max(4.0));
+    let usable_span = (duration - effective_dur).max(1.0);
+    let step = usable_span / (count as f64 + 1.0);
+
+    let timestamps = (1..=count)
+        .map(|i| (step * i as f64).clamp(0.0, (duration - effective_dur).max(0.0)))
+        .collect();
+
+    (timestamps, effective_dur)
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    while !*cancel_rx.borrow_and_update() {
+        if cancel_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Extrahiert 3–5 kurze Video-only-Ausschnitte unter dem `NasIoLock` direkt in den Rust-RAM.
+pub async fn extract_samples_to_ram(
+    ffmpeg_bin: &Path,
+    source_path: &Path,
+    probe: &ProbeResult,
+    settings: &AppSettings,
+    nas_lock: &NasIoLock,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<RamSampleSet, AppError> {
+    if *cancel_rx.borrow() {
+        return Err(AppError::Cancelled);
+    }
+
+    let (timestamps, sample_dur) = plan_sample_timestamps(probe, settings.search_speed);
+    if timestamps.is_empty() {
+        return Err(AppError::Internal(
+            "Keine Sample-Zeitpunkte für RAM-Voranalyse berechenbar".to_string(),
+        ));
+    }
+
+    let _guard = nas_lock.acquire().await;
+    let mut samples: Vec<Vec<u8>> = Vec::with_capacity(timestamps.len());
+    let mut total_bytes: usize = 0;
+
+    for ts in timestamps {
+        if *cancel_rx.borrow() {
+            return Err(AppError::Cancelled);
+        }
+
+        let mut cmd = silent_command(ffmpeg_bin);
+        cmd.args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-ss",
+            &format!("{ts:.3}"),
+            "-i",
+        ])
+        .arg(source_path)
+        .args([
+            "-t",
+            &format!("{sample_dur:.2}"),
+            "-map",
+            &format!("0:{}", probe.video_stream_index),
+            "-an",
+            "-sn",
+            "-dn",
+            "-c:v",
+            "copy",
+            "-fflags",
+            "+genpts",
+            "-avoid_negative_ts",
+            "make_zero",
+            "-f",
+            "matroska",
+            "pipe:1",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+        let mut child = cmd.spawn()?;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe {
+                let mut chunk = [0_u8; 64 * 1024];
+                while let Ok(n) = pipe.read(&mut chunk).await {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > MAX_TOTAL_SAMPLE_RAM_BYTES {
+                        break;
+                    }
+                }
+            }
+            buf
+        });
+
+        let stderr_task = tokio::spawn(async move {
+            let mut err_buf = String::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_string(&mut err_buf).await;
+            }
+            err_buf
+        });
+
+        let status = tokio::select! {
+            res = child.wait() => res?,
+            _ = wait_for_cancel(cancel_rx) => {
+                kill_child_process_tree(&mut child).await;
+                stdout_task.abort();
+                stderr_task.abort();
+                return Err(AppError::Cancelled);
+            }
+        };
+
+        let sample_bytes = stdout_task.await.unwrap_or_default();
+        let stderr_text = stderr_task.await.unwrap_or_default();
+
+        if !status.success() {
+            if is_os_termination_exit_status(status) {
+                return Err(AppError::Cancelled);
+            }
+            return Err(AppError::Internal(format!(
+                "RAM-Sample-Schnitt fehlgeschlagen ({status}): {}",
+                stderr_text.trim()
+            )));
+        }
+
+        if sample_bytes.len() < 4096 {
+            return Err(AppError::Internal(
+                "RAM-Sample ist leer oder zu klein (Container evtl. nicht streamfähig)".to_string(),
+            ));
+        }
+
+        total_bytes = total_bytes.saturating_add(sample_bytes.len());
+        if total_bytes > MAX_TOTAL_SAMPLE_RAM_BYTES {
+            return Err(AppError::Internal(
+                "RAM-Sample-Limit (1,5 GiB) überschritten".to_string(),
+            ));
+        }
+
+        samples.push(sample_bytes);
+    }
+
+    Ok(RamSampleSet {
+        samples,
+        sample_duration_secs: sample_dur,
+        total_bytes,
+    })
+}
+
+/// Führt die `idet`-Halbbild-Erkennung direkt auf einem bereits im RAM liegenden Sample aus.
+pub async fn detect_interlacing_from_ram(
+    ffmpeg_bin: &Path,
+    sample_set: &RamSampleSet,
+    width: i32,
+    height: i32,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<IdetResult, AppError> {
+    if *cancel_rx.borrow() {
+        return Err(AppError::Cancelled);
+    }
+
+    if is_4k_or_above(width, height) {
+        return Ok(IdetResult {
+            interlaced: false,
+            skipped_4k: true,
+            tff: 0,
+            bff: 0,
+            progressive: 0,
+            undetermined: 0,
+        });
+    }
+
+    let sample = sample_set
+        .samples
+        .get(sample_set.samples.len() / 2)
+        .or_else(|| sample_set.samples.first())
+        .ok_or_else(|| AppError::Internal("Kein RAM-Sample für idet vorhanden".to_string()))?
+        .clone();
+
+    let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    let mut cmd = silent_command(ffmpeg_bin);
+    cmd.args([
+        "-hide_banner",
+        "-nostdin",
+        "-f",
+        "matroska",
+        "-i",
+        "pipe:0",
+        "-vf",
+        "idet",
+        "-frames:v",
+        "400",
+        "-an",
+        "-sn",
+        "-dn",
+        "-f",
+        "null",
+        null_sink,
+    ])
+    .stdin(Stdio::piped())
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let mut child = cmd.spawn()?;
+    let stdin_pipe = child.stdin.take();
+    let stderr_pipe = child.stderr.take();
+
+    let write_task = tokio::spawn(async move {
+        if let Some(mut pipe) = stdin_pipe {
+            let _ = pipe.write_all(&sample).await;
+            let _ = pipe.shutdown().await;
+        }
+    });
+
+    let stderr_task = tokio::spawn(async move {
+        let mut collected = String::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let mut buf = [0_u8; 2048];
+            while let Ok(n) = pipe.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if collected.len() > 16_384 {
+                    let drop_at = collected.len() - 16_384;
+                    if let Some(idx) = collected
+                        .char_indices()
+                        .find(|(i, _)| *i >= drop_at)
+                        .map(|(i, _)| i)
+                    {
+                        collected.drain(..idx);
+                    }
+                }
+            }
+        }
+        collected
+    });
+
+    let status = tokio::select! {
+        res = child.wait() => res?,
+        _ = wait_for_cancel(cancel_rx) => {
+            kill_child_process_tree(&mut child).await;
+            write_task.abort();
+            stderr_task.abort();
+            return Err(AppError::Cancelled);
+        }
+    };
+
+    let _ = write_task.await;
+    let stderr = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        if is_os_termination_exit_status(status) {
+            return Err(AppError::Cancelled);
+        }
+        return Err(AppError::Internal(format!(
+            "RAM-idet fehlgeschlagen ({status}): {}",
+            stderr.trim()
+        )));
+    }
+
+    Ok(parse_idet_output(&stderr))
+}
+
+fn sanitize_color_primaries(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "bt2020" => Some("bt2020"),
+        "bt709" => Some("bt709"),
+        "smpte170m" => Some("smpte170m"),
+        "bt470bg" => Some("bt470bg"),
+        "smpte432" => Some("smpte432"),
+        _ => None,
+    }
+}
+
+fn sanitize_color_transfer(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "smpte2084" => Some("smpte2084"),
+        "arib-std-b67" => Some("arib-std-b67"),
+        "bt709" => Some("bt709"),
+        "smpte170m" => Some("smpte170m"),
+        _ => None,
+    }
+}
+
+fn sanitize_color_space(raw: Option<&str>) -> Option<&'static str> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "bt2020nc" => Some("bt2020nc"),
+        "bt2020c" => Some("bt2020c"),
+        "bt709" => Some("bt709"),
+        "smpte170m" => Some("smpte170m"),
+        "bt470bg" => Some("bt470bg"),
+        _ => None,
+    }
+}
+
+/// Baut die direkten `ffmpeg`-Argumente für das Kodieren eines einzelnen RAM-Samples über `pipe:0` -> `pipe:1`.
+pub fn build_ffmpeg_sample_encode_args(
+    crf: f64,
+    encoder: ResolvedEncoder,
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: Option<&ProbeResult>,
+) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-nostdin".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+    ];
+
+    if encoder.backend == EncoderBackend::Nvenc && !interlaced {
+        args.extend(["-hwaccel".to_string(), "cuda".to_string()]);
+    }
+
+    args.extend([
+        "-f".to_string(),
+        "matroska".to_string(),
+        "-i".to_string(),
+        "pipe:0".to_string(),
+        "-an".to_string(),
+        "-sn".to_string(),
+        "-dn".to_string(),
+    ]);
+
+    if interlaced {
+        args.extend([
+            "-vf".to_string(),
+            "bwdif=mode=0:parity=-1:deint=1".to_string(),
+        ]);
+    }
+
+    let pix_fmt = if encoder.codec.supports_10bit() {
+        "yuv420p10le"
+    } else {
+        "yuv420p"
+    };
+
+    args.extend([
+        "-c:v".to_string(),
+        encoder.ffmpeg_name.to_string(),
+        "-pix_fmt".to_string(),
+        pix_fmt.to_string(),
+    ]);
+
+    let crf_int = crf.round().clamp(1.0, 63.0) as i32;
+
+    match encoder.backend {
+        EncoderBackend::Nvenc => {
+            let preset = match settings.encoder_profile {
+                EncoderProfile::Uhq => "p7",
+                EncoderProfile::Hq => "p6",
+            };
+            let tune = if encoder.codec == VideoCodec::Av1
+                && settings.encoder_profile == EncoderProfile::Uhq
+            {
+                "uhq"
+            } else {
+                "hq"
+            };
+            args.extend([
+                "-preset".to_string(),
+                preset.to_string(),
+                "-tune".to_string(),
+                tune.to_string(),
+                "-multipass".to_string(),
+                "fullres".to_string(),
+                "-rc-lookahead".to_string(),
+                "32".to_string(),
+                "-spatial-aq".to_string(),
+                "1".to_string(),
+                "-aq-strength".to_string(),
+                settings.aq_strength.to_string(),
+                "-rc".to_string(),
+                "vbr".to_string(),
+                "-cq".to_string(),
+                crf_int.to_string(),
+                "-b:v".to_string(),
+                "0".to_string(),
+            ]);
+        }
+        EncoderBackend::Qsv => {
+            let preset = match settings.encoder_profile {
+                EncoderProfile::Uhq => "slow",
+                EncoderProfile::Hq => "medium",
+            };
+            args.extend([
+                "-preset".to_string(),
+                preset.to_string(),
+                "-global_quality".to_string(),
+                crf_int.to_string(),
+            ]);
+            if settings.encoder_profile == EncoderProfile::Uhq {
+                if matches!(encoder.codec, VideoCodec::Av1 | VideoCodec::Hevc) {
+                    args.extend(["-extbrc".to_string(), "1".to_string()]);
+                }
+                if encoder.codec == VideoCodec::Av1 {
+                    args.extend(["-look_ahead_depth".to_string(), "32".to_string()]);
+                }
+            }
+        }
+        EncoderBackend::Amf => {
+            let quality = match settings.encoder_profile {
+                EncoderProfile::Uhq => "quality",
+                EncoderProfile::Hq => "balanced",
+            };
+            args.extend([
+                "-quality".to_string(),
+                quality.to_string(),
+                "-rc".to_string(),
+                "cqp".to_string(),
+                "-qp_i".to_string(),
+                crf_int.to_string(),
+                "-qp_p".to_string(),
+                crf_int.to_string(),
+            ]);
+        }
+        EncoderBackend::Cpu | EncoderBackend::Auto => {
+            let preset = match (encoder.codec, settings.encoder_profile) {
+                (VideoCodec::Av1, EncoderProfile::Uhq) => "4",
+                (VideoCodec::Av1, EncoderProfile::Hq) => "6",
+                (_, EncoderProfile::Uhq) => "slow",
+                (_, EncoderProfile::Hq) => "medium",
+            };
+            args.extend([
+                "-preset".to_string(),
+                preset.to_string(),
+                "-crf".to_string(),
+                crf_int.to_string(),
+            ]);
+        }
+    }
+
+    if settings.preserve_hdr_metadata
+        && encoder.codec.supports_10bit()
+        && probe.is_some_and(|p| p.is_hdr)
+    {
+        let p = probe.expect("geprüft");
+        let primaries = sanitize_color_primaries(p.color_primaries.as_deref()).unwrap_or("bt2020");
+        let space = sanitize_color_space(p.color_space.as_deref()).unwrap_or("bt2020nc");
+
+        args.extend(["-color_primaries".to_string(), primaries.to_string()]);
+        if let Some(trc) = sanitize_color_transfer(p.color_transfer.as_deref()) {
+            args.extend(["-color_trc".to_string(), trc.to_string()]);
+        }
+        args.extend(["-colorspace".to_string(), space.to_string()]);
+    }
+
+    args.extend(["-f".to_string(), "matroska".to_string(), "pipe:1".to_string()]);
+    args
+}
+
+async fn encode_sample_in_ram(
+    ffmpeg_bin: &Path,
+    ref_sample: &[u8],
+    crf: f64,
+    encoder: ResolvedEncoder,
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: Option<&ProbeResult>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<(Vec<u8>, f64), AppError> {
+    if *cancel_rx.borrow() {
+        return Err(AppError::Cancelled);
+    }
+
+    let args = build_ffmpeg_sample_encode_args(crf, encoder, settings, interlaced, probe);
+    let started = Instant::now();
+
+    let mut cmd = silent_command(ffmpeg_bin);
+    cmd.args(&args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn()?;
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let input_owned = ref_sample.to_vec();
+    let write_task = tokio::spawn(async move {
+        if let Some(mut pipe) = stdin_pipe {
+            let _ = pipe.write_all(&input_owned).await;
+            let _ = pipe.shutdown().await;
+        }
+    });
+
+    let stdout_task = tokio::spawn(async move {
+        let mut out = Vec::new();
+        if let Some(mut pipe) = stdout_pipe {
+            let mut chunk = [0_u8; 64 * 1024];
+            while let Ok(n) = pipe.read(&mut chunk).await {
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+        }
+        out
+    });
+
+    let stderr_task = tokio::spawn(async move {
+        let mut err_buf = String::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let _ = pipe.read_to_string(&mut err_buf).await;
+        }
+        err_buf
+    });
+
+    let status = tokio::select! {
+        res = child.wait() => res?,
+        _ = wait_for_cancel(cancel_rx) => {
+            kill_child_process_tree(&mut child).await;
+            write_task.abort();
+            stdout_task.abort();
+            stderr_task.abort();
+            return Err(AppError::Cancelled);
+        }
+    };
+
+    let _ = write_task.await;
+    let encoded_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_text = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        if is_os_termination_exit_status(status) {
+            return Err(AppError::Cancelled);
+        }
+        return Err(AppError::Internal(format!(
+            "RAM-Sample-Encode fehlgeschlagen ({status}): {}",
+            stderr_text.trim()
+        )));
+    }
+
+    if encoded_bytes.len() < 1024 {
+        return Err(AppError::Internal(
+            "RAM-Sample-Encode erzeugte eine leere Ausgabe".to_string(),
+        ));
+    }
+
+    Ok((encoded_bytes, started.elapsed().as_secs_f64()))
+}
+
+fn vmaf_score_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"(?i)VMAF\s+score:\s*([0-9]+(?:\.[0-9]+)?)").expect("Gültige VMAF-Regex")
+    })
+}
+
+fn xpsnr_score_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)XPSNR\s+y:\s*([0-9.]+|inf)\s+u:\s*([0-9.]+|inf)\s+v:\s*([0-9.]+|inf)",
+        )
+        .expect("Gültige XPSNR-Regex")
+    })
+}
+
+/// Parst den VMAF-Gesamtscore aus der FFmpeg-`stderr`-Ausgabe.
+pub fn parse_vmaf_score(stderr: &str) -> Option<f64> {
+    vmaf_score_regex()
+        .captures_iter(stderr)
+        .last()
+        .and_then(|c| c[1].parse::<f64>().ok())
+        .filter(|v| v.is_finite())
+}
+
+/// Parst den XPSNR-Score (Minimum über Y/U/V wie bei `ab-av1`) aus der FFmpeg-`stderr`-Ausgabe.
+pub fn parse_xpsnr_score(stderr: &str) -> Option<f64> {
+    let parse_channel = |raw: &str| -> Option<f64> {
+        if raw.eq_ignore_ascii_case("inf") {
+            Some(100.0)
+        } else {
+            raw.parse::<f64>().ok().filter(|v| v.is_finite())
+        }
+    };
+
+    xpsnr_score_regex()
+        .captures_iter(stderr)
+        .last()
+        .and_then(|c| {
+            let y = parse_channel(&c[1])?;
+            let u = parse_channel(&c[2])?;
+            let v = parse_channel(&c[3])?;
+            Some(y.min(u).min(v))
+        })
+}
+
+/// Baut den FFmpeg-Filtergraph für VMAF oder XPSNR inkl. Subsampling & Deinterlacing.
+pub fn build_metric_filtergraph(
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: Option<&ProbeResult>,
+) -> String {
+    let is_4k = probe.is_some_and(|p| p.width >= 3000 || p.height >= 1600);
+    let is_hd = probe.is_some_and(|p| p.width >= 1600 || p.height >= 900);
+
+    let ref_chain = if interlaced {
+        "[1:v]bwdif=mode=0:parity=-1:deint=1,setpts=PTS-STARTPTS[ref]"
+    } else {
+        "[1:v]setpts=PTS-STARTPTS[ref]"
+    };
+
+    match settings.quality_metric {
+        QualityMetric::Vmaf => {
+            let threads = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4);
+            let mut opts = vec![format!("n_threads={threads}")];
+
+            let subsample = match settings.search_speed {
+                SearchSpeed::Balanced => {
+                    if is_4k {
+                        Some(4)
+                    } else if is_hd {
+                        Some(2)
+                    } else {
+                        None
+                    }
+                }
+                SearchSpeed::Fast => {
+                    if is_4k {
+                        Some(6)
+                    } else if is_hd {
+                        Some(3)
+                    } else {
+                        None
+                    }
+                }
+                SearchSpeed::Thorough => None,
+            };
+            if let Some(sub) = subsample {
+                opts.push(format!("n_subsample={sub}"));
+            }
+            if is_4k {
+                opts.push("model=version=vmaf_4k_v0.6.1".to_string());
+            }
+
+            format!(
+                "[0:v]setpts=PTS-STARTPTS[dist];{ref_chain};[dist][ref]libvmaf={}",
+                opts.join(":")
+            )
+        }
+        QualityMetric::Xpsnr => {
+            format!("[0:v]setpts=PTS-STARTPTS[dist];{ref_chain};[dist][ref]xpsnr")
+        }
+    }
+}
+
+/// Misst VMAF oder XPSNR zweier im RAM liegender Sample-Puffer über Windows Named Pipes (0 Bytes SSD).
+#[cfg(windows)]
+async fn score_sample_in_ram(
+    ffmpeg_bin: &Path,
+    encoded_sample: &[u8],
+    ref_sample: &[u8],
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: Option<&ProbeResult>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<f64, AppError> {
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    if *cancel_rx.borrow() {
+        return Err(AppError::Cancelled);
+    }
+
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let dist_pipe_name = format!(r"\\.\pipe\bitcrimp_dist_{token}");
+    let ref_pipe_name = format!(r"\\.\pipe\bitcrimp_ref_{token}");
+
+    let dist_server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .access_inbound(false)
+        .access_outbound(true)
+        .out_buffer_size(256 * 1024)
+        .create(&dist_pipe_name)?;
+
+    let ref_server = ServerOptions::new()
+        .first_pipe_instance(true)
+        .access_inbound(false)
+        .access_outbound(true)
+        .out_buffer_size(256 * 1024)
+        .create(&ref_pipe_name)?;
+
+    let filtergraph = build_metric_filtergraph(settings, interlaced, probe);
+    let mut cmd = silent_command(ffmpeg_bin);
+    cmd.args([
+        "-hide_banner",
+        "-nostdin",
+        "-f",
+        "matroska",
+        "-i",
+        &dist_pipe_name,
+        "-f",
+        "matroska",
+        "-i",
+        &ref_pipe_name,
+        "-lavfi",
+        &filtergraph,
+        "-an",
+        "-sn",
+        "-dn",
+        "-f",
+        "null",
+        "NUL",
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
+
+    let mut child = cmd.spawn()?;
+    let stderr_pipe = child.stderr.take();
+
+    let dist_bytes = encoded_sample.to_vec();
+    let dist_task = tokio::spawn(async move {
+        let mut server = dist_server;
+        if server.connect().await.is_ok() {
+            let _ = server.write_all(&dist_bytes).await;
+            let _ = server.flush().await;
+        }
+    });
+
+    let ref_bytes = ref_sample.to_vec();
+    let ref_task = tokio::spawn(async move {
+        let mut server = ref_server;
+        if server.connect().await.is_ok() {
+            let _ = server.write_all(&ref_bytes).await;
+            let _ = server.flush().await;
+        }
+    });
+
+    let stderr_task = tokio::spawn(async move {
+        let mut collected = String::new();
+        if let Some(mut pipe) = stderr_pipe {
+            let mut buf = [0_u8; 4096];
+            while let Ok(n) = pipe.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if collected.len() > 32_768 {
+                    let drop_at = collected.len() - 32_768;
+                    if let Some(idx) = collected
+                        .char_indices()
+                        .find(|(i, _)| *i >= drop_at)
+                        .map(|(i, _)| i)
+                    {
+                        collected.drain(..idx);
+                    }
+                }
+            }
+        }
+        collected
+    });
+
+    let status = tokio::select! {
+        res = child.wait() => res?,
+        _ = wait_for_cancel(cancel_rx) => {
+            kill_child_process_tree(&mut child).await;
+            dist_task.abort();
+            ref_task.abort();
+            stderr_task.abort();
+            return Err(AppError::Cancelled);
+        }
+    };
+
+    dist_task.abort();
+    ref_task.abort();
+    let stderr = stderr_task.await.unwrap_or_default();
+
+    if !status.success() {
+        if is_os_termination_exit_status(status) {
+            return Err(AppError::Cancelled);
+        }
+        return Err(AppError::Internal(format!(
+            "RAM-Qualitätsmessung fehlgeschlagen ({status}): {}",
+            stderr.trim()
+        )));
+    }
+
+    let score = match settings.quality_metric {
+        QualityMetric::Vmaf => parse_vmaf_score(&stderr),
+        QualityMetric::Xpsnr => parse_xpsnr_score(&stderr),
+    };
+
+    score.ok_or_else(|| {
+        AppError::Internal(format!(
+            "Konnte {} aus FFmpeg-Ausgabe nicht lesen: {}",
+            settings.quality_metric.as_str().to_uppercase(),
+            stderr.trim()
+        ))
+    })
+}
+
+#[cfg(not(windows))]
+async fn score_sample_in_ram(
+    _ffmpeg_bin: &Path,
+    _encoded_sample: &[u8],
+    _ref_sample: &[u8],
+    _settings: &AppSettings,
+    _interlaced: bool,
+    _probe: Option<&ProbeResult>,
+    _cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<f64, AppError> {
+    Err(AppError::Internal(
+        "Named-Pipe-Qualitätsmessung wird unter Windows verwendet".to_string(),
+    ))
+}
+
+fn search_bounds(encoder: ResolvedEncoder, speed: SearchSpeed) -> (i32, i32, f64) {
+    match speed {
+        SearchSpeed::Balanced => match (encoder.codec, encoder.backend) {
+            (VideoCodec::Av1, EncoderBackend::Cpu | EncoderBackend::Auto) => (20, 48, 0.3),
+            (VideoCodec::Av1, _) => (18, 44, 0.3),
+            (VideoCodec::Hevc, EncoderBackend::Cpu | EncoderBackend::Auto) => (18, 34, 0.3),
+            (VideoCodec::Hevc, _) => (18, 40, 0.3),
+            (VideoCodec::H264, EncoderBackend::Cpu | EncoderBackend::Auto) => (16, 30, 0.3),
+            (VideoCodec::H264, _) => (16, 36, 0.3),
+        },
+        SearchSpeed::Fast => match (encoder.codec, encoder.backend) {
+            (VideoCodec::Av1, EncoderBackend::Cpu | EncoderBackend::Auto) => (22, 46, 0.5),
+            (VideoCodec::Av1, _) => (20, 42, 0.5),
+            (VideoCodec::Hevc, EncoderBackend::Cpu | EncoderBackend::Auto) => (20, 32, 0.5),
+            (VideoCodec::Hevc, _) => (20, 38, 0.5),
+            (VideoCodec::H264, EncoderBackend::Cpu | EncoderBackend::Auto) => (18, 28, 0.5),
+            (VideoCodec::H264, _) => (18, 34, 0.5),
+        },
+        SearchSpeed::Thorough => match (encoder.codec, encoder.backend) {
+            (VideoCodec::Av1, EncoderBackend::Cpu | EncoderBackend::Auto) => (16, 52, 0.15),
+            (VideoCodec::Av1, _) => (14, 48, 0.15),
+            (VideoCodec::Hevc, _) => (14, 42, 0.15),
+            (VideoCodec::H264, _) => (14, 38, 0.15),
+        },
+    }
+}
+
+/// Schätzt den Audio-Anteil der Ausgabedatei in Bytes für eine realistische Gesamtersparnis-Prognose.
+fn estimate_output_audio_bytes(probe: &ProbeResult, settings: &AppSettings) -> u64 {
+    if probe.audio_streams.is_empty() || probe.duration_secs <= 0.0 {
+        return 0;
+    }
+
+    let source_audio_bps: u64 = probe
+        .audio_streams
+        .iter()
+        .map(|s| s.bitrate.unwrap_or(192_000).max(32_000) as u64)
+        .sum();
+
+    let output_bps: u64 = match settings.audio_mode {
+        AudioMode::Passthrough => source_audio_bps,
+        AudioMode::Opus96 => 96_000 * probe.audio_streams.len() as u64,
+        AudioMode::Auto => {
+            let max_ch = probe
+                .audio_streams
+                .iter()
+                .filter_map(|s| s.channels)
+                .max()
+                .unwrap_or(2);
+            if max_ch >= 5 && settings.smart_audio_surround == SmartAudioSurround::Copy {
+                source_audio_bps
+            } else if max_ch >= 7 {
+                320_000 * probe.audio_streams.len() as u64
+            } else if max_ch >= 5 {
+                256_000 * probe.audio_streams.len() as u64
+            } else {
+                112_000 * probe.audio_streams.len() as u64
+            }
+        }
+    };
+
+    ((output_bps as f64 / 8.0) * probe.duration_secs).round() as u64
+}
+
+/// Rechnet die aus den Samples gemessene Video-Größe inkl. Audio auf die Gesamtdatei hoch.
+pub fn predict_full_encode_metrics(
+    encoded_sample_bytes: u64,
+    ref_sample_bytes: u64,
+    sample_duration_total_secs: f64,
+    sample_encode_secs: f64,
+    probe: &ProbeResult,
+    settings: &AppSettings,
+) -> (u64, f64, f64) {
+    let source_bytes = probe.file_size_bytes.max(1);
+    let source_audio_bps: u64 = probe
+        .audio_streams
+        .iter()
+        .map(|s| s.bitrate.unwrap_or(192_000).max(0) as u64)
+        .sum();
+    let est_source_audio = ((source_audio_bps as f64 / 8.0) * probe.duration_secs)
+        .min(source_bytes as f64 * 0.45) as u64;
+    let est_source_video = source_bytes.saturating_sub(est_source_audio).max(1);
+
+    let video_ratio = if ref_sample_bytes > 0 {
+        encoded_sample_bytes as f64 / ref_sample_bytes as f64
+    } else {
+        1.0
+    };
+
+    let predicted_video_bytes = (est_source_video as f64 * video_ratio).round() as u64;
+    let predicted_audio_bytes = estimate_output_audio_bytes(probe, settings);
+    let predicted_total_bytes = predicted_video_bytes.saturating_add(predicted_audio_bytes);
+
+    let predicted_pct = ((predicted_total_bytes as f64 / source_bytes as f64) * 100.0)
+        .clamp(1.0, 250.0);
+
+    let predicted_secs = if sample_duration_total_secs > 0.5 && probe.duration_secs > 0.0 {
+        (sample_encode_secs / sample_duration_total_secs) * probe.duration_secs
+    } else {
+        0.0
+    };
+
+    (predicted_total_bytes, predicted_pct, predicted_secs)
+}
+
+/// Wählt per linearer Interpolation (mit Binärsuche-Fallback) den nächsten zu testenden CQ-Wert.
+pub fn pick_next_crf(
+    lo: i32,
+    hi: i32,
+    target: f64,
+    tried: &[(i32, f64)],
+) -> Option<i32> {
+    if lo > hi {
+        return None;
+    }
+
+    let is_tried = |c: i32| tried.iter().any(|(x, _)| *x == c);
+
+    // Lineare Interpolation, sobald mindestens zwei Punkte auf verschiedenen Seiten oder nahe am Ziel liegen.
+    if tried.len() >= 2 {
+        let mut sorted = tried.to_vec();
+        sorted.sort_by_key(|(c, _)| *c);
+
+        // Paar suchen, das den Zielwert einschließt (niedrigerer CRF = höherer Score).
+        for win in sorted.windows(2) {
+            let (c1, s1) = win[0];
+            let (c2, s2) = win[1];
+            if (s1 >= target && s2 <= target) || (s1 <= target && s2 >= target) {
+                let ds = s2 - s1;
+                if ds.abs() > 0.05 {
+                    let frac = (target - s1) / ds;
+                    let interp = (c1 as f64 + frac * (c2 - c1) as f64).round() as i32;
+                    let clamped = interp.clamp(lo, hi);
+                    if !is_tried(clamped) {
+                        return Some(clamped);
+                    }
+                }
+            }
+        }
+    }
+
+    let mid = lo + (hi - lo) / 2;
+    if !is_tried(mid) {
+        return Some(mid);
+    }
+
+    for delta in 1..=(hi - lo) {
+        if mid + delta <= hi && !is_tried(mid + delta) {
+            return Some(mid + delta);
+        }
+        if mid - delta >= lo && !is_tried(mid - delta) {
+            return Some(mid - delta);
+        }
+    }
+
+    None
+}
+
+/// Führt die vollständige CQ-/Qualitätssuche ausschließlich im Rust-RAM aus (0 Bytes SSD-Schreiblast).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ram_crf_search<F>(
+    ffmpeg_bin: &Path,
+    sample_set: &RamSampleSet,
+    encoder: ResolvedEncoder,
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: &ProbeResult,
+    cancel_rx: &mut watch::Receiver<bool>,
+    on_progress: F,
+) -> Result<CrfSearchOutcome, AppError>
+where
+    F: Fn(CrfSearchProgress) + Send + Sync + 'static,
+{
+    let (mut lo, mut hi, tolerance) = search_bounds(encoder, settings.search_speed);
+    let target = match settings.quality_metric {
+        QualityMetric::Vmaf => settings.vmaf_target,
+        QualityMetric::Xpsnr => settings.xpsnr_target,
+    };
+    let max_encoded_pct = (100.0 - settings.min_savings_percent).clamp(10.0, 99.0);
+
+    let mut attempts: Vec<SampleAttempt> = Vec::new();
+    let mut tried_scores: Vec<(i32, f64)> = Vec::new();
+    let mut best_qualifying: Option<SampleAttempt> = None;
+
+    const MAX_ITERATIONS: usize = 8;
+    let total_samples = sample_set.samples.len().max(1);
+    let sample_total_dur = sample_set.total_duration_secs();
+
+    for iter_idx in 0..MAX_ITERATIONS {
+        let Some(crf) = pick_next_crf(lo, hi, target, &tried_scores) else {
+            break;
+        };
+
+        on_progress(CrfSearchProgress {
+            completed_samples: iter_idx,
+            latest_sample: attempts.last().cloned(),
+            sample_pct: Some(5.0),
+            fps: None,
+        });
+
+        let mut total_encoded_bytes: u64 = 0;
+        let mut total_encode_secs: f64 = 0.0;
+        let mut scores: Vec<f64> = Vec::with_capacity(total_samples);
+
+        for (s_idx, ref_sample) in sample_set.samples.iter().enumerate() {
+            let (encoded_bytes, enc_secs) = encode_sample_in_ram(
+                ffmpeg_bin,
+                ref_sample,
+                f64::from(crf),
+                encoder,
+                settings,
+                interlaced,
+                Some(probe),
+                cancel_rx,
+            )
+            .await?;
+
+            total_encoded_bytes = total_encoded_bytes.saturating_add(encoded_bytes.len() as u64);
+            total_encode_secs += enc_secs;
+
+            let score = score_sample_in_ram(
+                ffmpeg_bin,
+                &encoded_bytes,
+                ref_sample,
+                settings,
+                interlaced,
+                Some(probe),
+                cancel_rx,
+            )
+            .await?;
+            // `encoded_bytes` wird hier sofort wieder freigegeben (RAM bleibt sauber).
+            drop(encoded_bytes);
+
+            scores.push(score);
+
+            let sub_pct = (((s_idx + 1) as f64 / total_samples as f64) * 100.0).clamp(0.0, 100.0);
+            let approx_fps = if total_encode_secs > 0.05 {
+                probe
+                    .fps
+                    .map(|src_fps| ((s_idx + 1) as f64 * sample_set.sample_duration_secs * src_fps) / total_encode_secs)
+            } else {
+                None
+            };
+            on_progress(CrfSearchProgress {
+                completed_samples: iter_idx,
+                latest_sample: attempts.last().cloned(),
+                sample_pct: Some(sub_pct),
+                fps: approx_fps,
+            });
+        }
+
+        let mean_score = scores.iter().sum::<f64>() / scores.len().max(1) as f64;
+        let (pred_size, pred_pct, pred_secs) = predict_full_encode_metrics(
+            total_encoded_bytes,
+            sample_set.total_bytes as u64,
+            sample_total_dur,
+            total_encode_secs,
+            probe,
+            settings,
+        );
+
+        let attempt = SampleAttempt {
+            crf: f64::from(crf),
+            from_cache: false,
+            predicted_encode_percent: pred_pct,
+            predicted_encode_seconds: pred_secs,
+            predicted_encode_size: pred_size,
+            vmaf: (settings.quality_metric == QualityMetric::Vmaf).then_some(mean_score),
+            xpsnr: (settings.quality_metric == QualityMetric::Xpsnr).then_some(mean_score),
+        };
+
+        attempts.push(attempt.clone());
+        tried_scores.push((crf, mean_score));
+
+        on_progress(CrfSearchProgress {
+            completed_samples: iter_idx + 1,
+            latest_sample: Some(attempt.clone()),
+            sample_pct: Some(100.0),
+            fps: None,
+        });
+
+        if mean_score >= target {
+            // Qualität erreicht -> wir versuchen, noch kleiner zu werden (höherer CRF).
+            let is_better = best_qualifying
+                .as_ref()
+                .is_none_or(|prev| attempt.crf > prev.crf);
+            if is_better {
+                best_qualifying = Some(attempt.clone());
+            }
+
+            if mean_score <= target + tolerance && pred_pct <= max_encoded_pct {
+                // Ziel innerhalb Toleranz & Ersparnis erfüllt -> fertig!
+                break;
+            }
+            lo = crf + 1;
+        } else {
+            // Qualität zu niedrig -> kleinerer CRF (bessere Qualität) nötig.
+            hi = crf - 1;
+        }
+    }
+
+    if let Some(best) = best_qualifying
+        && best.predicted_encode_percent <= max_encoded_pct
+    {
+        let predicted_savings_pct = (100.0 - best.predicted_encode_percent).clamp(-100.0, 100.0);
+        return Ok(CrfSearchOutcome::Found(CrfSearchResult {
+            best,
+            attempts,
+            predicted_savings_pct,
+        }));
+    }
+
+    let last_attempt = attempts.last().cloned();
+    let predicted_savings_pct = last_attempt
+        .as_ref()
+        .map(|a| (100.0 - a.predicted_encode_percent).clamp(-100.0, 100.0));
+
+    Ok(CrfSearchOutcome::InsufficientSavings {
+        message: "Failed to find a suitable crf".to_string(),
+        last_attempt,
+        predicted_savings_pct,
+        attempts,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::ffprobe::AudioStreamInfo;
+
+    fn sample_probe(duration_secs: f64, width: i32, height: i32) -> ProbeResult {
+        ProbeResult {
+            path: "movie.mkv".to_string(),
+            file_size_bytes: 10_000_000_000,
+            duration_secs,
+            bitrate: Some(12_000_000),
+            width,
+            height,
+            video_stream_index: 0,
+            has_attached_pic: false,
+            video_codec: "h264".to_string(),
+            pix_fmt: Some("yuv420p".to_string()),
+            fps: Some(23.976),
+            audio_streams: vec![AudioStreamInfo {
+                index: 1,
+                codec: "ac3".to_string(),
+                channels: Some(6),
+                bitrate: Some(640_000),
+                language: Some("deu".to_string()),
+            }],
+            subtitle_count: 0,
+            subtitle_streams: vec![],
+            has_bitmap_subtitles: false,
+            is_hdr: false,
+            color_primaries: None,
+            color_transfer: None,
+            color_space: None,
+        }
+    }
+
+    #[test]
+    fn plans_evenly_spaced_sample_timestamps() {
+        let probe_hd = sample_probe(2400.0, 1920, 1080);
+        let (ts_bal, dur_bal) = plan_sample_timestamps(&probe_hd, SearchSpeed::Balanced);
+        assert_eq!(ts_bal.len(), 4);
+        assert!((dur_bal - 10.0).abs() < 0.01);
+        assert!(ts_bal[0] > 400.0 && ts_bal[3] < 2000.0);
+
+        let (ts_fast, dur_fast) = plan_sample_timestamps(&probe_hd, SearchSpeed::Fast);
+        assert_eq!(ts_fast.len(), 3);
+        assert!((dur_fast - 8.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn parses_vmaf_and_xpsnr_scores_from_ffmpeg_stderr() {
+        let vmaf_log = "[Parsed_libvmaf_2 @ 000001] VMAF score: 95.842100\n";
+        assert!((parse_vmaf_score(vmaf_log).unwrap() - 95.8421).abs() < 0.0001);
+
+        let xpsnr_log = "[Parsed_xpsnr_2 @ 000001] XPSNR  y: 43.2500  u: 47.1000  v: 48.0200\n";
+        assert!((parse_xpsnr_score(xpsnr_log).unwrap() - 43.25).abs() < 0.0001);
+
+        let xpsnr_inf = "XPSNR  y: inf  u: 51.2000  v: inf\n";
+        assert!((parse_xpsnr_score(xpsnr_inf).unwrap() - 51.2).abs() < 0.0001);
+    }
+
+    #[test]
+    fn interpolates_next_crf_towards_target() {
+        // CRF 20 -> VMAF 98.0, CRF 40 -> VMAF 90.0; Ziel 96.0 liegt bei CRF 25
+        let tried = vec![(20, 98.0), (40, 90.0)];
+        let next = pick_next_crf(21, 39, 96.0, &tried).expect("Nächster CRF");
+        assert_eq!(next, 25);
+    }
+
+    #[test]
+    fn builds_nvenc_and_vmaf_filtergraph_correctly() {
+        let mut settings = AppSettings::default();
+        settings.encoder_profile = EncoderProfile::Uhq;
+        settings.aq_strength = 8;
+        let enc = ResolvedEncoder {
+            ffmpeg_name: "av1_nvenc",
+            codec: VideoCodec::Av1,
+            backend: EncoderBackend::Nvenc,
+        };
+        let probe = sample_probe(3600.0, 3840, 2160);
+        let args = build_ffmpeg_sample_encode_args(28.0, enc, &settings, false, Some(&probe));
+        assert!(args.windows(2).any(|w| w == ["-hwaccel", "cuda"]));
+        assert!(args.windows(2).any(|w| w == ["-c:v", "av1_nvenc"]));
+        assert!(args.windows(2).any(|w| w == ["-tune", "uhq"]));
+        assert!(args.windows(2).any(|w| w == ["-cq", "28"]));
+        assert!(args.windows(2).any(|w| w == ["-f", "matroska"]));
+        assert_eq!(args.last().unwrap(), "pipe:1");
+
+        let fg = build_metric_filtergraph(&settings, false, Some(&probe));
+        assert!(fg.contains("libvmaf="));
+        assert!(fg.contains("n_subsample=4"));
+        assert!(fg.contains("model=version=vmaf_4k_v0.6.1"));
+    }
+
+    #[test]
+    fn respects_ram_threshold_and_duration_for_sample_search() {
+        let short_probe = sample_probe(15.0, 1920, 1080);
+        assert!(!can_use_ram_sample_search(&short_probe, 32 * 1024 * 1024 * 1024));
+
+        let long_probe = sample_probe(1200.0, 1920, 1080);
+        assert!(!can_use_ram_sample_search(&long_probe, 512 * 1024 * 1024));
+        if cfg!(windows) {
+            assert!(can_use_ram_sample_search(&long_probe, 16 * 1024 * 1024 * 1024));
+        }
+    }
+}

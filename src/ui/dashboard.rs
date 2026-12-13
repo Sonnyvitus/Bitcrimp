@@ -630,22 +630,9 @@ pub fn view<'a>(
         "— / — GB".to_string()
     };
 
-    let ramdisk_pct = match (hw.ramdisk_used_bytes, hw.ramdisk_total_bytes) {
-        (Some(u), Some(t)) if t > 0 => Some(((u as f64 / t as f64) * 100.0) as f32),
-        _ => None,
-    };
-    let ramdisk_text = match (hw.ramdisk_used_bytes, hw.ramdisk_total_bytes) {
-        (Some(u), Some(t)) => format!(
-            "{} / {}",
-            format_gb_u64(u, lang).replace(" GB", ""),
-            format_gb_u64(t, lang)
-        ),
-        _ => "— / — GB".to_string(),
-    };
-
     let temp_pct = hw.gpu_temp_c.map(|t| t as f32);
 
-    let mut hw_metrics_row = row![
+    let hw_metrics_row = row![
         hw_stat(
             pick(lang, "GPU-Encode", "GPU Encode"),
             hw.gpu_encode_pct
@@ -673,15 +660,6 @@ pub fn view<'a>(
     ]
     .spacing(16)
     .width(Length::Fill);
-
-    if hw.ramdisk_total_bytes.is_some() {
-        hw_metrics_row = hw_metrics_row.push(hw_stat(
-            pick(lang, "RAM-Disk", "RAM Disk"),
-            ramdisk_text,
-            ramdisk_pct,
-            tokens,
-        ));
-    }
 
     let hw_bar = container(
         column![
@@ -824,8 +802,8 @@ fn worker_row<'a>(
                 Tone::Accent,
                 pick(
                     lang,
-                    "Temporäre Arbeitskopie auf der RAM-Disk (schnell)",
-                    "Temporary working copy on RAM disk (fast)",
+                    "Verarbeitung direkt im System-RAM (SSD-schonend)",
+                    "Processing directly in system RAM (SSD-friendly)",
                 ),
             ),
             StagingLocation::Ssd => (

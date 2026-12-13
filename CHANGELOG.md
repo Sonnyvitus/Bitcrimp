@@ -4,6 +4,17 @@ Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
 ## [Unreleased]
 
+## [1.4.0] – 2026-12-13
+
+### Hinzugefügt
+- **SSD-schonende „Sample-First“-Qualitätsmessung direkt im Rust-RAM (`src/media/ram_crf.rs`, `src/media/mod.rs`):** Bevor ein großes Video komplett geladen wird, zieht Bitcrimp unter dem `NasIoLock` zuerst nur 3–5 kurze Ausschnitte (8–10 s) direkt in den System-RAM (`Vec<u8>`), führt `idet` (Halbbild-Erkennung) direkt im RAM aus und ermittelt die optimale CQ-Stufe per VMAF/XPSNR vollständig über `ffmpeg`-Pipes und Windows Named Pipes (`0 Bytes` SSD-Schreiblast für alle verworfenen Test-Encodes). Wird ein Video wegen zu geringer Ersparnis übersprungen, wird die große Quelldatei gar nicht erst heruntergeladen oder auf die SSD geschrieben.
+- **Dynamischer RAM-Quellpuffer beim finalen Encode (`src/media/ram_encode.rs`, `src/media/mod.rs`):** Nach bestandener Qualitätsmessung puffert Bitcrimp die Quelldatei (inkl. verlustfreier Container-Bereinigung/Sprachfilterung im selben Durchgang) automatisch direkt im freien System-RAM, solange mindestens 8 GiB Sicherheitsreserve frei bleiben, und streamt sie per `pipe:0` an `ffmpeg` – die SSD sieht dann nur noch die fertige, geschrumpfte Ausgabedatei. Übergroße Dateien weichen automatisch auf den SSD-Arbeitsordner aus.
+- **Single-Pass-Container-Remux im SSD-Fallback (`src/media/preprocess.rs`):** Muss eine Datei auf der SSD vorgeladen *und* bereinigt werden (Cover-Bild, Sprachfilter, `.avi`/`.wmv`), packt `ffmpeg` sie jetzt direkt von der Quelle in einem Durchgang um statt erst `src_...` und danach `clean_...` doppelt zu schreiben.
+
+### Geändert
+- **Einstellungen & Dashboard vereinfacht – keine manuelle RAM-Disk mehr nötig (`src/ui/settings.rs`, `src/ui/dashboard.rs`, `src/ui/mod.rs`, `src/ui/pipeline.rs`):** Da Bitcrimp freien System-RAM nun vollautomatisch für Qualitätsmessungen und Quellpuffer nutzt, wurden die manuellen RAM-Disk-Felder aus den Einstellungen und die RAM-Disk-Kachel aus dem Dashboard entfernt (bestehende Datenbanken bleiben per `#[serde(default)]` voll kompatibel).
+- **SQLite- & `ab-av1`-Schreiblast deutlich reduziert (`src/db/mod.rs`, `src/media/ab_av1.rs`, `src/media/mod.rs`):** SQLite nutzt jetzt `PRAGMA temp_store = MEMORY`, 64 MiB Page-Cache (`cache_size = -65536`), 256 MiB `mmap_size` sowie einen RAM-Cache für `AppSettings`; Live-Phasenwechsel eines laufenden Jobs werden nur noch im Arbeitsspeicher statt bei jedem Schritt in die WAL-Datei geschrieben. Im `ab-av1`-Fallback ist zudem `--cache false` aktiv, damit keine unnötigen Cache-Dateien mehr unter `%LOCALAPPDATA%` landen.
+
 ## [1.3.0] – 2026-12-12
 
 ### Hinzugefügt

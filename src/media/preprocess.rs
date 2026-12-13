@@ -394,6 +394,68 @@ pub async fn remux_input_if_needed(
     Ok((staged_input.to_path_buf(), probe.clone()))
 }
 
+/// Bereinigt eine Quelldatei in einem einzigen Durchgang direkt nach `clean_<stem>.mkv`
+/// (spart im SSD-Fallback das doppelte Schreiben von `src_...` + `clean_...`).
+pub async fn remux_direct_from_source(
+    ffmpeg_bin: &Path,
+    source_path: &Path,
+    lease: &StagingLease,
+    probe: &ProbeResult,
+    settings: &AppSettings,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<Option<(PathBuf, ProbeResult)>, AppError> {
+    if !needs_input_remux(source_path, probe, settings) {
+        return Ok(None);
+    }
+
+    let selection = compute_stream_selection(probe, settings);
+    let stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("input");
+    let clean_path = lease.staged_clean_input_path(stem);
+
+    let first_attempt = run_remux_once(
+        ffmpeg_bin,
+        source_path,
+        &clean_path,
+        probe.video_stream_index,
+        &selection,
+        false,
+        cancel_rx,
+    )
+    .await?;
+
+    if first_attempt.is_ok() {
+        return Ok(Some((clean_path, filter_probe_for_selection(probe, &selection))));
+    }
+
+    let has_kept_subtitles = match &selection.subtitle_indices {
+        None => probe.subtitle_count > 0,
+        Some(v) => !v.is_empty(),
+    };
+
+    if has_kept_subtitles {
+        let second_attempt = run_remux_once(
+            ffmpeg_bin,
+            source_path,
+            &clean_path,
+            probe.video_stream_index,
+            &selection,
+            true,
+            cancel_rx,
+        )
+        .await?;
+
+        if second_attempt.is_ok() {
+            return Ok(Some((clean_path, filter_probe_for_selection(probe, &selection))));
+        }
+    }
+
+    let _ = std::fs::remove_file(&clean_path);
+    Ok(None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

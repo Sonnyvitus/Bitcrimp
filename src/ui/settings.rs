@@ -22,7 +22,6 @@ use crate::updater::AvailableUpdate;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FolderPickerTarget {
     DryRunOutputDir,
-    RamdiskPath,
     SsdFallbackPath,
 }
 
@@ -35,7 +34,6 @@ pub struct SettingsViewState {
     pub quality_target_input: String,
     pub min_savings_input: String,
     pub aq_strength_input: String,
-    pub ramdisk_reserve_input: String,
     pub max_workers_4k_input: String,
     pub max_workers_hd_input: String,
     pub advanced_open: bool,
@@ -61,7 +59,6 @@ impl Default for SettingsViewState {
             quality_target_input: String::new(),
             min_savings_input: String::new(),
             aq_strength_input: String::new(),
-            ramdisk_reserve_input: String::new(),
             max_workers_4k_input: String::new(),
             max_workers_hd_input: String::new(),
             advanced_open: false,
@@ -89,7 +86,6 @@ impl SettingsViewState {
         self.sync_quality_target_input();
         self.min_savings_input = format!("{}", settings.min_savings_percent);
         self.aq_strength_input = format!("{}", settings.aq_strength);
-        self.ramdisk_reserve_input = format!("{}", settings.ramdisk_reserve_mb);
         self.max_workers_4k_input = format!("{}", settings.max_workers_4k);
         self.max_workers_hd_input = format!("{}", settings.max_workers_hd);
     }
@@ -122,9 +118,6 @@ impl SettingsViewState {
         }
         if let Ok(val) = self.aq_strength_input.trim().parse::<u8>() {
             out.aq_strength = val;
-        }
-        if let Ok(val) = self.ramdisk_reserve_input.trim().parse::<u64>() {
-            out.ramdisk_reserve_mb = val;
         }
         if let Ok(val) = self.max_workers_4k_input.trim().parse::<u8>() {
             out.max_workers_4k = val;
@@ -164,7 +157,6 @@ pub enum SettingsMsg {
     RefreshEncoders,
     LanguageChanged(AppLanguage),
     ThemeChanged(ThemePreference),
-    RamdiskPathChanged(String),
     SsdFallbackPathChanged(String),
     CleanupTempFiles,
     CheckTools,
@@ -175,7 +167,6 @@ pub enum SettingsMsg {
     MinSavingsInputChanged(String),
     EncoderProfileChanged(EncoderProfile),
     AqStrengthInputChanged(String),
-    RamdiskReserveInputChanged(String),
     MaxWorkers4kInputChanged(String),
     MaxWorkersHdInputChanged(String),
     SkipCodecsInputChanged(String),
@@ -915,8 +906,8 @@ pub fn view<'a>(
             pick(lang, "Temporärer Arbeitsordner (SSD)", "Temporary Working Folder (SSD)"),
             pick(
                 lang,
-                "Hier legt Bitcrimp laufende Jobs vorübergehend ab. Windows nutzt freien Arbeitsspeicher automatisch als Cache – eine feste RAM-Disk ist nicht nötig.",
-                "Where Bitcrimp stages active jobs. Windows automatically caches active files in free RAM – no fixed RAM disk required."
+                "Bitcrimp prüft die Qualität automatisch im freien System-RAM und puffert dort auch Quelldateien. Hier landet nur noch die fertige Ausgabedatei (oder übergroße Dateien als Fallback).",
+                "Bitcrimp automatically runs quality search and source buffering in free system RAM. Only the final output file (or oversized fallback files) is staged here."
             ),
             row![
                 text_input(r"C:\Temp_Encode", &draft.ssd_fallback_path)
@@ -951,8 +942,8 @@ pub fn view<'a>(
             help_tip(
                 pick(
                     lang,
-                    "Löscht liegengebliebene mp_job_*-Arbeitsordner im Temp-Ordner (und falls konfiguriert auf der optionalen RAM-Disk).",
-                    "Deletes leftover mp_job_* working folders in the temp folder (and on the optional RAM disk, if configured)."
+                    "Löscht liegengebliebene mp_job_*-Arbeitsordner im temporären Arbeitsordner.",
+                    "Deletes leftover mp_job_* working folders in the temporary working folder."
                 ),
                 tokens
             ),
@@ -1383,48 +1374,6 @@ pub fn view<'a>(
                     ),
                     text_input("4", &state.max_workers_hd_input)
                         .on_input(SettingsMsg::MaxWorkersHdInputChanged)
-                        .size(12)
-                        .padding([6, 9])
-                        .style(text_input_style(tokens))
-                        .into(),
-                    tokens,
-                ),
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-            row![
-                field_block(
-                    pick(lang, "Optionale RAM-Disk (Pfad)", "Optional RAM Disk (Path)"),
-                    pick(
-                        lang,
-                        "Leer lassen (empfohlen). Nur bei extrem hohem Durchsatz zur SSD-Schonung sinnvoll; große Dateien weichen automatisch auf den SSD-Arbeitsordner aus.",
-                        "Leave empty (recommended). Only useful to reduce SSD wear at massive volumes; large files automatically fall back to the SSD working folder."
-                    ),
-                    row![
-                        text_input(
-                            pick(lang, "Leer = deaktiviert (Standard)", "Empty = disabled (default)"),
-                            &draft.ramdisk_path
-                        )
-                            .on_input(SettingsMsg::RamdiskPathChanged)
-                            .size(12)
-                            .padding([6, 9])
-                            .width(Length::Fill)
-                            .style(text_input_style(tokens)),
-                        browse_btn(FolderPickerTarget::RamdiskPath, lang, tokens),
-                    ]
-                    .spacing(8)
-                    .into(),
-                    tokens,
-                ),
-                field_block(
-                    pick(lang, "RAM-Disk Reserve (MB)", "RAM Disk Reserve (MB)"),
-                    pick(
-                        lang,
-                        "Mindestens freizuhaltender Puffer, wenn eine optionale RAM-Disk aktiv ist (Standard 1024 MB).",
-                        "Minimum free buffer reserved when an optional RAM disk is configured (default 1024 MB)."
-                    ),
-                    text_input("1024", &state.ramdisk_reserve_input)
-                        .on_input(SettingsMsg::RamdiskReserveInputChanged)
                         .size(12)
                         .padding([6, 9])
                         .style(text_input_style(tokens))

@@ -6,6 +6,8 @@ pub mod ffprobe;
 pub mod idet;
 pub mod nas_lock;
 pub mod preprocess;
+pub mod ram_crf;
+pub mod ram_encode;
 pub mod safe_replace;
 pub mod scanner;
 pub mod staging;
@@ -303,6 +305,118 @@ fn ensure_not_cancelled(cancel_rx: &watch::Receiver<bool>) -> Result<(), AppErro
     }
 }
 
+/// Lädt eine Quelldatei im SSD-Fallback in den Arbeitsordner; falls Container-Bereinigung
+/// oder Sprachfilter aktiv sind, remuxt `ffmpeg` direkt von der Quelle (1 Schreibvorgang statt 2).
+#[allow(clippy::too_many_arguments)]
+async fn stage_source_to_disk_single_pass<F>(
+    ffmpeg_bin: &Path,
+    source_path: &Path,
+    file_name: &str,
+    lease: &staging::StagingLease,
+    probe: &ffprobe::ProbeResult,
+    settings: &AppSettings,
+    nas_lock: &NasIoLock,
+    cancel_rx: &mut watch::Receiver<bool>,
+    on_update: F,
+    determined_cq: Option<i32>,
+) -> Result<(std::path::PathBuf, ffprobe::ProbeResult), AppError>
+where
+    F: Fn(WorkerProgressUpdate) + Send + Sync + Clone + 'static,
+{
+    let lang = settings.language;
+    let staging_loc = lease.location();
+
+    if preprocess::needs_input_remux(source_path, probe, settings) {
+        on_update(WorkerProgressUpdate {
+            step: QueueStatus::Staging,
+            progress_pct: 31.0,
+            stage_progress_pct: Some(50.0),
+            stage_detail: Some(match lang {
+                AppLanguage::De => "Bereinige Container & Streams direkt...".to_string(),
+                AppLanguage::En => "Cleaning container & streams directly...".to_string(),
+            }),
+            staging_location: Some(staging_loc),
+            determined_cq,
+            fps: None,
+            eta_secs: None,
+        });
+
+        let direct = {
+            let _guard = nas_lock.acquire().await;
+            preprocess::remux_direct_from_source(
+                ffmpeg_bin,
+                source_path,
+                lease,
+                probe,
+                settings,
+                cancel_rx,
+            )
+            .await?
+        };
+        if let Some(pair) = direct {
+            return Ok(pair);
+        }
+    }
+
+    on_update(WorkerProgressUpdate {
+        step: QueueStatus::Staging,
+        progress_pct: 30.0,
+        stage_progress_pct: Some(0.0),
+        stage_detail: Some(match lang {
+            AppLanguage::De => "Warte auf Lesezugriff...".to_string(),
+            AppLanguage::En => "Waiting for storage read...".to_string(),
+        }),
+        staging_location: Some(staging_loc),
+        determined_cq,
+        fps: None,
+        eta_secs: None,
+    });
+
+    let staged_input = lease.staged_input_path(file_name);
+    let stage_started = Instant::now();
+    let on_stage_progress = on_update.clone();
+    nas_lock
+        .copy_from_nas_with_progress(
+            source_path.to_path_buf(),
+            staged_input.clone(),
+            move |copied, total| {
+                let stage_pct = if total > 0 {
+                    ((copied as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let eta_secs =
+                    estimate_transfer_eta_secs(copied, total, stage_started.elapsed().as_secs_f64());
+                on_stage_progress(WorkerProgressUpdate {
+                    step: QueueStatus::Staging,
+                    progress_pct: 30.0 + stage_pct * 0.08,
+                    stage_progress_pct: Some(stage_pct),
+                    stage_detail: Some(format_copy_detail(copied, total, lang)),
+                    staging_location: Some(staging_loc),
+                    determined_cq,
+                    fps: None,
+                    eta_secs,
+                });
+            },
+        )
+        .await?;
+    ensure_not_cancelled(cancel_rx)?;
+
+    if preprocess::needs_input_remux(&staged_input, probe, settings) {
+        preprocess::remux_input_if_needed(
+            ffmpeg_bin,
+            &staged_input,
+            lease,
+            probe,
+            settings,
+            cancel_rx,
+        )
+        .await
+    } else {
+        Ok((staged_input, probe.clone()))
+    }
+}
+
 /// Führt die vollständige Pipeline für einen einzelnen `QueueJob` abbrechbar und mit Live-Updates aus.
 #[allow(clippy::too_many_arguments)]
 pub async fn process_single_job_with_control<F>(
@@ -357,262 +471,532 @@ where
     };
     ensure_not_cancelled(cancel_rx)?;
 
-    // 1. Datei holen: RAM-Disk- / SSD-Platz reservieren & Datei vom NAS vorladen (0% -> 15%)
-    let estimated_out = (probe.file_size_bytes as f64 * 0.75) as u64;
-    let lease = staging.allocate_job_dir(&job.id, probe.file_size_bytes, estimated_out, settings)?;
-    let staging_loc = lease.location();
+    // Einmaliger DB-Status-Write beim Start (reicht für Crash-Recovery via `reset_interrupted_jobs`;
+    // alle weiteren Phasenwechsel bleiben zur SSD-Schonung rein im RAM über `on_update`).
+    db.update_job_status(&job.id, QueueStatus::Analyzing, 2.0, None, None)?;
 
-    db.update_job_status(
-        &job.id,
-        QueueStatus::Staging,
-        2.0,
-        Some(staging_loc),
-        None,
-    )?;
-    on_update(WorkerProgressUpdate {
-        step: QueueStatus::Staging,
-        progress_pct: 2.0,
-        stage_progress_pct: Some(0.0),
-        stage_detail: Some(match lang {
-            AppLanguage::De => "Warte auf Lesezugriff...".to_string(),
-            AppLanguage::En => "Waiting for storage read...".to_string(),
-        }),
-        staging_location: Some(staging_loc),
-        determined_cq: None,
-        fps: None,
-        eta_secs: None,
-    });
+    // 1. „Sample-First“-Qualitätsmessung im Rust-RAM (0 Bytes SSD-Schreiblast, kein Vorab-Download!)
+    let mut ram_analysis: Option<(ab_av1::CrfSearchOutcome, idet::IdetResult)> = None;
+    let free_ram_for_analysis = ram_crf::query_available_ram_bytes();
+    if ram_crf::can_use_ram_sample_search(&probe, free_ram_for_analysis) {
+        on_update(WorkerProgressUpdate {
+            step: QueueStatus::Analyzing,
+            progress_pct: 4.0,
+            stage_progress_pct: Some(5.0),
+            stage_detail: Some(match lang {
+                AppLanguage::De => "Ziehe kurze Stichproben in den RAM...".to_string(),
+                AppLanguage::En => "Extracting short samples into RAM...".to_string(),
+            }),
+            staging_location: Some(StagingLocation::Ram),
+            determined_cq: None,
+            fps: None,
+            eta_secs: None,
+        });
 
-    let staged_input = lease.staged_input_path(&job.file_name);
-    let stage_started = Instant::now();
-    let on_stage_progress = on_update.clone();
-    nas_lock
-        .copy_from_nas_with_progress(
-            source_path.to_path_buf(),
-            staged_input.clone(),
-            move |copied, total| {
-                let stage_pct = if total > 0 {
-                    ((copied as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
-                } else {
-                    0.0
-                };
-                let eta_secs =
-                    estimate_transfer_eta_secs(copied, total, stage_started.elapsed().as_secs_f64());
-                on_stage_progress(WorkerProgressUpdate {
-                    step: QueueStatus::Staging,
-                    progress_pct: 2.0 + stage_pct * 0.13,
-                    stage_progress_pct: Some(stage_pct),
-                    stage_detail: Some(format_copy_detail(copied, total, lang)),
-                    staging_location: Some(staging_loc),
+        match ram_crf::extract_samples_to_ram(
+            &tools.ffmpeg,
+            source_path,
+            &probe,
+            settings,
+            nas_lock,
+            cancel_rx,
+        )
+        .await
+        {
+            Ok(sample_set) => {
+                ensure_not_cancelled(cancel_rx)?;
+
+                on_update(WorkerProgressUpdate {
+                    step: QueueStatus::Analyzing,
+                    progress_pct: 8.0,
+                    stage_progress_pct: Some(12.0),
+                    stage_detail: Some(match lang {
+                        AppLanguage::De => "Halbbild-Prüfung (idet) im RAM...".to_string(),
+                        AppLanguage::En => "Running interlace detection (idet) in RAM...".to_string(),
+                    }),
+                    staging_location: Some(StagingLocation::Ram),
                     determined_cq: None,
                     fps: None,
-                    eta_secs,
+                    eta_secs: None,
                 });
-            },
-        )
-        .await?;
-    ensure_not_cancelled(cancel_rx)?;
 
-    let (working_input, effective_probe) =
-        if preprocess::needs_input_remux(&staged_input, &probe, settings) {
+                let idet_attempt = ram_crf::detect_interlacing_from_ram(
+                    &tools.ffmpeg,
+                    &sample_set,
+                    probe.width,
+                    probe.height,
+                    cancel_rx,
+                )
+                .await;
+
+                match idet_attempt {
+                    Ok(idet_res) => {
+                        ensure_not_cancelled(cancel_rx)?;
+                        on_update(WorkerProgressUpdate {
+                            step: QueueStatus::Analyzing,
+                            progress_pct: 10.0,
+                            stage_progress_pct: Some(18.0),
+                            stage_detail: Some(match lang {
+                                AppLanguage::De => {
+                                    "Ermittle optimale Qualität im RAM (0 SSD-Writes)...".to_string()
+                                }
+                                AppLanguage::En => {
+                                    "Finding optimal quality in RAM (0 SSD writes)...".to_string()
+                                }
+                            }),
+                            staging_location: Some(StagingLocation::Ram),
+                            determined_cq: None,
+                            fps: None,
+                            eta_secs: None,
+                        });
+
+                        let on_ram_progress = on_update.clone();
+                        let settings_for_ram = settings.clone();
+                        let ram_analyze_started = Instant::now();
+                        match ram_crf::run_ram_crf_search(
+                            &tools.ffmpeg,
+                            &sample_set,
+                            resolved_encoder,
+                            settings,
+                            idet_res.interlaced,
+                            &probe,
+                            cancel_rx,
+                            move |prog| {
+                                let search_pct = ab_av1::estimate_crf_search_progress_pct(
+                                    prog.completed_samples,
+                                    prog.sample_pct,
+                                );
+                                let stage_pct = (18.0 + search_pct * 0.82).clamp(18.0, 98.0);
+                                let overall_pct = 10.0 + (stage_pct * 0.20);
+                                let elapsed = ram_analyze_started.elapsed().as_secs_f64();
+                                let eta_secs = if search_pct >= 5.0 && elapsed >= 3.0 {
+                                    ab_av1::estimate_eta_secs(
+                                        Some(search_pct),
+                                        elapsed,
+                                        None,
+                                        None,
+                                        0.0,
+                                    )
+                                } else {
+                                    None
+                                };
+                                on_ram_progress(WorkerProgressUpdate {
+                                    step: QueueStatus::Analyzing,
+                                    progress_pct: overall_pct,
+                                    stage_progress_pct: Some(stage_pct),
+                                    stage_detail: Some(format_crf_search_detail(
+                                        &prog,
+                                        &settings_for_ram,
+                                    )),
+                                    staging_location: Some(StagingLocation::Ram),
+                                    determined_cq: prog
+                                        .latest_sample
+                                        .as_ref()
+                                        .map(|s| s.crf.round() as i32),
+                                    fps: prog.fps,
+                                    eta_secs,
+                                });
+                            },
+                        )
+                        .await
+                        {
+                            Ok(outcome) => {
+                                ram_analysis = Some((outcome, idet_res));
+                            }
+                            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                            Err(err) => {
+                                tracing::warn!(
+                                    "RAM-Qualitätsmessung für '{}' fehlgeschlagen, weiche auf Standard-Pipeline aus: {}",
+                                    job.file_name,
+                                    err
+                                );
+                            }
+                        }
+                    }
+                    Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                    Err(err) => {
+                        tracing::warn!(
+                            "RAM-idet für '{}' fehlgeschlagen, weiche auf Standard-Pipeline aus: {}",
+                            job.file_name,
+                            err
+                        );
+                    }
+                }
+                // `sample_set` wird hier sofort gedroppt (RAM sofort wieder frei).
+            }
+            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+            Err(err) => {
+                tracing::warn!(
+                    "RAM-Sample-Schnitt für '{}' nicht möglich, weiche auf Standard-Pipeline aus: {}",
+                    job.file_name,
+                    err
+                );
+            }
+        }
+    }
+
+    // Ergebnis aus RAM-Voranalyse sofort auswerten: Bei zu geringer Ersparnis abbrechen,
+    // OHNE dass die große Quelldatei jemals kopiert oder auf die SSD geschrieben wurde!
+    let (best, idet_res, mut pre_staged_disk): (
+        ab_av1::CrfSearchResult,
+        idet::IdetResult,
+        Option<(staging::StagingLease, std::path::PathBuf, ffprobe::ProbeResult)>,
+    ) = if let Some((search, idet_res)) = ram_analysis {
+        match search {
+            CrfSearchOutcome::Found(found) => (found, idet_res, None),
+            CrfSearchOutcome::InsufficientSavings { attempts, .. } => {
+                let (predicted_savings_pct, determined_cq, quality_score, reason_message) =
+                    match ab_av1::diagnose_failed_crf_search(&attempts, settings) {
+                        ab_av1::CrfSearchSkipDiagnosis::InsufficientSavings {
+                            predicted_savings_pct,
+                            ..
+                        } => (
+                            predicted_savings_pct,
+                            None,
+                            None,
+                            format_insufficient_savings_reason(settings, predicted_savings_pct),
+                        ),
+                        ab_av1::CrfSearchSkipDiagnosis::QualityTargetUnreachable {
+                            best_attempt,
+                            best_score,
+                        } => {
+                            let best_cq = best_attempt.crf.round() as i32;
+                            (
+                                None,
+                                Some(best_cq),
+                                Some(best_score),
+                                format_unreachable_quality_reason(settings, best_cq, best_score),
+                            )
+                        }
+                    };
+
+                let now = Utc::now().to_rfc3339();
+                db.add_skip_entry(&SkipListEntry {
+                    source_path: job.source_path.clone(),
+                    file_name: job.file_name.clone(),
+                    file_size_bytes: probe.file_size_bytes as i64,
+                    file_mtime: None,
+                    reason: SkipReason::LowSavings,
+                    predicted_savings_pct,
+                    details: Some(reason_message.clone()),
+                    created_at: now.clone(),
+                })?;
+                db.record_job_history(&JobHistoryEntry {
+                    id: Uuid::new_v4().to_string(),
+                    source_path: job.source_path.clone(),
+                    output_path: None,
+                    file_name: job.file_name.clone(),
+                    old_size_bytes: probe.file_size_bytes as i64,
+                    new_size_bytes: None,
+                    savings_bytes: 0,
+                    savings_pct: predicted_savings_pct,
+                    determined_cq,
+                    quality_metric: Some(settings.quality_metric.as_str().to_string()),
+                    quality_score,
+                    encoder_profile: Some(settings.encoder_profile.as_str().to_string()),
+                    duration_secs: started.elapsed().as_secs_f64(),
+                    status: HistoryStatus::Skipped,
+                    error_log: Some(reason_message.clone()),
+                    finished_at: now,
+                })?;
+                let _ = db.complete_and_remove_queue_job(&job.id)?;
+
+                return Ok(JobProcessResult::SkippedLowSavings {
+                    predicted_savings_pct,
+                    reason: reason_message,
+                });
+            }
+        }
+    } else {
+        // Fallback-Pfad (kurze Clips < 30 s, wenig freier RAM oder nicht-streamfähiger Container):
+        // Datei in Arbeitsordner holen (mit Single-Pass-Remux ohne Doppelkopie) & ab-av1 crf-search nutzen.
+        let estimated_out = (probe.file_size_bytes as f64 * 0.75) as u64;
+        let lease =
+            staging.allocate_job_dir(&job.id, probe.file_size_bytes, estimated_out, settings)?;
+        let staging_loc = lease.location();
+
+        on_update(WorkerProgressUpdate {
+            step: QueueStatus::Staging,
+            progress_pct: 3.0,
+            stage_progress_pct: Some(0.0),
+            stage_detail: Some(match lang {
+                AppLanguage::De => "Warte auf Lesezugriff...".to_string(),
+                AppLanguage::En => "Waiting for storage read...".to_string(),
+            }),
+            staging_location: Some(staging_loc),
+            determined_cq: None,
+            fps: None,
+            eta_secs: None,
+        });
+
+        let (working_input, effective_probe) = if preprocess::needs_input_remux(
+            source_path,
+            &probe,
+            settings,
+        ) {
             on_update(WorkerProgressUpdate {
                 step: QueueStatus::Staging,
-                progress_pct: 15.0,
-                stage_progress_pct: Some(95.0),
+                progress_pct: 6.0,
+                stage_progress_pct: Some(50.0),
                 stage_detail: Some(match lang {
-                    AppLanguage::De => "Bereinige Container & Streams...".to_string(),
-                    AppLanguage::En => "Cleaning container & streams...".to_string(),
+                    AppLanguage::De => "Bereinige Container & Streams direkt...".to_string(),
+                    AppLanguage::En => "Cleaning container & streams directly...".to_string(),
                 }),
                 staging_location: Some(staging_loc),
                 determined_cq: None,
                 fps: None,
                 eta_secs: None,
             });
-            preprocess::remux_input_if_needed(
-                &tools.ffmpeg,
-                &staged_input,
-                &lease,
-                &probe,
-                settings,
-                cancel_rx,
-            )
-            .await?
+            let direct_res = {
+                let _guard = nas_lock.acquire().await;
+                preprocess::remux_direct_from_source(
+                    &tools.ffmpeg,
+                    source_path,
+                    &lease,
+                    &probe,
+                    settings,
+                    cancel_rx,
+                )
+                .await?
+            };
+            if let Some(pair) = direct_res {
+                pair
+            } else {
+                let staged_input = lease.staged_input_path(&job.file_name);
+                let stage_started = Instant::now();
+                let on_stage_progress = on_update.clone();
+                nas_lock
+                    .copy_from_nas_with_progress(
+                        source_path.to_path_buf(),
+                        staged_input.clone(),
+                        move |copied, total| {
+                            let stage_pct = if total > 0 {
+                                ((copied as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+                            } else {
+                                0.0
+                            };
+                            let eta_secs = estimate_transfer_eta_secs(
+                                copied,
+                                total,
+                                stage_started.elapsed().as_secs_f64(),
+                            );
+                            on_stage_progress(WorkerProgressUpdate {
+                                step: QueueStatus::Staging,
+                                progress_pct: 3.0 + stage_pct * 0.12,
+                                stage_progress_pct: Some(stage_pct),
+                                stage_detail: Some(format_copy_detail(copied, total, lang)),
+                                staging_location: Some(staging_loc),
+                                determined_cq: None,
+                                fps: None,
+                                eta_secs,
+                            });
+                        },
+                    )
+                    .await?;
+                preprocess::remux_input_if_needed(
+                    &tools.ffmpeg,
+                    &staged_input,
+                    &lease,
+                    &probe,
+                    settings,
+                    cancel_rx,
+                )
+                .await?
+            }
         } else {
+            let staged_input = lease.staged_input_path(&job.file_name);
+            let stage_started = Instant::now();
+            let on_stage_progress = on_update.clone();
+            nas_lock
+                .copy_from_nas_with_progress(
+                    source_path.to_path_buf(),
+                    staged_input.clone(),
+                    move |copied, total| {
+                        let stage_pct = if total > 0 {
+                            ((copied as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+                        } else {
+                            0.0
+                        };
+                        let eta_secs = estimate_transfer_eta_secs(
+                            copied,
+                            total,
+                            stage_started.elapsed().as_secs_f64(),
+                        );
+                        on_stage_progress(WorkerProgressUpdate {
+                            step: QueueStatus::Staging,
+                            progress_pct: 3.0 + stage_pct * 0.12,
+                            stage_progress_pct: Some(stage_pct),
+                            stage_detail: Some(format_copy_detail(copied, total, lang)),
+                            staging_location: Some(staging_loc),
+                            determined_cq: None,
+                            fps: None,
+                            eta_secs,
+                        });
+                    },
+                )
+                .await?;
             (staged_input, probe.clone())
         };
-    ensure_not_cancelled(cancel_rx)?;
+        ensure_not_cancelled(cancel_rx)?;
 
-    // 2. Analyse: Halbbild-Check (lokal) & individuelle CQ-Stichproben via ab-av1 (15% -> 38%)
-    db.update_job_status(&job.id, QueueStatus::Analyzing, 16.0, None, None)?;
-    on_update(WorkerProgressUpdate {
-        step: QueueStatus::Analyzing,
-        progress_pct: 16.0,
-        stage_progress_pct: Some(4.0),
-        stage_detail: Some(match lang {
-            AppLanguage::De => "Halbbild-Prüfung (idet) läuft...".to_string(),
-            AppLanguage::En => "Running interlace detection (idet)...".to_string(),
-        }),
-        staging_location: Some(staging_loc),
-        determined_cq: None,
-        fps: None,
-        eta_secs: None,
-    });
+        on_update(WorkerProgressUpdate {
+            step: QueueStatus::Analyzing,
+            progress_pct: 16.0,
+            stage_progress_pct: Some(4.0),
+            stage_detail: Some(match lang {
+                AppLanguage::De => "Halbbild-Prüfung (idet) läuft...".to_string(),
+                AppLanguage::En => "Running interlace detection (idet)...".to_string(),
+            }),
+            staging_location: Some(staging_loc),
+            determined_cq: None,
+            fps: None,
+            eta_secs: None,
+        });
 
-    let idet_res = idet::detect_interlacing_cancellable(
-        &tools.ffmpeg,
-        &working_input,
-        probe.width,
-        probe.height,
-        probe.duration_secs,
-        cancel_rx,
-    )
-    .await?;
-    ensure_not_cancelled(cancel_rx)?;
+        let idet_res = idet::detect_interlacing_cancellable(
+            &tools.ffmpeg,
+            &working_input,
+            probe.width,
+            probe.height,
+            probe.duration_secs,
+            cancel_rx,
+        )
+        .await?;
+        ensure_not_cancelled(cancel_rx)?;
 
-    db.update_job_probe(
-        &job.id,
-        probe.width,
-        probe.height,
-        &probe.video_codec,
-        probe.bitrate,
-        probe.duration_secs,
-        probe.fps,
-        Some(idet_res.interlaced),
-    )?;
+        on_update(WorkerProgressUpdate {
+            step: QueueStatus::Analyzing,
+            progress_pct: 18.0,
+            stage_progress_pct: Some(10.0),
+            stage_detail: Some(match lang {
+                AppLanguage::De => "Ermittle optimale Qualitätseinstellungen...".to_string(),
+                AppLanguage::En => "Finding optimal quality settings...".to_string(),
+            }),
+            staging_location: Some(staging_loc),
+            determined_cq: None,
+            fps: None,
+            eta_secs: None,
+        });
 
-    on_update(WorkerProgressUpdate {
-        step: QueueStatus::Analyzing,
-        progress_pct: 18.0,
-        stage_progress_pct: Some(10.0),
-        stage_detail: Some(match lang {
-            AppLanguage::De => "Ermittle optimale Qualitätseinstellungen...".to_string(),
-            AppLanguage::En => "Finding optimal quality settings...".to_string(),
-        }),
-        staging_location: Some(staging_loc),
-        determined_cq: None,
-        fps: None,
-        eta_secs: None,
-    });
+        let sample_dir = lease.ab_av1_temp_dir();
+        std::fs::create_dir_all(&sample_dir)?;
 
-    let sample_dir = lease.ab_av1_temp_dir();
-    std::fs::create_dir_all(&sample_dir)?;
-
-    let on_analyze_progress = on_update.clone();
-    let settings_for_analyze = settings.clone();
-    let analyze_started = Instant::now();
-    let search = ab_av1::run_crf_search_cancellable_with_progress(
-        &tools.ab_av1,
-        &working_input,
-        &sample_dir,
-        resolved_encoder,
-        settings,
-        idet_res.interlaced,
-        Some(&effective_probe),
-        cancel_rx,
-        move |prog| {
-            let search_pct =
-                ab_av1::estimate_crf_search_progress_pct(prog.completed_samples, prog.sample_pct);
-            let stage_pct = (10.0 + search_pct * 0.90).clamp(10.0, 98.0);
-            let overall_pct = 18.0 + (stage_pct * 0.20);
-            let analyze_elapsed = analyze_started.elapsed().as_secs_f64();
-            let eta_secs = if search_pct >= 5.0 && analyze_elapsed >= 3.0 {
-                ab_av1::estimate_eta_secs(Some(search_pct), analyze_elapsed, None, None, 0.0)
-            } else {
-                None
-            };
-            on_analyze_progress(WorkerProgressUpdate {
-                step: QueueStatus::Analyzing,
-                progress_pct: overall_pct,
-                stage_progress_pct: Some(stage_pct),
-                stage_detail: Some(format_crf_search_detail(&prog, &settings_for_analyze)),
-                staging_location: Some(staging_loc),
-                determined_cq: prog.latest_sample.as_ref().map(|s| s.crf.round() as i32),
-                fps: prog.fps,
-                eta_secs,
-            });
-        },
-    )
-    .await?;
-
-    let best = match search {
-        CrfSearchOutcome::Found(found) => found,
-        CrfSearchOutcome::InsufficientSavings { attempts, .. } => {
-            lease.remove_staged_input(&working_input);
-            let _ = lease.cleanup();
-
-            let (predicted_savings_pct, determined_cq, quality_score, reason_message) =
-                match ab_av1::diagnose_failed_crf_search(&attempts, settings) {
-                    ab_av1::CrfSearchSkipDiagnosis::InsufficientSavings {
-                        predicted_savings_pct,
-                        ..
-                    } => (
-                        predicted_savings_pct,
-                        None,
-                        None,
-                        format_insufficient_savings_reason(settings, predicted_savings_pct),
-                    ),
-                    ab_av1::CrfSearchSkipDiagnosis::QualityTargetUnreachable {
-                        best_attempt,
-                        best_score,
-                    } => {
-                        let best_cq = best_attempt.crf.round() as i32;
-                        (
-                            None,
-                            Some(best_cq),
-                            Some(best_score),
-                            format_unreachable_quality_reason(settings, best_cq, best_score),
-                        )
-                    }
+        let on_analyze_progress = on_update.clone();
+        let settings_for_analyze = settings.clone();
+        let analyze_started = Instant::now();
+        let search = ab_av1::run_crf_search_cancellable_with_progress(
+            &tools.ab_av1,
+            &working_input,
+            &sample_dir,
+            resolved_encoder,
+            settings,
+            idet_res.interlaced,
+            Some(&effective_probe),
+            cancel_rx,
+            move |prog| {
+                let search_pct = ab_av1::estimate_crf_search_progress_pct(
+                    prog.completed_samples,
+                    prog.sample_pct,
+                );
+                let stage_pct = (10.0 + search_pct * 0.90).clamp(10.0, 98.0);
+                let overall_pct = 18.0 + (stage_pct * 0.20);
+                let analyze_elapsed = analyze_started.elapsed().as_secs_f64();
+                let eta_secs = if search_pct >= 5.0 && analyze_elapsed >= 3.0 {
+                    ab_av1::estimate_eta_secs(Some(search_pct), analyze_elapsed, None, None, 0.0)
+                } else {
+                    None
                 };
+                on_analyze_progress(WorkerProgressUpdate {
+                    step: QueueStatus::Analyzing,
+                    progress_pct: overall_pct,
+                    stage_progress_pct: Some(stage_pct),
+                    stage_detail: Some(format_crf_search_detail(&prog, &settings_for_analyze)),
+                    staging_location: Some(staging_loc),
+                    determined_cq: prog.latest_sample.as_ref().map(|s| s.crf.round() as i32),
+                    fps: prog.fps,
+                    eta_secs,
+                });
+            },
+        )
+        .await?;
 
-            let now = Utc::now().to_rfc3339();
-            db.add_skip_entry(&SkipListEntry {
-                source_path: job.source_path.clone(),
-                file_name: job.file_name.clone(),
-                file_size_bytes: probe.file_size_bytes as i64,
-                file_mtime: None,
-                reason: SkipReason::LowSavings,
-                predicted_savings_pct,
-                details: Some(reason_message.clone()),
-                created_at: now.clone(),
-            })?;
-            db.record_job_history(&JobHistoryEntry {
-                id: Uuid::new_v4().to_string(),
-                source_path: job.source_path.clone(),
-                output_path: None,
-                file_name: job.file_name.clone(),
-                old_size_bytes: probe.file_size_bytes as i64,
-                new_size_bytes: None,
-                savings_bytes: 0,
-                savings_pct: predicted_savings_pct,
-                determined_cq,
-                quality_metric: Some(settings.quality_metric.as_str().to_string()),
-                quality_score,
-                encoder_profile: Some(settings.encoder_profile.as_str().to_string()),
-                duration_secs: started.elapsed().as_secs_f64(),
-                status: HistoryStatus::Skipped,
-                error_log: Some(reason_message.clone()),
-                finished_at: now,
-            })?;
-            let _ = db.complete_and_remove_queue_job(&job.id)?;
+        match search {
+            CrfSearchOutcome::Found(found) => {
+                (found, idet_res, Some((lease, working_input, effective_probe)))
+            }
+            CrfSearchOutcome::InsufficientSavings { attempts, .. } => {
+                lease.remove_staged_input(&working_input);
+                let _ = lease.cleanup();
 
-            return Ok(JobProcessResult::SkippedLowSavings {
-                predicted_savings_pct,
-                reason: reason_message,
-            });
+                let (predicted_savings_pct, determined_cq, quality_score, reason_message) =
+                    match ab_av1::diagnose_failed_crf_search(&attempts, settings) {
+                        ab_av1::CrfSearchSkipDiagnosis::InsufficientSavings {
+                            predicted_savings_pct,
+                            ..
+                        } => (
+                            predicted_savings_pct,
+                            None,
+                            None,
+                            format_insufficient_savings_reason(settings, predicted_savings_pct),
+                        ),
+                        ab_av1::CrfSearchSkipDiagnosis::QualityTargetUnreachable {
+                            best_attempt,
+                            best_score,
+                        } => {
+                            let best_cq = best_attempt.crf.round() as i32;
+                            (
+                                None,
+                                Some(best_cq),
+                                Some(best_score),
+                                format_unreachable_quality_reason(settings, best_cq, best_score),
+                            )
+                        }
+                    };
+
+                let now = Utc::now().to_rfc3339();
+                db.add_skip_entry(&SkipListEntry {
+                    source_path: job.source_path.clone(),
+                    file_name: job.file_name.clone(),
+                    file_size_bytes: probe.file_size_bytes as i64,
+                    file_mtime: None,
+                    reason: SkipReason::LowSavings,
+                    predicted_savings_pct,
+                    details: Some(reason_message.clone()),
+                    created_at: now.clone(),
+                })?;
+                db.record_job_history(&JobHistoryEntry {
+                    id: Uuid::new_v4().to_string(),
+                    source_path: job.source_path.clone(),
+                    output_path: None,
+                    file_name: job.file_name.clone(),
+                    old_size_bytes: probe.file_size_bytes as i64,
+                    new_size_bytes: None,
+                    savings_bytes: 0,
+                    savings_pct: predicted_savings_pct,
+                    determined_cq,
+                    quality_metric: Some(settings.quality_metric.as_str().to_string()),
+                    quality_score,
+                    encoder_profile: Some(settings.encoder_profile.as_str().to_string()),
+                    duration_secs: started.elapsed().as_secs_f64(),
+                    status: HistoryStatus::Skipped,
+                    error_log: Some(reason_message.clone()),
+                    finished_at: now,
+                })?;
+                let _ = db.complete_and_remove_queue_job(&job.id)?;
+
+                return Ok(JobProcessResult::SkippedLowSavings {
+                    predicted_savings_pct,
+                    reason: reason_message,
+                });
+            }
         }
     };
 
     let cq_rounded = best.best.crf.round() as i32;
     let quality_score = best.best.vmaf.or(best.best.xpsnr);
-    db.update_job_analysis(
-        &job.id,
-        cq_rounded,
-        quality_score,
-        Some(best.predicted_savings_pct),
-    )?;
 
-    // 3. Finales Encoding (38% -> 86%)
+    // 2. Finales Encoding (erst JETZT, nachdem das Video die Qualitätsprüfung bestanden hat!)
+    //    Bevorzugt direkt aus dem dynamischen Rust-RAM-Quellpuffer (0 SSD-Writes für die Quelle).
     let codec_label = resolved_encoder.codec.display_label();
     let bit_label = if resolved_encoder.codec.supports_10bit() {
         "10-Bit"
@@ -623,75 +1007,370 @@ where
     let encode_detail = format!("{codec_label} {bit_label} ({backend_label} · CQ {cq_rounded})");
     let initial_eta = (best.best.predicted_encode_seconds > 0.5)
         .then(|| best.best.predicted_encode_seconds.round() as i64);
-    db.update_job_status(&job.id, QueueStatus::Encoding, 38.0, None, None)?;
-    on_update(WorkerProgressUpdate {
-        step: QueueStatus::Encoding,
-        progress_pct: 38.0,
-        stage_progress_pct: Some(0.0),
-        stage_detail: Some(encode_detail.clone()),
-        staging_location: Some(staging_loc),
-        determined_cq: Some(cq_rounded),
-        fps: None,
-        eta_secs: initial_eta,
-    });
 
     let stem = source_path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("output");
-    let staged_output =
-        lease.staged_output_path(stem, resolved_encoder.codec, settings.output_format);
 
-    let encode_started = Instant::now();
-    let video_fps = probe.fps;
-    let total_duration = probe.duration_secs;
-    let on_encode_progress = on_update.clone();
-    ab_av1::run_encode_cancellable(
-        &tools.ab_av1,
-        &working_input,
-        &staged_output,
-        best.best.crf,
-        probe.duration_secs,
-        resolved_encoder,
-        settings,
-        idet_res.interlaced,
-        Some(&effective_probe),
-        cancel_rx,
-        move |prog| {
-            let stage_pct = prog.progress_pct.map(|p| p.clamp(0.0, 100.0));
-            let mapped_pct = stage_pct.map(|p| 38.0 + (p * 0.48)).unwrap_or(42.0);
-            let eta_secs = prog
-                .eta_secs
-                .or_else(|| {
-                    ab_av1::estimate_eta_secs(
-                        stage_pct,
-                        encode_started.elapsed().as_secs_f64(),
-                        prog.fps,
-                        video_fps,
-                        total_duration,
+    let (lease, staged_output, staging_loc) = if let Some((lease, working_input, effective_probe)) =
+        pre_staged_disk.take()
+    {
+        let staging_loc = lease.location();
+        on_update(WorkerProgressUpdate {
+            step: QueueStatus::Encoding,
+            progress_pct: 38.0,
+            stage_progress_pct: Some(0.0),
+            stage_detail: Some(encode_detail.clone()),
+            staging_location: Some(staging_loc),
+            determined_cq: Some(cq_rounded),
+            fps: None,
+            eta_secs: initial_eta,
+        });
+
+        let staged_output =
+            lease.staged_output_path(stem, resolved_encoder.codec, settings.output_format);
+        let encode_started = Instant::now();
+        let video_fps = probe.fps;
+        let total_duration = probe.duration_secs;
+        let on_encode_progress = on_update.clone();
+
+        ab_av1::run_encode_cancellable(
+            &tools.ab_av1,
+            &working_input,
+            &staged_output,
+            best.best.crf,
+            probe.duration_secs,
+            resolved_encoder,
+            settings,
+            idet_res.interlaced,
+            Some(&effective_probe),
+            cancel_rx,
+            move |prog| {
+                let stage_pct = prog.progress_pct.map(|p| p.clamp(0.0, 100.0));
+                let mapped_pct = stage_pct.map(|p| 38.0 + (p * 0.48)).unwrap_or(42.0);
+                let eta_secs = prog
+                    .eta_secs
+                    .or_else(|| {
+                        ab_av1::estimate_eta_secs(
+                            stage_pct,
+                            encode_started.elapsed().as_secs_f64(),
+                            prog.fps,
+                            video_fps,
+                            total_duration,
+                        )
+                    })
+                    .or(initial_eta);
+                on_encode_progress(WorkerProgressUpdate {
+                    step: QueueStatus::Encoding,
+                    progress_pct: mapped_pct,
+                    stage_progress_pct: stage_pct,
+                    stage_detail: Some(encode_detail.clone()),
+                    staging_location: Some(staging_loc),
+                    determined_cq: Some(cq_rounded),
+                    fps: prog.fps,
+                    eta_secs,
+                });
+            },
+        )
+        .await?;
+
+        lease.remove_staged_input(&working_input);
+        (lease, staged_output, staging_loc)
+    } else {
+        // RAM-Voranalyse hat bestanden -> prüfen, ob auch die Quelldatei in den freien System-RAM passt!
+        let free_ram_now = ram_crf::query_available_ram_bytes();
+        let estimated_out = best
+            .best
+            .predicted_encode_size
+            .max((probe.file_size_bytes as f64 * 0.65) as u64);
+
+        if ram_encode::can_buffer_source_in_ram(source_path, &probe, settings, free_ram_now) {
+            // Nur Platz für die fertige, geschrumpfte Ausgabedatei reservieren (Quelle bleibt im RAM!)
+            let lease = staging.allocate_job_dir(&job.id, 0, estimated_out, settings)?;
+            let staged_output =
+                lease.staged_output_path(stem, resolved_encoder.codec, settings.output_format);
+
+            on_update(WorkerProgressUpdate {
+                step: QueueStatus::Staging,
+                progress_pct: 30.0,
+                stage_progress_pct: Some(0.0),
+                stage_detail: Some(match lang {
+                    AppLanguage::De => "Lade Quelle in den Arbeitsspeicher (RAM)...".to_string(),
+                    AppLanguage::En => "Loading source into system memory (RAM)...".to_string(),
+                }),
+                staging_location: Some(StagingLocation::Ram),
+                determined_cq: Some(cq_rounded),
+                fps: None,
+                eta_secs: None,
+            });
+
+            let ram_load_started = Instant::now();
+            let on_ram_load = on_update.clone();
+            match ram_encode::load_source_to_ram_with_progress(
+                &tools.ffmpeg,
+                source_path,
+                &probe,
+                settings,
+                nas_lock,
+                cancel_rx,
+                move |copied, total| {
+                    let stage_pct = if total > 0 {
+                        ((copied as f64 / total as f64) * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        0.0
+                    };
+                    let eta_secs = estimate_transfer_eta_secs(
+                        copied,
+                        total,
+                        ram_load_started.elapsed().as_secs_f64(),
+                    );
+                    on_ram_load(WorkerProgressUpdate {
+                        step: QueueStatus::Staging,
+                        progress_pct: 30.0 + stage_pct * 0.08,
+                        stage_progress_pct: Some(stage_pct),
+                        stage_detail: Some(format_copy_detail(copied, total, lang)),
+                        staging_location: Some(StagingLocation::Ram),
+                        determined_cq: Some(cq_rounded),
+                        fps: None,
+                        eta_secs,
+                    });
+                },
+            )
+            .await
+            {
+                Ok((ram_source, is_mkv, effective_probe)) => {
+                    ensure_not_cancelled(cancel_rx)?;
+                    on_update(WorkerProgressUpdate {
+                        step: QueueStatus::Encoding,
+                        progress_pct: 38.0,
+                        stage_progress_pct: Some(0.0),
+                        stage_detail: Some(encode_detail.clone()),
+                        staging_location: Some(StagingLocation::Ram),
+                        determined_cq: Some(cq_rounded),
+                        fps: None,
+                        eta_secs: initial_eta,
+                    });
+
+                    let encode_started = Instant::now();
+                    let video_fps = probe.fps;
+                    let total_duration = probe.duration_secs;
+                    let on_encode_progress = on_update.clone();
+
+                    ram_encode::run_encode_from_ram_cancellable(
+                        &tools.ffmpeg,
+                        ram_source,
+                        is_mkv,
+                        &staged_output,
+                        best.best.crf,
+                        resolved_encoder,
+                        settings,
+                        idet_res.interlaced,
+                        &effective_probe,
+                        cancel_rx,
+                        move |prog| {
+                            let stage_pct = prog.progress_pct.map(|p| p.clamp(0.0, 100.0));
+                            let mapped_pct = stage_pct.map(|p| 38.0 + (p * 0.48)).unwrap_or(42.0);
+                            let eta_secs = prog
+                                .eta_secs
+                                .or_else(|| {
+                                    ab_av1::estimate_eta_secs(
+                                        stage_pct,
+                                        encode_started.elapsed().as_secs_f64(),
+                                        prog.fps,
+                                        video_fps,
+                                        total_duration,
+                                    )
+                                })
+                                .or(initial_eta);
+                            on_encode_progress(WorkerProgressUpdate {
+                                step: QueueStatus::Encoding,
+                                progress_pct: mapped_pct,
+                                stage_progress_pct: stage_pct,
+                                stage_detail: Some(encode_detail.clone()),
+                                staging_location: Some(StagingLocation::Ram),
+                                determined_cq: Some(cq_rounded),
+                                fps: prog.fps,
+                                eta_secs,
+                            });
+                        },
                     )
-                })
-                .or(initial_eta);
-            on_encode_progress(WorkerProgressUpdate {
+                    .await?;
+
+                    (lease, staged_output, StagingLocation::Ram)
+                }
+                Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                Err(err) => {
+                    tracing::warn!(
+                        "RAM-Quellpuffer für '{}' fehlgeschlagen, weiche auf SSD-Staging aus: {}",
+                        job.file_name,
+                        err
+                    );
+                    let _ = lease.cleanup();
+                    let disk_lease = staging.allocate_job_dir(
+                        &job.id,
+                        probe.file_size_bytes,
+                        estimated_out,
+                        settings,
+                    )?;
+                    let staging_loc = disk_lease.location();
+                    let (working_input, effective_probe) =
+                        stage_source_to_disk_single_pass(
+                            &tools.ffmpeg,
+                            source_path,
+                            &job.file_name,
+                            &disk_lease,
+                            &probe,
+                            settings,
+                            nas_lock,
+                            cancel_rx,
+                            on_update.clone(),
+                            Some(cq_rounded),
+                        )
+                        .await?;
+                    let staged_output = disk_lease.staged_output_path(
+                        stem,
+                        resolved_encoder.codec,
+                        settings.output_format,
+                    );
+                    let encode_started = Instant::now();
+                    let video_fps = probe.fps;
+                    let total_duration = probe.duration_secs;
+                    let on_encode_progress = on_update.clone();
+
+                    ab_av1::run_encode_cancellable(
+                        &tools.ab_av1,
+                        &working_input,
+                        &staged_output,
+                        best.best.crf,
+                        probe.duration_secs,
+                        resolved_encoder,
+                        settings,
+                        idet_res.interlaced,
+                        Some(&effective_probe),
+                        cancel_rx,
+                        move |prog| {
+                            let stage_pct = prog.progress_pct.map(|p| p.clamp(0.0, 100.0));
+                            let mapped_pct = stage_pct.map(|p| 38.0 + (p * 0.48)).unwrap_or(42.0);
+                            let eta_secs = prog
+                                .eta_secs
+                                .or_else(|| {
+                                    ab_av1::estimate_eta_secs(
+                                        stage_pct,
+                                        encode_started.elapsed().as_secs_f64(),
+                                        prog.fps,
+                                        video_fps,
+                                        total_duration,
+                                    )
+                                })
+                                .or(initial_eta);
+                            on_encode_progress(WorkerProgressUpdate {
+                                step: QueueStatus::Encoding,
+                                progress_pct: mapped_pct,
+                                stage_progress_pct: stage_pct,
+                                stage_detail: Some(encode_detail.clone()),
+                                staging_location: Some(staging_loc),
+                                determined_cq: Some(cq_rounded),
+                                fps: prog.fps,
+                                eta_secs,
+                            });
+                        },
+                    )
+                    .await?;
+                    disk_lease.remove_staged_input(&working_input);
+                    (disk_lease, staged_output, staging_loc)
+                }
+            }
+        } else {
+            // Übergroße Datei oder MP4 mit Untertiteln -> SSD-Staging mit Single-Pass-Remux
+            let disk_lease = staging.allocate_job_dir(
+                &job.id,
+                probe.file_size_bytes,
+                estimated_out,
+                settings,
+            )?;
+            let staging_loc = disk_lease.location();
+            let (working_input, effective_probe) = stage_source_to_disk_single_pass(
+                &tools.ffmpeg,
+                source_path,
+                &job.file_name,
+                &disk_lease,
+                &probe,
+                settings,
+                nas_lock,
+                cancel_rx,
+                on_update.clone(),
+                Some(cq_rounded),
+            )
+            .await?;
+
+            on_update(WorkerProgressUpdate {
                 step: QueueStatus::Encoding,
-                progress_pct: mapped_pct,
-                stage_progress_pct: stage_pct,
+                progress_pct: 38.0,
+                stage_progress_pct: Some(0.0),
                 stage_detail: Some(encode_detail.clone()),
                 staging_location: Some(staging_loc),
                 determined_cq: Some(cq_rounded),
-                fps: prog.fps,
-                eta_secs,
+                fps: None,
+                eta_secs: initial_eta,
             });
-        },
-    )
-    .await?;
 
-    // Lokale Quellkopie sofort nach abgeschlossenem Encode entfernen
-    lease.remove_staged_input(&working_input);
+            let staged_output = disk_lease.staged_output_path(
+                stem,
+                resolved_encoder.codec,
+                settings.output_format,
+            );
+            let encode_started = Instant::now();
+            let video_fps = probe.fps;
+            let total_duration = probe.duration_secs;
+            let on_encode_progress = on_update.clone();
+
+            ab_av1::run_encode_cancellable(
+                &tools.ab_av1,
+                &working_input,
+                &staged_output,
+                best.best.crf,
+                probe.duration_secs,
+                resolved_encoder,
+                settings,
+                idet_res.interlaced,
+                Some(&effective_probe),
+                cancel_rx,
+                move |prog| {
+                    let stage_pct = prog.progress_pct.map(|p| p.clamp(0.0, 100.0));
+                    let mapped_pct = stage_pct.map(|p| 38.0 + (p * 0.48)).unwrap_or(42.0);
+                    let eta_secs = prog
+                        .eta_secs
+                        .or_else(|| {
+                            ab_av1::estimate_eta_secs(
+                                stage_pct,
+                                encode_started.elapsed().as_secs_f64(),
+                                prog.fps,
+                                video_fps,
+                                total_duration,
+                            )
+                        })
+                        .or(initial_eta);
+                    on_encode_progress(WorkerProgressUpdate {
+                        step: QueueStatus::Encoding,
+                        progress_pct: mapped_pct,
+                        stage_progress_pct: stage_pct,
+                        stage_detail: Some(encode_detail.clone()),
+                        staging_location: Some(staging_loc),
+                        determined_cq: Some(cq_rounded),
+                        fps: prog.fps,
+                        eta_secs,
+                    });
+                },
+            )
+            .await?;
+            disk_lease.remove_staged_input(&working_input);
+            (disk_lease, staged_output, staging_loc)
+        }
+    };
     ensure_not_cancelled(cancel_rx)?;
 
     // 4. Verifizierung (Laufzeit & Größenschutz, 86% -> 91%)
-    db.update_job_status(&job.id, QueueStatus::Verifying, 86.0, None, None)?;
     on_update(WorkerProgressUpdate {
         step: QueueStatus::Verifying,
         progress_pct: 86.0,
@@ -766,7 +1445,6 @@ where
     ensure_not_cancelled(cancel_rx)?;
 
     // 5. NAS-Kopie & Dry-Run / Safe-Replace (91% -> 100%)
-    db.update_job_status(&job.id, QueueStatus::CopyingBack, 91.0, None, None)?;
     on_update(WorkerProgressUpdate {
         step: QueueStatus::CopyingBack,
         progress_pct: 91.0,
