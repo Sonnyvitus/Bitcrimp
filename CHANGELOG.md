@@ -1,35 +1,43 @@
 # Changelog
 
-Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
+Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
 ## [1.5.0] – 2026-12-15
 
-### Hinzugefügt
-- **Dauerhafte, intelligente Ordner-Überwachung (`src/db/schema.sql`, `src/db/mod.rs`, `src/media/scanner.rs`, `src/service.rs`, `src/ui/queue.rs`, `src/ui/mod.rs`):** Lokale Ordner und NAS-/SMB-Pfade lassen sich jetzt dauerhaft als überwachte Ordner direkt in einer kompakten, einklappbaren Karte oben in der Warteschlange eintragen. Bitcrimp prüft sie automatisch im wählbaren Intervall (5 / 15 / 30 / 60 Min.), optional beim Programmstart sowie jederzeit per „Jetzt prüfen“.
-- **Intelligente Erkennung bereits verarbeiteter & noch wachsender Videos (`src/db/mod.rs`, `src/media/scanner.rs`):** Der Scanner gleicht neue Funde jetzt zusätzlich gegen den Verlauf (`job_history`, inkl. Originaldateien im Testmodus sowie erzeugter Ausgabedateien) ab und überspringt bei der Überwachung frisch geänderte Dateien (< 30 s Ruhezeit), damit laufende Downloads oder Kopiervorgänge nicht zu früh angefasst werden. Ändert sich die Dateigröße eines Videos, wird es automatisch wieder als neu erkannt.
-- **Optionaler Auto-Start für überwachte Ordner (`src/models/mod.rs`, `src/service.rs`, `src/ui/queue.rs`):** Neue Videos werden ab Werk sicher nur in die Warteschlange eingereiht; über den Schalter „Automatisch starten“ kann die Verarbeitung bei Funden auch vollautomatisch loslaufen.
+> Dauerhafte, intelligente Ordner-Überwachung direkt in der Warteschlange – findet neue, noch unverarbeitete Videos automatisch und schont NAS sowie laufende Downloads.
+
+### ✨ Neu
+- **Überwachte Ordner in der Warteschlange:** Lokale Ordner und NAS-/SMB-Freigaben dauerhaft über eine kompakte, einklappbare Karte eintragen, einzeln aktivieren/pausieren, im Explorer öffnen oder jederzeit manuell prüfen.
+- **Flexibler Zeitplan:** Automatische Prüfung im wählbaren Intervall (**5 / 15 / 30 / 60 Min.**) sowie optional direkt beim Programmstart.
+- **Intelligente Erkennung:** Bereits verarbeitete Videos (inkl. Testmodus-Originale und erzeugter Ausgabedateien), Merklisten-Einträge und Einträge in der Warteschlange werden automatisch übersprungen. Ändert sich die Dateigröße, wird die Datei wieder als neu erkannt.
+- **Download- & Kopierschutz:** Frisch geänderte Dateien (< 30 Sekunden Ruhezeit) werden automatisch zurückgestellt, bis sie vollständig geschrieben sind.
+- **Optionaler Auto-Start:** Neue Funde landen standardmäßig sicher in der Warteschlange – mit dem Schalter **„Automatisch starten“** läuft die Verarbeitung auf Wunsch direkt los.
 
 ## [1.4.0] – 2026-12-13
 
-### Hinzugefügt
-- **SSD-schonende „Sample-First“-Qualitätsmessung direkt im Rust-RAM (`src/media/ram_crf.rs`, `src/media/mod.rs`):** Bevor ein großes Video komplett geladen wird, zieht Bitcrimp unter dem `NasIoLock` zuerst nur 3–5 kurze Ausschnitte (8–10 s) direkt in den System-RAM (`Vec<u8>`), führt `idet` (Halbbild-Erkennung) direkt im RAM aus und ermittelt die optimale CQ-Stufe per VMAF/XPSNR vollständig über `ffmpeg`-Pipes und Windows Named Pipes (`0 Bytes` SSD-Schreiblast für alle verworfenen Test-Encodes). Wird ein Video wegen zu geringer Ersparnis übersprungen, wird die große Quelldatei gar nicht erst heruntergeladen oder auf die SSD geschrieben.
-- **Dynamischer RAM-Quellpuffer beim finalen Encode (`src/media/ram_encode.rs`, `src/media/mod.rs`):** Nach bestandener Qualitätsmessung puffert Bitcrimp die Quelldatei (inkl. verlustfreier Container-Bereinigung/Sprachfilterung im selben Durchgang) automatisch direkt im freien System-RAM, solange mindestens 8 GiB Sicherheitsreserve frei bleiben, und streamt sie per `pipe:0` an `ffmpeg` – die SSD sieht dann nur noch die fertige, geschrumpfte Ausgabedatei. Übergroße Dateien weichen automatisch auf den SSD-Arbeitsordner aus.
-- **Single-Pass-Container-Remux im SSD-Fallback (`src/media/preprocess.rs`):** Muss eine Datei auf der SSD vorgeladen *und* bereinigt werden (Cover-Bild, Sprachfilter, `.avi`/`.wmv`), packt `ffmpeg` sie jetzt direkt von der Quelle in einem Durchgang um statt erst `src_...` und danach `clean_...` doppelt zu schreiben.
+> SSD-schonender RAM-Workflow ohne manuelle RAM-Disk: Qualitätsmessungen und Quellpuffer laufen direkt im freien System-RAM.
 
-### Geändert
-- **Einstellungen & Dashboard vereinfacht – keine manuelle RAM-Disk mehr nötig (`src/ui/settings.rs`, `src/ui/dashboard.rs`, `src/ui/mod.rs`, `src/ui/pipeline.rs`):** Da Bitcrimp freien System-RAM nun vollautomatisch für Qualitätsmessungen und Quellpuffer nutzt, wurden die manuellen RAM-Disk-Felder aus den Einstellungen und die RAM-Disk-Kachel aus dem Dashboard entfernt (bestehende Datenbanken bleiben per `#[serde(default)]` voll kompatibel).
-- **SQLite- & `ab-av1`-Schreiblast deutlich reduziert (`src/db/mod.rs`, `src/media/ab_av1.rs`, `src/media/mod.rs`):** SQLite nutzt jetzt `PRAGMA temp_store = MEMORY`, 64 MiB Page-Cache (`cache_size = -65536`), 256 MiB `mmap_size` sowie einen RAM-Cache für `AppSettings`; Live-Phasenwechsel eines laufenden Jobs werden nur noch im Arbeitsspeicher statt bei jedem Schritt in die WAL-Datei geschrieben. Im `ab-av1`-Fallback ist zudem `--cache false` aktiv, damit keine unnötigen Cache-Dateien mehr unter `%LOCALAPPDATA%` landen.
+### ✨ Neu
+- **Sample-First-Qualitätsmessung im RAM:** Vorab werden nur 3–5 kurze Ausschnitte (8–10 s) direkt im Arbeitsspeicher analysiert (`idet` + VMAF/XPSNR über Pipes) – **0 Bytes SSD-Schreiblast** für verworfene Tests und übersprungene Videos.
+- **Dynamischer RAM-Quellpuffer:** Bei genügend freiem Arbeitsspeicher (≥ 8 GiB Reserve) wird die Quelldatei direkt im RAM gepuffert und kodiert; nur die fertige Ausgabedatei landet auf der SSD.
+- **Single-Pass-Remux im SSD-Fallback:** Container-Bereinigung und Sprachfilter schreiben im SSD-Fallback jetzt in einem Durchgang statt doppelt.
+
+### 🔧 Verbessert
+- **Einfachere Einstellungen & Dashboard:** Manuelle RAM-Disk-Einstellungen wurden entfernt, da System-RAM nun vollautomatisch genutzt wird (bestehende Datenbanken bleiben voll kompatibel).
+- **Geringere Datenbank- & Cache-Schreiblast:** SQLite nutzt Memory-Temp-Store, 64 MiB Page-Cache und einen RAM-Cache für Einstellungen; `ab-av1` schreibt keine unnötigen Cache-Dateien mehr.
 
 ## [1.3.0] – 2026-12-12
 
-### Hinzugefügt
-- **Automatischer System-RAM-Schutz im Scheduler (`src/scheduler/hardware.rs`, `src/scheduler/policy.rs`, `src/scheduler/engine.rs`):** Der Scheduler prüft neben freiem GPU-VRAM jetzt auch den freien System-RAM inklusive 2 GiB Sicherheitsreserve (`RAM_SAFETY_HEADROOM_BYTES`), bevor zusätzliche parallele Worker gestartet werden (der erste Worker darf für garantierten Fortschritt immer starten).
+> Automatischer System-RAM-Schutz für parallele Worker und einfachere Standard-Einrichtung ohne zwingende RAM-Disk.
 
-### Geändert
-- **SSD-Arbeitsordner mit Windows-RAM-Cache als Standard (`src/models/mod.rs`, `src/ui/settings.rs`, `src/ui/dashboard.rs`, `src/ui/pipeline.rs`):** `ramdisk_path` ist ab Werk leer, sodass Bitcrimp laufende Jobs standardmäßig direkt im schnellen SSD-Arbeitsordner (`C:\Temp_Encode`) ablegt und Windows freien Arbeitsspeicher automatisch als Dateisystem-Cache nutzt – ohne zwingende RAM-Disk-Einrichtung.
-- **Optionale RAM-Disk in den Expertenbereich verschoben (`src/ui/settings.rs`, `src/ui/dashboard.rs`):** Die optionale RAM-Disk-Konfiguration samt Reserve-Puffer sitzt jetzt sauber im eingeklappten Bereich „Für Fortgeschrittene“; im Dashboard wird die RAM-Disk-Anzeige nur noch eingeblendet, wenn tatsächlich eine erreichbare RAM-Disk aktiv ist.
+### ✨ Neu
+- **System-RAM-Schutz im Scheduler:** Neben freiem GPU-VRAM wird jetzt auch der freie Arbeitsspeicher (inkl. 2 GiB Reserve) geprüft, bevor zusätzliche parallele Worker starten.
+
+### 🔧 Verbessert
+- **SSD-Arbeitsordner als Standard:** Laufende Jobs nutzen ab Werk direkt `C:\Temp_Encode` inklusive Windows-RAM-Cache.
+- **Optionale RAM-Disk aufgeräumt:** Die RAM-Disk-Einstellungen sitzen nun im eingeklappten Expertenbereich und erscheinen nur noch im Dashboard, wenn aktiv.
 
 ## [1.2.4] – 2026-12-12
 
