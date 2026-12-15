@@ -96,3 +96,17 @@ CREATE INDEX IF NOT EXISTS idx_job_history_source_status
 
 CREATE INDEX IF NOT EXISTS idx_skip_list_reason
     ON skip_list(reason);
+
+CREATE TABLE IF NOT EXISTS watched_folders (
+    id TEXT PRIMARY KEY,
+    path TEXT NOT NULL UNIQUE,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_scanned_at TEXT,
+    last_new_count INTEGER NOT NULL DEFAULT 0,
+    last_total_files INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_watched_folders_enabled
+    ON watched_folders(enabled, created_at ASC);

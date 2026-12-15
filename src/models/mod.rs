@@ -278,6 +278,16 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     /// UI-Farbschema.
     pub theme: ThemePreference,
+    /// Automatische Ordner-Überwachung aktivieren.
+    pub watch_enabled: bool,
+    /// Prüfintervall für überwachte Ordner in Minuten (z. B. 5, 15, 30, 60).
+    pub watch_interval_mins: u32,
+    /// Überwachte Ordner direkt beim Programmstart einmal prüfen.
+    pub watch_scan_on_startup: bool,
+    /// Scheduler automatisch starten, sobald die Überwachung neue Videos einreiht.
+    pub watch_auto_start: bool,
+    /// Mindestalter einer Datei in Sekunden (Schutz vor halb kopierten/laufenden Downloads).
+    pub watch_stability_secs: u64,
 }
 
 impl Default for AppSettings {
@@ -313,6 +323,11 @@ impl Default for AppSettings {
             max_workers_hd: 4,
             auto_check_updates: true,
             theme: ThemePreference::System,
+            watch_enabled: true,
+            watch_interval_mins: 15,
+            watch_scan_on_startup: true,
+            watch_auto_start: false,
+            watch_stability_secs: 30,
         }
     }
 }
@@ -524,6 +539,33 @@ pub struct SkipListEntry {
     pub predicted_savings_pct: Option<f64>,
     pub details: Option<String>,
     pub created_at: String,
+}
+
+/// Dauerhaft eingetragener Ordner für die intelligente Überwachung.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchedFolder {
+    pub id: String,
+    pub path: String,
+    pub enabled: bool,
+    pub last_scanned_at: Option<String>,
+    pub last_new_count: i64,
+    pub last_total_files: i64,
+    pub last_error: Option<String>,
+    pub created_at: String,
+}
+
+/// Zusammenfassung eines Überwachungs-Durchlaufs über einen oder mehrere Ordner.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatchCycleReport {
+    pub folders_checked: usize,
+    pub folders_failed: usize,
+    pub total_enqueued: usize,
+    pub total_skipped_processed: usize,
+    pub total_skipped_unstable: usize,
+    pub auto_started: bool,
+    pub errors: Vec<String>,
 }
 
 /// Aggregierte Kennzahlen für das Dashboard.

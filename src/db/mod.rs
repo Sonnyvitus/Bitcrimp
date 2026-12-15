@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::error::AppError;
 use crate::models::{
     AppSettings, DashboardSummary, HistoryStatus, JobHistoryEntry, QueueJob, QueueStatus,
-    SkipListEntry, SkipReason, StagingLocation,
+    SkipListEntry, SkipReason, StagingLocation, WatchedFolder,
 };
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
@@ -51,6 +51,46 @@ pub(crate) fn normalize_path_key(path: &str) -> String {
     }
 
     collapsed.to_lowercase()
+}
+
+/// Index bereits verarbeiteter Dateien aus `job_history` für blitzschnellen O(1)-Scan-Abgleich.
+/// Verhindert, dass bereits transkodierte Originale (z. B. im Testmodus), erzeugte Ausgabedateien
+/// oder unveränderte fehlgeschlagene Dateien von der Ordner-Überwachung endlos neu eingereiht werden.
+#[derive(Debug, Default)]
+pub struct ProcessedHistoryIndex {
+    /// Normalisierter `source_path` -> bekannte `old_size_bytes` aus `job_history`.
+    pub source_sizes: HashMap<String, HashSet<i64>>,
+    /// Normalisierter `output_path` -> bekannte `new_size_bytes` (`None` = Größe unbekannt).
+    pub output_sizes: HashMap<String, Option<i64>>,
+}
+
+impl ProcessedHistoryIndex {
+    /// Prüft, ob die Datei unter `path` mit `file_size` bereits verarbeitet wurde.
+    /// Ändert sich die Dateigröße (z. B. neu heruntergeladene Version), gibt die Prüfung `false` zurück.
+    pub fn is_already_processed(&self, path: &str, file_size: i64) -> bool {
+        let key = normalize_path_key(path);
+        if let Some(sizes) = self.source_sizes.get(&key)
+            && sizes.contains(&file_size)
+        {
+            return true;
+        }
+        if let Some(expected_out_size) = self.output_sizes.get(&key) {
+            return match expected_out_size {
+                Some(sz) => *sz == file_size,
+                None => true,
+            };
+        }
+        false
+    }
+}
+
+/// Bereinigt einen Ordnerpfad für die Speicherung (trimmt Leerzeichen und unnötige abschließende Slashes).
+fn clean_folder_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.len() <= 3 && trimmed.ends_with(":\\") {
+        return trimmed.to_string();
+    }
+    trimmed.trim_end_matches(['\\', '/']).to_string()
 }
 
 /// Thread-sichere SQLite-Verwaltung für Warteschlange, Verlauf, Merkliste und Einstellungen.
@@ -763,7 +803,7 @@ impl Database {
         Ok(count)
     }
 
-    /// Lädt die gesamte Merkliste in einer SQL-Abfrage für schnellen O(1)-Scan-Abgleich.
+    /// Lädt die gesamte Merkliste in einer SQL-Abfrage für schnellen O(1)-Scan-Abgleich (normalisierte Pfad-Keys).
     pub fn load_skip_list_index(&self) -> Result<HashMap<String, (i64, Option<i64>)>, AppError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare("SELECT source_path, file_size_bytes, file_mtime FROM skip_list")?;
@@ -776,9 +816,47 @@ impl Database {
         let mut map = HashMap::new();
         for row in rows {
             let (path, meta) = row?;
-            map.insert(path, meta);
+            map.insert(normalize_path_key(&path), meta);
         }
         Ok(map)
+    }
+
+    /// Lädt bereits verarbeitete Quell- und Ausgabedateien aus `job_history` für den intelligenten Scan-Abgleich.
+    pub fn load_processed_history_index(&self) -> Result<ProcessedHistoryIndex, AppError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT source_path, output_path, old_size_bytes, new_size_bytes, status
+             FROM job_history
+             WHERE status IN ('replaced', 'dryRunSaved', 'failed')",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+
+        let mut index = ProcessedHistoryIndex::default();
+        for row in rows {
+            let (source_path, output_path, old_size, new_size, status) = row?;
+            index
+                .source_sizes
+                .entry(normalize_path_key(&source_path))
+                .or_default()
+                .insert(old_size);
+            if matches!(status.as_str(), "replaced" | "dryRunSaved")
+                && let Some(out) = output_path
+                && !out.trim().is_empty()
+            {
+                index
+                    .output_sizes
+                    .insert(normalize_path_key(&out), new_size);
+            }
+        }
+        Ok(index)
     }
 
     /// Prüft, ob eine Datei unverändert (gleiche Größe & Änderungszeit) auf der Merkliste steht.
@@ -1629,6 +1707,123 @@ impl Database {
         )?;
         Ok(())
     }
+
+    /// Listet alle dauerhaft eingetragenen überwachten Ordner (älteste zuerst).
+    pub fn list_watched_folders(&self) -> Result<Vec<WatchedFolder>, AppError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, path, enabled, last_scanned_at, last_new_count,
+                    last_total_files, last_error, created_at
+             FROM watched_folders
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(WatchedFolder {
+                id: row.get(0)?,
+                path: row.get(1)?,
+                enabled: row.get::<_, i64>(2)? != 0,
+                last_scanned_at: row.get(3)?,
+                last_new_count: row.get(4)?,
+                last_total_files: row.get(5)?,
+                last_error: row.get(6)?,
+                created_at: row.get(7)?,
+            })
+        })?;
+
+        let mut folders = Vec::new();
+        for row in rows {
+            folders.push(row?);
+        }
+        Ok(folders)
+    }
+
+    /// Fügt einen überwachten Ordner hinzu (dedupliziert anhand des normalisierten Pfads).
+    pub fn add_watched_folder(&self, raw_path: &str) -> Result<WatchedFolder, AppError> {
+        let cleaned = clean_folder_path(raw_path);
+        if cleaned.is_empty() {
+            return Err(AppError::InvalidConfig(
+                "Bitte einen gültigen Ordnerpfad angeben".to_string(),
+            ));
+        }
+
+        let target_key = normalize_path_key(&cleaned);
+        let existing = self.list_watched_folders()?;
+        if let Some(found) = existing
+            .into_iter()
+            .find(|f| normalize_path_key(&f.path) == target_key)
+        {
+            return Ok(found);
+        }
+
+        let folder = WatchedFolder {
+            id: Uuid::new_v4().to_string(),
+            path: cleaned,
+            enabled: true,
+            last_scanned_at: None,
+            last_new_count: 0,
+            last_total_files: 0,
+            last_error: None,
+            created_at: Utc::now().to_rfc3339(),
+        };
+
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO watched_folders (
+                id, path, enabled, last_scanned_at, last_new_count,
+                last_total_files, last_error, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                folder.id,
+                folder.path,
+                i64::from(folder.enabled),
+                folder.last_scanned_at,
+                folder.last_new_count,
+                folder.last_total_files,
+                folder.last_error,
+                folder.created_at,
+            ],
+        )?;
+        Ok(folder)
+    }
+
+    /// Entfernt einen überwachten Ordner anhand seiner ID.
+    pub fn remove_watched_folder(&self, id: &str) -> Result<bool, AppError> {
+        let conn = self.lock()?;
+        let affected = conn.execute("DELETE FROM watched_folders WHERE id = ?1", params![id])?;
+        Ok(affected > 0)
+    }
+
+    /// Aktiviert oder pausiert die Überwachung für einen einzelnen Ordner.
+    pub fn set_watched_folder_enabled(&self, id: &str, enabled: bool) -> Result<bool, AppError> {
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "UPDATE watched_folders SET enabled = ?1 WHERE id = ?2",
+            params![i64::from(enabled), id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// Speichert das Ergebnis des letzten Prüflaufs für einen überwachten Ordner.
+    pub fn update_watched_folder_scan_result(
+        &self,
+        id: &str,
+        new_count: i64,
+        total_files: i64,
+        last_error: Option<&str>,
+    ) -> Result<(), AppError> {
+        let conn = self.lock()?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE watched_folders
+             SET last_scanned_at = ?1,
+                 last_new_count = ?2,
+                 last_total_files = ?3,
+                 last_error = ?4
+             WHERE id = ?5",
+            params![now, new_count, total_files, last_error, id],
+        )?;
+        Ok(())
+    }
 }
 
 fn row_to_queue_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueueJob> {
@@ -2171,8 +2366,14 @@ mod tests {
         assert_eq!(db.add_skip_entries_batch(&entries).unwrap(), 2);
         let index = db.load_skip_list_index().unwrap();
         assert_eq!(index.len(), 2);
-        assert_eq!(index.get(r"\\NAS\Filme\a.mkv"), Some(&(1234, Some(500))));
-        assert_eq!(index.get(r"\\NAS\Filme\b.mkv"), Some(&(5678, None)));
+        assert_eq!(
+            index.get(&normalize_path_key(r"\\NAS\Filme\a.mkv")),
+            Some(&(1234, Some(500)))
+        );
+        assert_eq!(
+            index.get(&normalize_path_key(r"\\NAS\Filme\b.mkv")),
+            Some(&(5678, None))
+        );
 
         db.enqueue_job(&make_test_job("p1", r"\\NAS\Filme\p1.mkv", QueueStatus::Pending))
             .unwrap();
@@ -2612,5 +2813,75 @@ mod tests {
         assert_eq!(summary.failed_count, 0);
         assert_eq!(summary.lifetime_failed_count, 0);
         assert_eq!(summary.lifetime_replaced_count, 1);
+    }
+
+    #[test]
+    fn watched_folders_crud_and_deduplication() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+
+        let f1 = db.add_watched_folder(r"  \\NAS\Filme\Neu\  ").unwrap();
+        assert_eq!(f1.path, r"\\NAS\Filme\Neu");
+        assert!(f1.enabled);
+
+        // Gleicher Pfad in anderer Schreibweise/Slashes muss dedupliziert werden
+        let f1_dup = db.add_watched_folder(r"//nas/filme/neu").unwrap();
+        assert_eq!(f1_dup.id, f1.id);
+        assert_eq!(db.list_watched_folders().unwrap().len(), 1);
+
+        let f2 = db.add_watched_folder(r"D:\Aufnahmen").unwrap();
+        assert_eq!(db.list_watched_folders().unwrap().len(), 2);
+
+        db.set_watched_folder_enabled(&f1.id, false).unwrap();
+        db.update_watched_folder_scan_result(&f1.id, 3, 42, None)
+            .unwrap();
+        db.update_watched_folder_scan_result(&f2.id, 0, 0, Some("Nicht erreichbar"))
+            .unwrap();
+
+        let list = db.list_watched_folders().unwrap();
+        let saved_f1 = list.iter().find(|f| f.id == f1.id).unwrap();
+        assert!(!saved_f1.enabled);
+        assert_eq!(saved_f1.last_new_count, 3);
+        assert_eq!(saved_f1.last_total_files, 42);
+        assert!(saved_f1.last_scanned_at.is_some());
+        assert_eq!(saved_f1.last_error, None);
+
+        let saved_f2 = list.iter().find(|f| f.id == f2.id).unwrap();
+        assert_eq!(saved_f2.last_error.as_deref(), Some("Nicht erreichbar"));
+
+        assert!(db.remove_watched_folder(&f1.id).unwrap());
+        assert_eq!(db.list_watched_folders().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn processed_history_index_matches_sources_outputs_and_detects_size_change() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        db.record_job_history(&JobHistoryEntry {
+            id: "h1".to_string(),
+            source_path: r"Z:\Filme\Test.mp4".to_string(),
+            output_path: Some(r"Z:\Filme\Test.mkv".to_string()),
+            file_name: "Test.mp4".to_string(),
+            old_size_bytes: 2_000_000,
+            new_size_bytes: Some(1_100_000),
+            savings_bytes: 900_000,
+            savings_pct: Some(45.0),
+            determined_cq: Some(36),
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: Some(95.8),
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 20.0,
+            status: HistoryStatus::Replaced,
+            error_log: None,
+            finished_at: "2026-12-14T10:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        let index = db.load_processed_history_index().unwrap();
+        // Original mit gleicher Größe wird erkannt (z. B. DryRun oder unverändert)
+        assert!(index.is_already_processed(r"z:/filme/test.mp4", 2_000_000));
+        // Erzeugte Ausgabedatei mit gleicher Größe wird erkannt
+        assert!(index.is_already_processed(r"Z:\Filme\Test.mkv", 1_100_000));
+        // Geänderte Datei (neue Größe) wird als neu erkannt
+        assert!(!index.is_already_processed(r"Z:\Filme\Test.mp4", 2_500_000));
+        assert!(!index.is_already_processed(r"Z:\Filme\Neu.mkv", 2_000_000));
     }
 }

@@ -25,7 +25,7 @@ use crate::media::scanner::{ScanPhase, ScanProgress, ScanReport};
 use crate::media::tools::ToolsStatus;
 use crate::models::{
     AppInfo, AppLanguage, AppSettings, DashboardSummary, EncoderCapabilities, JobHistoryEntry,
-    QueueJob, SchedulerSnapshot, SchedulerState, SkipListEntry,
+    QueueJob, SchedulerSnapshot, SchedulerState, SkipListEntry, WatchCycleReport, WatchedFolder,
 };
 use crate::service::AppCore;
 use crate::ui::charts::{SavingsChartMode, TelemetryChartMode, TelemetryHistory};
@@ -73,6 +73,9 @@ pub enum Message {
     Pipeline(PipelineMsg),
     Settings(SettingsMsg),
     FoldersPicked(Vec<PathBuf>),
+    WatchFoldersPicked(Vec<PathBuf>),
+    WatchFoldersUpdated(Result<(Vec<WatchedFolder>, Option<String>), String>),
+    WatchScanFinished(Result<(WatchCycleReport, Vec<WatchedFolder>), String>),
     SettingsFolderPicked(FolderPickerTarget, Option<PathBuf>),
     ScanFinished(Result<ScanReport, String>),
     ToolsChecked(Result<ToolsStatus, String>),
@@ -110,6 +113,7 @@ pub struct BootPayload {
     pub summary: DashboardSummary,
     pub scheduler: SchedulerSnapshot,
     pub history: Vec<JobHistoryEntry>,
+    pub watched_folders: Vec<WatchedFolder>,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +122,7 @@ pub struct RefreshPayload {
     pub queue: Option<Vec<QueueJob>>,
     pub history: Option<Vec<JobHistoryEntry>>,
     pub skips: Option<Vec<SkipListEntry>>,
+    pub watched_folders: Option<Vec<WatchedFolder>>,
 }
 
 pub struct BitcrimpApp {
@@ -130,6 +135,7 @@ pub struct BitcrimpApp {
     queue_jobs: Vec<QueueJob>,
     history: Vec<JobHistoryEntry>,
     skip_list: Vec<SkipListEntry>,
+    watched_folders: Vec<WatchedFolder>,
     output_path_by_source: HashMap<String, String>,
     load_error: Option<String>,
 
@@ -142,6 +148,9 @@ pub struct BitcrimpApp {
     settings_state: SettingsViewState,
 
     scanning: bool,
+    watch_scanning: bool,
+    last_watch_cycle_at: Option<Instant>,
+    last_watch_report: Option<WatchCycleReport>,
     scan_progress_shared: Arc<Mutex<Option<ScanProgress>>>,
     scan_progress: Option<ScanProgress>,
     last_scan_report: Option<ScanReport>,
@@ -197,6 +206,7 @@ impl BitcrimpApp {
             queue_jobs: Vec::new(),
             history: Vec::new(),
             skip_list: Vec::new(),
+            watched_folders: Vec::new(),
             output_path_by_source: HashMap::new(),
             load_error: None,
             telemetry,
@@ -206,6 +216,9 @@ impl BitcrimpApp {
             history_state: HistoryViewState::default(),
             settings_state,
             scanning: false,
+            watch_scanning: false,
+            last_watch_cycle_at: None,
+            last_watch_report: None,
             scan_progress_shared: Arc::new(Mutex::new(None)),
             scan_progress: None,
             last_scan_report: None,
@@ -246,12 +259,17 @@ impl BitcrimpApp {
                     .get_history(Some(300))
                     .await
                     .map_err(|e| e.to_string())?;
+                let watched_folders = core_boot
+                    .get_watched_folders()
+                    .await
+                    .map_err(|e| e.to_string())?;
                 Ok(Box::new(BootPayload {
                     info,
                     settings,
                     summary,
                     scheduler,
                     history,
+                    watched_folders,
                 }))
             },
             Message::BootLoaded,
@@ -299,7 +317,7 @@ impl BitcrimpApp {
     }
 
     fn needs_animation_tick(&self) -> bool {
-        if self.scanning || self.installing_update {
+        if self.scanning || self.watch_scanning || self.installing_update {
             return true;
         }
         self.scheduler
@@ -344,8 +362,11 @@ impl BitcrimpApp {
                     self.last_completed_count = payload.scheduler.session_completed_count;
                     self.last_scheduler_state = payload.scheduler.state;
                     self.set_history(payload.history);
+                    self.watched_folders = payload.watched_folders;
                     self.telemetry.push(&self.scheduler);
                     self.last_refresh_at = Instant::now();
+
+                    let mut tasks: Vec<Task<Message>> = Vec::new();
 
                     if self.settings.auto_check_updates {
                         self.settings_state.checking_tools = true;
@@ -354,7 +375,21 @@ impl BitcrimpApp {
                             async move { core_tools.check_tools_online().await.map_err(|e| e.to_string()) },
                             Message::ToolsChecked,
                         );
-                        return Task::batch([self.spawn_update_check(true), online_tools_task]);
+                        tasks.push(self.spawn_update_check(true));
+                        tasks.push(online_tools_task);
+                    }
+
+                    if self.settings.watch_enabled
+                        && self.settings.watch_scan_on_startup
+                        && self.watched_folders.iter().any(|f| f.enabled)
+                    {
+                        tasks.push(self.spawn_watch_scan(None));
+                    } else {
+                        self.last_watch_cycle_at = Some(Instant::now());
+                    }
+
+                    if !tasks.is_empty() {
+                        return Task::batch(tasks);
                     }
                 }
                 Err(err) => {
@@ -385,14 +420,35 @@ impl BitcrimpApp {
                         .retain(|id| !active_ids.contains(id.as_str()));
                 }
 
+                let mut tasks: Vec<Task<Message>> = Vec::new();
                 if finished_another || transitioned_idle {
-                    return self.trigger_refresh(false);
+                    tasks.push(self.trigger_refresh(false));
+                }
+
+                if self.settings.watch_enabled
+                    && !self.scanning
+                    && !self.watch_scanning
+                    && self.watched_folders.iter().any(|f| f.enabled)
+                {
+                    let interval =
+                        Duration::from_secs(u64::from(self.settings.watch_interval_mins.max(1)) * 60);
+                    let due = self
+                        .last_watch_cycle_at
+                        .map(|t| t.elapsed() >= interval)
+                        .unwrap_or(false);
+                    if due {
+                        tasks.push(self.spawn_watch_scan(None));
+                    }
+                }
+
+                if !tasks.is_empty() {
+                    return Task::batch(tasks);
                 }
             }
 
             Message::AnimTick => {
                 self.anim_phase = (self.anim_phase + 0.032).fract();
-                if self.scanning
+                if (self.scanning || self.watch_scanning)
                     && let Ok(guard) = self.scan_progress_shared.lock()
                     && let Some(prog) = guard.as_ref()
                 {
@@ -416,6 +472,9 @@ impl BitcrimpApp {
                     }
                     if let Some(s) = payload.skips {
                         self.skip_list = s;
+                    }
+                    if let Some(wf) = payload.watched_folders {
+                        self.watched_folders = wf;
                     }
                     self.last_refresh_at = Instant::now();
                 }
@@ -516,6 +575,123 @@ impl BitcrimpApp {
                     }
                 }
                 QueueMsg::DismissScanReport => self.last_scan_report = None,
+                QueueMsg::ToggleWatchExpanded => {
+                    self.queue_state.watch_expanded = !self.queue_state.watch_expanded;
+                }
+                QueueMsg::WatchChooseFolders => {
+                    let title = pick(
+                        self.lang(),
+                        "Ordner dauerhaft zur Überwachung hinzufügen",
+                        "Add folders to permanent watch list",
+                    )
+                    .to_string();
+                    return Task::perform(
+                        async move {
+                            rfd::AsyncFileDialog::new()
+                                .set_title(title)
+                                .pick_folders()
+                                .await
+                                .map(|handles| {
+                                    handles
+                                        .into_iter()
+                                        .map(|h| h.path().to_path_buf())
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default()
+                        },
+                        Message::WatchFoldersPicked,
+                    );
+                }
+                QueueMsg::WatchInputChanged(v) => self.queue_state.watch_input = v,
+                QueueMsg::WatchAddInputSubmit => {
+                    let path = self.queue_state.watch_input.trim().to_string();
+                    if !path.is_empty() {
+                        self.queue_state.watch_input.clear();
+                        self.queue_state.watch_expanded = true;
+                        let core = Arc::clone(&self.core);
+                        return Task::perform(
+                            async move {
+                                let added = core
+                                    .add_watched_folder(path)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                let list = core
+                                    .get_watched_folders()
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                Ok((list, Some(added.id)))
+                            },
+                            Message::WatchFoldersUpdated,
+                        );
+                    }
+                }
+                QueueMsg::WatchToggleFolder(id, enabled) => {
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move {
+                            core.set_watched_folder_enabled(id, enabled)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let list = core
+                                .get_watched_folders()
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            Ok((list, None))
+                        },
+                        Message::WatchFoldersUpdated,
+                    );
+                }
+                QueueMsg::WatchRemoveFolder(id) => {
+                    let core = Arc::clone(&self.core);
+                    return Task::perform(
+                        async move {
+                            core.remove_watched_folder(id)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            let list = core
+                                .get_watched_folders()
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            Ok((list, None))
+                        },
+                        Message::WatchFoldersUpdated,
+                    );
+                }
+                QueueMsg::WatchScanAllNow => {
+                    if !self.scanning && !self.watch_scanning {
+                        return self.spawn_watch_scan(None);
+                    }
+                }
+                QueueMsg::WatchScanFolderNow(id) => {
+                    if !self.scanning && !self.watch_scanning {
+                        return self.spawn_watch_scan(Some(id));
+                    }
+                }
+                QueueMsg::WatchToggleEnabled(val) => {
+                    self.settings.watch_enabled = val;
+                    if val {
+                        self.last_watch_cycle_at = Some(Instant::now());
+                    }
+                    let updated = self.settings.clone();
+                    return self.save_settings_async(updated);
+                }
+                QueueMsg::WatchIntervalChanged(mins) => {
+                    self.settings.watch_interval_mins = mins;
+                    self.last_watch_cycle_at = Some(Instant::now());
+                    let updated = self.settings.clone();
+                    return self.save_settings_async(updated);
+                }
+                QueueMsg::WatchToggleOnStartup(val) => {
+                    self.settings.watch_scan_on_startup = val;
+                    let updated = self.settings.clone();
+                    return self.save_settings_async(updated);
+                }
+                QueueMsg::WatchToggleAutoStart(val) => {
+                    self.settings.watch_auto_start = val;
+                    let updated = self.settings.clone();
+                    return self.save_settings_async(updated);
+                }
+                QueueMsg::DismissWatchReport => self.last_watch_report = None,
                 QueueMsg::OpenHistory => {
                     self.active_section = NavSection::History;
                     return self.trigger_refresh(false);
@@ -690,6 +866,84 @@ impl BitcrimpApp {
                         .collect();
                     return self.start_scan_paths(strings);
                 }
+            }
+
+            Message::WatchFoldersPicked(paths) => {
+                if !paths.is_empty() {
+                    self.queue_state.watch_expanded = true;
+                    let core = Arc::clone(&self.core);
+                    let strings: Vec<String> = paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    return Task::perform(
+                        async move {
+                            let mut last_id = None;
+                            let single = strings.len() == 1;
+                            for p in strings {
+                                let added = core
+                                    .add_watched_folder(p)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                last_id = Some(added.id);
+                            }
+                            let list = core
+                                .get_watched_folders()
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            // Bei genau einem neuen Ordner nur diesen direkt prüfen, bei mehreren alle aktiven.
+                            Ok((list, if single { last_id } else { Some(String::new()) }))
+                        },
+                        Message::WatchFoldersUpdated,
+                    );
+                }
+            }
+
+            Message::WatchFoldersUpdated(res) => match res {
+                Ok((list, scan_target)) => {
+                    self.watched_folders = list;
+                    if let Some(target) = scan_target
+                        && !self.scanning
+                        && !self.watch_scanning
+                    {
+                        let only_id = if target.is_empty() {
+                            None
+                        } else {
+                            Some(target)
+                        };
+                        return self.spawn_watch_scan(only_id);
+                    }
+                }
+                Err(err) => {
+                    self.load_error = Some(match self.lang() {
+                        AppLanguage::En => format!("Could not update watched folders: {err}"),
+                        AppLanguage::De => {
+                            format!("Überwachte Ordner konnten nicht aktualisiert werden: {err}")
+                        }
+                    });
+                }
+            },
+
+            Message::WatchScanFinished(res) => {
+                self.watch_scanning = false;
+                self.scan_progress = None;
+                self.last_watch_cycle_at = Some(Instant::now());
+                if let Ok(mut guard) = self.scan_progress_shared.lock() {
+                    *guard = None;
+                }
+                match res {
+                    Ok((report, folders)) => {
+                        self.watched_folders = folders;
+                        self.last_watch_report = Some(report);
+                    }
+                    Err(err) => {
+                        self.load_error = Some(match self.lang() {
+                            AppLanguage::En => format!("Watched folder check failed: {err}"),
+                            AppLanguage::De => format!("Ordner-Überwachung fehlgeschlagen: {err}"),
+                        });
+                    }
+                }
+                return self.trigger_refresh(false);
             }
 
             Message::ScanFinished(res) => {
@@ -1473,9 +1727,13 @@ impl BitcrimpApp {
             NavSection::Queue => queue::view(
                 &self.queue_state,
                 &self.queue_jobs,
+                &self.watched_folders,
+                &self.settings,
                 self.scanning,
+                self.watch_scanning,
                 self.scan_progress.as_ref(),
                 self.last_scan_report.as_ref(),
+                self.last_watch_report.as_ref(),
                 &self.output_path_by_source,
                 self.anim_phase,
                 lang,
@@ -1723,11 +1981,17 @@ impl BitcrimpApp {
                 } else {
                     None
                 };
+                let watched_folders = if need_queue {
+                    Some(core.get_watched_folders().await.map_err(|e| e.to_string())?)
+                } else {
+                    None
+                };
                 Ok(RefreshPayload {
                     summary,
                     queue,
                     history,
                     skips,
+                    watched_folders,
                 })
             },
             Message::Refreshed,
@@ -1796,6 +2060,41 @@ impl BitcrimpApp {
                 latest.ok_or_else(|| "Kein Scan-Bericht erzeugt".to_string())
             },
             Message::ScanFinished,
+        )
+    }
+
+    fn spawn_watch_scan(&mut self, only_folder_id: Option<String>) -> Task<Message> {
+        self.watch_scanning = true;
+        self.load_error = None;
+        self.last_watch_cycle_at = Some(Instant::now());
+
+        let core = Arc::clone(&self.core);
+        let shared = Arc::clone(&self.scan_progress_shared);
+
+        Task::perform(
+            async move {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let fwd = tokio::spawn(async move {
+                    while let Some(prog) = rx.recv().await {
+                        if let Ok(mut g) = shared.lock() {
+                            *g = Some(prog);
+                        }
+                    }
+                });
+
+                let report = core
+                    .scan_watched_folders(only_folder_id, Some(tx.clone()))
+                    .await
+                    .map_err(|e| e.to_string())?;
+                drop(tx);
+                let _ = fwd.await;
+                let folders = core
+                    .get_watched_folders()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok((report, folders))
+            },
+            Message::WatchScanFinished,
         )
     }
 

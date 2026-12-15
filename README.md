@@ -78,7 +78,7 @@ flowchart LR
 | **Container & Error Guard** | Strips embedded cover images (`attached_pic`) and losslessly remuxes legacy containers (`.wmv`, `.asf`, `.avi`, `.flv`, `.mpg`, `.mpeg`, `.vob`) to MKV before `ab-av1`. |
 | **Live Dashboard** | GPU-accelerated live charts (2-min FPS / GPU / CPU / VRAM timeline & per-video savings chart with hover tooltips), 5-step worker progress bar, per-second hardware gauges, and dynamic worker limits. |
 | **SSD-Friendly RAM Workflow** | Sample-first quality search directly in system RAM (0 SSD writes for discarded tests & skipped videos), dynamic RAM source buffering (keeping ≥ 8 GiB free), automatic SSD fallback with single-pass remux, VRAM & RAM worker guards, serialized NAS I/O lock, and exact byte-size verification before replacing originals. |
-| **Queue & History** | Instant drag-and-drop folder scanning, searchable/sortable history with log viewer, Windows Explorer reveal, and **one-click retry for failed videos** directly from History. |
+| **Queue & History** | Instant drag-and-drop folder scanning, **permanent smart folder watching** (5/15/30/60 min schedule, startup check, optional auto-start, automatic skipping of already processed & freshly written files), searchable/sortable history with log viewer, Windows Explorer reveal, and **one-click retry for failed videos** directly from History. |
 | **Tool Manager & Updates** | One-click download of `ab-av1` and `ffmpeg`/`ffprobe`, bilingual UI (**EN / DE**, system light/dark theme), in-app changelog modal, and native GitHub auto-updater with SHA-256 verification. |
 
 ---

@@ -76,7 +76,7 @@ flowchart LR
 | **Container- & Fehler-Schutz** | Entfernt eingebettete Vorschaubilder (`attached_pic`) und packt Legacy-Container (`.wmv`, `.asf`, `.avi`, `.flv`, `.mpg`, `.mpeg`, `.vob`) vor `ab-av1` verlustfrei nach MKV um. |
 | **Live-Dashboard** | GPU-beschleunigte Live-Graphen (2-Minuten-Verlauf für FPS / GPU / CPU / VRAM & Ersparnis-Chart mit Hover-Tooltips), 5-Schritte-Worker-Leiste, Hardware-Gauges und dynamisches Worker-Limit. |
 | **SSD-schonender RAM-Workflow** | „Sample-First“-Qualitätsmessung direkt im System-RAM (0 SSD-Writes für verworfene Tests & übersprungene Videos), dynamischer RAM-Quellpuffer (hält ≥ 8 GiB frei), automatischer SSD-Fallback mit Single-Pass-Remux, VRAM- & RAM-Schutz für Worker, serialisierte NAS-I/O-Sperre und Byte-genaue Prüfung vor dem Ersetzen. |
-| **Warteschlange & Verlauf** | Drag-&-Drop-Ordnerscan ohne Wartezeit, durchsuch-/sortierbarer Verlauf mit Log-Anzeige, Explorer-Sprung und **Neustart fehlgeschlagener Videos** direkt aus dem Verlauf. |
+| **Warteschlange & Verlauf** | Drag-&-Drop-Ordnerscan ohne Wartezeit, **dauerhafte intelligente Ordner-Überwachung** (Intervall 5/15/30/60 Min., Start-Check, optionaler Auto-Start, automatisches Überspringen bereits verarbeiteter & frisch geschriebener Videos), durchsuch-/sortierbarer Verlauf mit Log-Anzeige, Explorer-Sprung und **Neustart fehlgeschlagener Videos** direkt aus dem Verlauf. |
 | **Tool-Manager & Updates** | Ein-Klick-Download von `ab-av1` und `ffmpeg`/`ffprobe`, umschaltbare Oberfläche (**DE / EN**, System-Hell/Dunkel), In-App-Changelog und nativer GitHub-Auto-Updater mit SHA-256-Prüfung. |
 
 ---

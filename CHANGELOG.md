@@ -4,6 +4,13 @@ Alle relevanten Änderungen an **Bitcrimp** werden hier festgehalten.
 
 ## [Unreleased]
 
+## [1.5.0] – 2026-12-15
+
+### Hinzugefügt
+- **Dauerhafte, intelligente Ordner-Überwachung (`src/db/schema.sql`, `src/db/mod.rs`, `src/media/scanner.rs`, `src/service.rs`, `src/ui/queue.rs`, `src/ui/mod.rs`):** Lokale Ordner und NAS-/SMB-Pfade lassen sich jetzt dauerhaft als überwachte Ordner direkt in einer kompakten, einklappbaren Karte oben in der Warteschlange eintragen. Bitcrimp prüft sie automatisch im wählbaren Intervall (5 / 15 / 30 / 60 Min.), optional beim Programmstart sowie jederzeit per „Jetzt prüfen“.
+- **Intelligente Erkennung bereits verarbeiteter & noch wachsender Videos (`src/db/mod.rs`, `src/media/scanner.rs`):** Der Scanner gleicht neue Funde jetzt zusätzlich gegen den Verlauf (`job_history`, inkl. Originaldateien im Testmodus sowie erzeugter Ausgabedateien) ab und überspringt bei der Überwachung frisch geänderte Dateien (< 30 s Ruhezeit), damit laufende Downloads oder Kopiervorgänge nicht zu früh angefasst werden. Ändert sich die Dateigröße eines Videos, wird es automatisch wieder als neu erkannt.
+- **Optionaler Auto-Start für überwachte Ordner (`src/models/mod.rs`, `src/service.rs`, `src/ui/queue.rs`):** Neue Videos werden ab Werk sicher nur in die Warteschlange eingereiht; über den Schalter „Automatisch starten“ kann die Verarbeitung bei Funden auch vollautomatisch loslaufen.
+
 ## [1.4.0] – 2026-12-13
 
 ### Hinzugefügt

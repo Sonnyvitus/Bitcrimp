@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
-use crate::db::Database;
+use crate::db::{Database, normalize_path_key};
 use crate::error::AppError;
 use crate::media::nas_lock::NasIoLock;
 use crate::models::{AppSettings, QueueJob, QueueStatus, SkipListEntry, SkipReason};
@@ -49,6 +49,27 @@ pub struct ScanProgress {
     pub current_file: Option<String>,
 }
 
+/// Optionale Filter für automatische Überwachungs-Scans.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScanOptions {
+    /// Mindestalter seit letzter Dateiänderung in Sekunden (`None` = keine Altersprüfung).
+    /// Schützt bei der automatischen Ordner-Überwachung vor laufenden Downloads/Kopiervorgängen.
+    pub min_file_age_secs: Option<u64>,
+}
+
+/// Prüft, ob eine Datei erst vor sehr kurzer Zeit geändert wurde (z. B. laufender Kopiervorgang).
+pub fn is_recently_modified(file_mtime: Option<i64>, now_unix: i64, min_age_secs: u64) -> bool {
+    if min_age_secs == 0 {
+        return false;
+    }
+    let Some(mtime) = file_mtime else {
+        return false;
+    };
+    let delta = now_unix - mtime;
+    // Leichte NAS-Uhrabweichungen bis 10 s als „gerade geschrieben“ behandeln; größere Abweichungen nicht blockieren.
+    delta >= -10 && delta < min_age_secs as i64
+}
+
 /// Zusammenfassung eines SMB-/UNC-Ordnerscans.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -62,6 +83,10 @@ pub struct ScanReport {
     pub skipped_disc_count: usize,
     pub skipped_cached_count: usize,
     pub skipped_tiny_count: usize,
+    #[serde(default)]
+    pub skipped_processed_count: usize,
+    #[serde(default)]
+    pub skipped_unstable_count: usize,
     pub error_count: usize,
     pub errors: Vec<String>,
 }
@@ -188,8 +213,32 @@ pub async fn scan_folder(
 pub async fn scan_folder_with_progress<F>(
     folder: &Path,
     db: &Arc<Database>,
+    nas_lock: &NasIoLock,
+    settings: &AppSettings,
+    on_progress: F,
+) -> Result<ScanReport, AppError>
+where
+    F: Fn(ScanProgress) + Send + Sync + Clone + 'static,
+{
+    scan_folder_with_options(
+        folder,
+        db,
+        nas_lock,
+        settings,
+        ScanOptions::default(),
+        on_progress,
+    )
+    .await
+}
+
+/// Scannt einen Ordner mit optionaler Stabilitätsprüfung (z. B. für die automatische Ordner-Überwachung)
+/// sowie intelligentem Abgleich gegen Merkliste, Verlauf (inkl. erzeugter Ausgaben) und Warteschlange.
+pub async fn scan_folder_with_options<F>(
+    folder: &Path,
+    db: &Arc<Database>,
     _nas_lock: &NasIoLock,
     _settings: &AppSettings,
+    options: ScanOptions,
     on_progress: F,
 ) -> Result<ScanReport, AppError>
 where
@@ -339,7 +388,10 @@ where
         let collisions =
             detect_name_collisions_iter(discovered_files.iter().map(|f| f.path.as_path()));
         let skip_index = db_cloned.load_skip_list_index()?;
-        let now = Utc::now().to_rfc3339();
+        let history_index = db_cloned.load_processed_history_index()?;
+        let now_dt = Utc::now();
+        let now_unix = now_dt.timestamp();
+        let now = now_dt.to_rfc3339();
         let folder_group = folder_str_for_db.clone();
 
         let count_skipped = |r: &ScanReport| -> usize {
@@ -348,6 +400,8 @@ where
                 + r.skipped_collision_count
                 + r.skipped_cached_count
                 + r.skipped_tiny_count
+                + r.skipped_processed_count
+                + r.skipped_unstable_count
         };
 
         progress_for_db(ScanProgress {
@@ -374,6 +428,8 @@ where
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| source_path.clone());
 
+            let normalized_key = normalize_path_key(&source_path);
+
             if collisions.contains(&item.path) {
                 report.skipped_collision_count += 1;
                 collision_skips.push(SkipListEntry {
@@ -388,7 +444,11 @@ where
                     ),
                     created_at: now.clone(),
                 });
-            } else if let Some(&(cached_size, cached_mtime)) = skip_index.get(&source_path)
+            } else if let Some(min_age) = options.min_file_age_secs
+                && is_recently_modified(item.file_mtime, now_unix, min_age)
+            {
+                report.skipped_unstable_count += 1;
+            } else if let Some(&(cached_size, cached_mtime)) = skip_index.get(&normalized_key)
                 && cached_size == item.file_size
                 && match (cached_mtime, item.file_mtime) {
                     (Some(a), Some(b)) => a == b,
@@ -396,6 +456,8 @@ where
                 }
             {
                 report.skipped_cached_count += 1;
+            } else if history_index.is_already_processed(&source_path, item.file_size) {
+                report.skipped_processed_count += 1;
             } else {
                 batch.push(QueueJob {
                     id: Uuid::new_v4().to_string(),
@@ -589,5 +651,92 @@ mod tests {
                 .iter()
                 .any(|j| j.file_name.contains("JAV Torrent"))
         );
+    }
+
+    #[test]
+    fn recently_modified_stability_filter_behaves_correctly() {
+        let now = 1_700_000_100_i64;
+        assert!(is_recently_modified(Some(now - 5), now, 30));
+        assert!(is_recently_modified(Some(now), now, 30));
+        assert!(is_recently_modified(Some(now + 5), now, 30));
+        assert!(!is_recently_modified(Some(now - 31), now, 30));
+        assert!(!is_recently_modified(Some(now - 5), now, 0));
+        assert!(!is_recently_modified(None, now, 30));
+    }
+
+    #[tokio::test]
+    async fn scan_folder_skips_already_processed_history_and_unstable_files() {
+        use crate::models::{HistoryStatus, JobHistoryEntry};
+
+        let root = tempdir().expect("Tempdir");
+        let processed_src = root.path().join("already_done.mp4");
+        let processed_out = root.path().join("already_done_av1.mkv");
+        let brand_new = root.path().join("brand_new.mkv");
+
+        for p in [&processed_src, &processed_out, &brand_new] {
+            std::fs::File::create(p)
+                .unwrap()
+                .set_len(MIN_VIDEO_FILE_SIZE_BYTES)
+                .unwrap();
+        }
+
+        let db = Arc::new(Database::open_in_memory().expect("DB"));
+        db.record_job_history(&JobHistoryEntry {
+            id: "hist-1".to_string(),
+            source_path: processed_src.to_string_lossy().into_owned(),
+            output_path: Some(processed_out.to_string_lossy().into_owned()),
+            file_name: "already_done.mp4".to_string(),
+            old_size_bytes: MIN_VIDEO_FILE_SIZE_BYTES as i64,
+            new_size_bytes: Some(MIN_VIDEO_FILE_SIZE_BYTES as i64),
+            savings_bytes: 0,
+            savings_pct: Some(0.0),
+            determined_cq: Some(36),
+            quality_metric: Some("vmaf".to_string()),
+            quality_score: Some(96.0),
+            encoder_profile: Some("uhq".to_string()),
+            duration_secs: 10.0,
+            status: HistoryStatus::DryRunSaved,
+            error_log: None,
+            finished_at: "2026-12-14T10:00:00Z".to_string(),
+        })
+        .unwrap();
+
+        let nas_lock = NasIoLock::new();
+        let settings = AppSettings::default();
+
+        // 1) Mit Stabilitätsprüfung (30 s): alle 3 frisch angelegten Dateien werden zurückgestellt
+        let unstable_report = scan_folder_with_options(
+            root.path(),
+            &db,
+            &nas_lock,
+            &settings,
+            ScanOptions {
+                min_file_age_secs: Some(30),
+            },
+            |_| {},
+        )
+        .await
+        .expect("Watch-Scan");
+        assert_eq!(unstable_report.enqueued_count, 0);
+        assert_eq!(unstable_report.skipped_unstable_count, 3);
+
+        // 2) Ohne Altersfilter: bereits verarbeitete Quelle + Ausgabe bleiben übersprungen, nur brand_new.mkv kommt rein
+        let report = scan_folder_with_options(
+            root.path(),
+            &db,
+            &nas_lock,
+            &settings,
+            ScanOptions {
+                min_file_age_secs: None,
+            },
+            |_| {},
+        )
+        .await
+        .expect("Normaler Scan");
+        assert_eq!(report.enqueued_count, 1);
+        assert_eq!(report.skipped_processed_count, 2);
+        let jobs = db.list_queue_jobs().unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].file_name, "brand_new.mkv");
     }
 }

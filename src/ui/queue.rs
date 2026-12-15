@@ -1,21 +1,24 @@
 use std::collections::{HashMap, HashSet};
 
+use chrono::{DateTime, Local};
 use iced::widget::{
     Column, Row, Space, button, checkbox, column, container, pick_list, row, text, text_input,
 };
 use iced::{Alignment, Element, Length};
 
 use crate::media::scanner::{ScanPhase, ScanProgress, ScanReport};
-use crate::models::{AppLanguage, QueueJob, QueueStatus};
+use crate::models::{
+    AppLanguage, AppSettings, QueueJob, QueueStatus, WatchCycleReport, WatchedFolder,
+};
 use crate::ui::i18n::{
     format_mb, format_resolution, format_status_note, format_step_label, pick,
 };
 use crate::ui::icons::{Icon, render_icon};
 use crate::ui::theme::{
-    MONO_FONT, PaletteTokens, Tone, card_style, danger_button_style,
+    MONO_FONT, PaletteTokens, Tone, card_style, checkbox_style, danger_button_style,
     dropzone_card_style, icon_button_style, link_button_style, menu_style, pick_list_style,
-    primary_button_style, secondary_button_style, table_header_style, table_row_style,
-    text_input_style,
+    primary_button_style, secondary_button_style, subtle_card_style, table_header_style,
+    table_row_style, text_input_style,
 };
 use crate::ui::widgets::{badge, pagination_bar, progress_bar, tooltip_wrap};
 
@@ -68,6 +71,8 @@ impl SortDir {
 #[derive(Debug, Clone)]
 pub struct QueueViewState {
     pub unc_input: String,
+    pub watch_input: String,
+    pub watch_expanded: bool,
     pub query: String,
     pub status_filter: QueueStatusFilter,
     pub sort_field: QueueSortField,
@@ -83,6 +88,8 @@ impl Default for QueueViewState {
     fn default() -> Self {
         Self {
             unc_input: String::new(),
+            watch_input: String::new(),
+            watch_expanded: false,
             query: String::new(),
             status_filter: QueueStatusFilter::All,
             sort_field: QueueSortField::Order,
@@ -102,6 +109,19 @@ pub enum QueueMsg {
     UncInputChanged(String),
     ScanUncSubmit,
     DismissScanReport,
+    ToggleWatchExpanded,
+    WatchChooseFolders,
+    WatchInputChanged(String),
+    WatchAddInputSubmit,
+    WatchToggleFolder(String, bool),
+    WatchRemoveFolder(String),
+    WatchScanAllNow,
+    WatchScanFolderNow(String),
+    WatchToggleEnabled(bool),
+    WatchIntervalChanged(u32),
+    WatchToggleOnStartup(bool),
+    WatchToggleAutoStart(bool),
+    DismissWatchReport,
     OpenHistory,
     QueryChanged(String),
     StatusFilterChanged(QueueStatusFilter),
@@ -157,12 +177,445 @@ impl std::fmt::Display for FilterOption {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WatchIntervalOption(u32, String);
+
+impl std::fmt::Display for WatchIntervalOption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.1)
+    }
+}
+
+fn format_local_time_short(rfc3339: &str) -> String {
+    DateTime::parse_from_rfc3339(rfc3339)
+        .map(|dt| dt.with_timezone(&Local).format("%H:%M").to_string())
+        .unwrap_or_else(|_| rfc3339.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn watched_folders_card<'a>(
+    state: &'a QueueViewState,
+    watched_folders: &'a [WatchedFolder],
+    settings: &'a AppSettings,
+    scanning: bool,
+    watch_scanning: bool,
+    last_watch_report: Option<&'a WatchCycleReport>,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, QueueMsg> {
+    let busy = scanning || watch_scanning;
+    let enabled_count = watched_folders.iter().filter(|f| f.enabled).count();
+    let total_count = watched_folders.len();
+
+    let (status_label, status_tone) = if watch_scanning {
+        (
+            pick(lang, "Prüfe Ordner...", "Checking folders...").to_string(),
+            Tone::Accent,
+        )
+    } else if total_count == 0 {
+        (pick(lang, "0 Ordner", "0 folders").to_string(), Tone::Neutral)
+    } else if !settings.watch_enabled || enabled_count == 0 {
+        (
+            format!(
+                "{total_count} · {}",
+                pick(lang, "Pausiert", "Paused")
+            ),
+            Tone::Warn,
+        )
+    } else {
+        (
+            format!(
+                "{enabled_count} {} · {} {} {}",
+                pick(lang, "aktiv", "active"),
+                pick(lang, "alle", "every"),
+                settings.watch_interval_mins,
+                pick(lang, "Min.", "min"),
+            ),
+            Tone::Ok,
+        )
+    };
+
+    let chevron = if state.watch_expanded {
+        Icon::ChevronDown
+    } else {
+        Icon::ChevronRight
+    };
+
+    let toggle_header_btn = button(
+        row![
+            render_icon(chevron, 14.0, tokens.text_muted),
+            text(pick(lang, "Überwachte Ordner", "Watched Folders"))
+                .size(13)
+                .color(tokens.text),
+            badge(status_label, status_tone, tokens),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([4, 6])
+    .style(link_button_style(tokens))
+    .on_press(QueueMsg::ToggleWatchExpanded);
+
+    let mut check_now_btn = button(
+        row![
+            render_icon(Icon::Refresh, 12.0, tokens.text),
+            text(pick(lang, "Jetzt prüfen", "Check now")).size(12),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 10])
+    .style(secondary_button_style(tokens));
+    if !busy && enabled_count > 0 {
+        check_now_btn = check_now_btn.on_press(QueueMsg::WatchScanAllNow);
+    }
+
+    let mut add_folder_btn = button(
+        row![
+            render_icon(Icon::FolderPlus, 12.0, tokens.text),
+            text(pick(lang, "Ordner hinzufügen", "Add folder")).size(12),
+        ]
+        .spacing(5)
+        .align_y(Alignment::Center),
+    )
+    .padding([5, 10])
+    .style(secondary_button_style(tokens));
+    if !busy {
+        add_folder_btn = add_folder_btn.on_press(QueueMsg::WatchChooseFolders);
+    }
+
+    let top_row = row![
+        toggle_header_btn,
+        Space::new().width(Length::Fill),
+        check_now_btn,
+        add_folder_btn,
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+
+    let mut card_col = Column::new().spacing(10).push(top_row);
+
+    // Kompakter Ergebnis-Hinweis nach letztem Watch-Durchlauf (auch eingeklappt sichtbar bei Funden/Fehlern)
+    if let Some(rep) = last_watch_report
+        && (rep.total_enqueued > 0 || rep.folders_failed > 0 || state.watch_expanded)
+    {
+        let mut msg = format!(
+            "{}: {} {} · +{} {}",
+            pick(lang, "Überwachung", "Watch check"),
+            rep.folders_checked,
+            pick(lang, "Ordner geprüft", "folders checked"),
+            rep.total_enqueued,
+            pick(lang, "neu eingereiht", "newly queued"),
+        );
+        if rep.total_skipped_processed > 0 {
+            msg.push_str(&format!(
+                " · {} {}",
+                rep.total_skipped_processed,
+                pick(lang, "bereits verarbeitet", "already processed"),
+            ));
+        }
+        if rep.total_skipped_unstable > 0 {
+            msg.push_str(&format!(
+                " · {} {}",
+                rep.total_skipped_unstable,
+                pick(lang, "noch aktiv (später)", "still writing (later)"),
+            ));
+        }
+        if rep.auto_started {
+            msg.push_str(&format!(
+                " · {}",
+                pick(lang, "Verarbeitung automatisch gestartet", "Processing auto-started"),
+            ));
+        }
+        if rep.folders_failed > 0 {
+            msg.push_str(&format!(
+                " · {} {}",
+                rep.folders_failed,
+                pick(lang, "nicht erreichbar", "unreachable"),
+            ));
+        }
+
+        let tone_color = if rep.folders_failed > 0 {
+            tokens.status_err
+        } else if rep.total_enqueued > 0 {
+            tokens.status_ok
+        } else {
+            tokens.text_muted
+        };
+
+        card_col = card_col.push(
+            container(
+                row![
+                    text(msg).size(11).color(tone_color).width(Length::Fill),
+                    button(render_icon(Icon::X, 12.0, tokens.text_muted))
+                        .padding(3)
+                        .style(icon_button_style(tokens))
+                        .on_press(QueueMsg::DismissWatchReport),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([6, 10])
+            .style(subtle_card_style(tokens)),
+        );
+    }
+
+    if state.watch_expanded {
+        let interval_choices: Vec<WatchIntervalOption> = [5_u32, 15, 30, 60]
+            .into_iter()
+            .map(|m| {
+                WatchIntervalOption(
+                    m,
+                    format!(
+                        "{} {m} {}",
+                        pick(lang, "Alle", "Every"),
+                        pick(lang, "Min.", "min"),
+                    ),
+                )
+            })
+            .collect();
+        let selected_interval = interval_choices
+            .iter()
+            .find(|o| o.0 == settings.watch_interval_mins)
+            .cloned()
+            .unwrap_or_else(|| {
+                WatchIntervalOption(
+                    settings.watch_interval_mins,
+                    format!(
+                        "{} {} {}",
+                        pick(lang, "Alle", "Every"),
+                        settings.watch_interval_mins,
+                        pick(lang, "Min.", "min"),
+                    ),
+                )
+            });
+
+        let auto_start_help = tooltip_wrap(
+            render_icon(Icon::HelpCircle, 13.0, tokens.text_muted),
+            pick(
+                lang,
+                "Startet die Verarbeitung automatisch, sobald die Überwachung neue Videos in die Warteschlange einreiht.",
+                "Automatically starts processing whenever folder watching queues new videos.",
+            ),
+            tokens,
+        );
+
+        let controls_bar = container(
+            row![
+                checkbox(settings.watch_enabled)
+                    .label(pick(lang, "Automatisch überwachen", "Auto-watch"))
+                    .size(15)
+                    .text_size(12)
+                    .style(checkbox_style(tokens))
+                    .on_toggle(QueueMsg::WatchToggleEnabled),
+                pick_list(
+                    interval_choices,
+                    Some(selected_interval),
+                    |opt: WatchIntervalOption| QueueMsg::WatchIntervalChanged(opt.0),
+                )
+                .text_size(12)
+                .padding([4, 8])
+                .style(pick_list_style(tokens))
+                .menu_style(menu_style(tokens)),
+                checkbox(settings.watch_scan_on_startup)
+                    .label(pick(lang, "Beim Start prüfen", "Check on startup"))
+                    .size(15)
+                    .text_size(12)
+                    .style(checkbox_style(tokens))
+                    .on_toggle(QueueMsg::WatchToggleOnStartup),
+                row![
+                    checkbox(settings.watch_auto_start)
+                        .label(pick(lang, "Automatisch starten", "Auto-start"))
+                        .size(15)
+                        .text_size(12)
+                        .style(checkbox_style(tokens))
+                        .on_toggle(QueueMsg::WatchToggleAutoStart),
+                    auto_start_help,
+                ]
+                .spacing(4)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(16)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([8, 12])
+        .style(subtle_card_style(tokens));
+
+        card_col = card_col.push(controls_bar);
+
+        // Pfad / UNC manuell dauerhaft eintragen
+        let can_add_input = !busy && !state.watch_input.trim().is_empty();
+        let mut watch_input = text_input(
+            pick(
+                lang,
+                r"Pfad dauerhaft eintragen, z. B. \\NAS\Filme\Neu oder D:\Videos",
+                r"Add folder permanently, e.g. \\NAS\Movies\New or D:\Videos",
+            ),
+            &state.watch_input,
+        )
+        .on_input(QueueMsg::WatchInputChanged)
+        .size(12)
+        .padding([6, 9])
+        .width(Length::Fill)
+        .style(text_input_style(tokens));
+        if can_add_input {
+            watch_input = watch_input.on_submit(QueueMsg::WatchAddInputSubmit);
+        }
+
+        let mut add_input_btn = button(text(pick(lang, "Eintragen", "Add")).size(12))
+            .padding([6, 12])
+            .style(secondary_button_style(tokens));
+        if can_add_input {
+            add_input_btn = add_input_btn.on_press(QueueMsg::WatchAddInputSubmit);
+        }
+
+        card_col = card_col.push(
+            row![watch_input, add_input_btn]
+                .spacing(8)
+                .align_y(Alignment::Center),
+        );
+
+        // Liste der eingetragenen Ordner
+        if watched_folders.is_empty() {
+            card_col = card_col.push(
+                text(pick(
+                    lang,
+                    "Noch keine überwachten Ordner eingetragen. Bereits verarbeitete Videos, erzeugte Ausgaben, Einträge auf der Merkliste sowie gerade noch kopierte Dateien werden automatisch übersprungen.",
+                    "No watched folders added yet. Already processed videos, generated outputs, skip-list entries, and files still being written are skipped automatically.",
+                ))
+                .size(11)
+                .color(tokens.text_muted),
+            );
+        } else {
+            let mut list_col = Column::new().spacing(6);
+            for folder in watched_folders {
+                let status_text: Element<'a, QueueMsg> = if let Some(err) = &folder.last_error {
+                    text(err.as_str()).size(11).color(tokens.status_err).into()
+                } else if let Some(ts) = &folder.last_scanned_at {
+                    let time_str = format_local_time_short(ts);
+                    let summary = if folder.last_new_count > 0 {
+                        format!(
+                            "{} {time_str} · +{} {} ({} {})",
+                            pick(lang, "Zuletzt:", "Last:"),
+                            folder.last_new_count,
+                            pick(lang, "neu", "new"),
+                            folder.last_total_files,
+                            pick(lang, "Videos", "videos"),
+                        )
+                    } else {
+                        format!(
+                            "{} {time_str} · {} ({} {})",
+                            pick(lang, "Zuletzt:", "Last:"),
+                            pick(lang, "Keine neuen Videos", "No new videos"),
+                            folder.last_total_files,
+                            pick(lang, "Videos", "videos"),
+                        )
+                    };
+                    text(summary).size(11).color(tokens.text_muted).into()
+                } else {
+                    text(pick(lang, "Noch nicht geprüft", "Not checked yet"))
+                        .size(11)
+                        .color(tokens.text_muted)
+                        .into()
+                };
+
+                let folder_id_toggle = folder.id.clone();
+                let folder_id_scan = folder.id.clone();
+                let folder_id_remove = folder.id.clone();
+                let folder_path_open = folder.path.clone();
+
+                let mut scan_one_btn = button(render_icon(Icon::Refresh, 13.0, tokens.text_muted))
+                    .padding(4)
+                    .style(icon_button_style(tokens));
+                if !busy {
+                    scan_one_btn = scan_one_btn.on_press(QueueMsg::WatchScanFolderNow(folder_id_scan));
+                }
+
+                let open_btn = button(render_icon(Icon::FolderOpen, 13.0, tokens.text_muted))
+                    .padding(4)
+                    .style(icon_button_style(tokens))
+                    .on_press(QueueMsg::RevealPath(folder_path_open));
+
+                let remove_btn = button(render_icon(Icon::Trash, 13.0, tokens.status_err))
+                    .padding(4)
+                    .style(icon_button_style(tokens))
+                    .on_press(QueueMsg::WatchRemoveFolder(folder_id_remove));
+
+                let row_content = row![
+                    checkbox(folder.enabled)
+                        .size(15)
+                        .style(checkbox_style(tokens))
+                        .on_toggle(move |val| QueueMsg::WatchToggleFolder(
+                            folder_id_toggle.clone(),
+                            val
+                        )),
+                    column![
+                        text(&folder.path)
+                            .size(12)
+                            .font(MONO_FONT)
+                            .color(if folder.enabled {
+                                tokens.text
+                            } else {
+                                tokens.text_muted
+                            }),
+                        status_text,
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill),
+                    tooltip_wrap(
+                        scan_one_btn,
+                        pick(lang, "Diesen Ordner jetzt prüfen", "Check this folder now"),
+                        tokens,
+                    ),
+                    tooltip_wrap(
+                        open_btn,
+                        pick(lang, "Im Explorer öffnen", "Open in Explorer"),
+                        tokens,
+                    ),
+                    tooltip_wrap(
+                        remove_btn,
+                        pick(
+                            lang,
+                            "Aus Überwachung entfernen (löscht keine Dateien)",
+                            "Remove from watched folders (does not delete files)"
+                        ),
+                        tokens,
+                    ),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center);
+
+                list_col = list_col.push(
+                    container(row_content)
+                        .width(Length::Fill)
+                        .padding([7, 10])
+                        .style(subtle_card_style(tokens)),
+                );
+            }
+            card_col = card_col.push(list_col);
+        }
+    }
+
+    container(card_col)
+        .width(Length::Fill)
+        .padding([10, 14])
+        .style(card_style(tokens))
+        .into()
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
     state: &'a QueueViewState,
     jobs: &'a [QueueJob],
+    watched_folders: &'a [WatchedFolder],
+    settings: &'a AppSettings,
     scanning: bool,
+    watch_scanning: bool,
     scan_progress: Option<&'a ScanProgress>,
     last_scan_report: Option<&'a ScanReport>,
+    last_watch_report: Option<&'a WatchCycleReport>,
     output_path_by_source: &'a HashMap<String, String>,
     anim_phase: f32,
     lang: AppLanguage,
@@ -249,10 +702,21 @@ pub fn view<'a>(
     .padding([12, 16])
     .style(dropzone_card_style(tokens, state.is_drag_over));
 
-    let mut root = Column::new().spacing(14).push(header);
+    let mut root = Column::new().spacing(14).push(header).push(
+        watched_folders_card(
+            state,
+            watched_folders,
+            settings,
+            scanning,
+            watch_scanning,
+            last_watch_report,
+            lang,
+            tokens,
+        ),
+    );
 
     // Live-Scan-Fortschritt
-    if scanning && let Some(prog) = scan_progress {
+    if (scanning || watch_scanning) && let Some(prog) = scan_progress {
         let is_discovering = prog.phase == ScanPhase::Discovering;
         let (title_text, right_text, pct_opt) = if is_discovering {
             (
@@ -370,6 +834,20 @@ pub fn view<'a>(
             pick(lang, "Merkliste", "Skip list"),
             rep.skipped_cached_count,
         );
+        if rep.skipped_processed_count > 0 {
+            details.push_str(&format!(
+                " · {}: {}",
+                pick(lang, "Bereits verarbeitet", "Already processed"),
+                rep.skipped_processed_count
+            ));
+        }
+        if rep.skipped_unstable_count > 0 {
+            details.push_str(&format!(
+                " · {}: {}",
+                pick(lang, "Noch in Bearbeitung", "Still writing"),
+                rep.skipped_unstable_count
+            ));
+        }
         if rep.skipped_tiny_count > 0 {
             details.push_str(&format!(
                 " · {}: {}",

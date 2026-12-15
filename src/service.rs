@@ -10,12 +10,12 @@ use crate::error::AppError;
 use crate::media::encoders;
 use crate::media::ffprobe::{self, ProbeResult};
 use crate::media::nas_lock::NasIoLock;
-use crate::media::scanner::{self, ScanProgress, ScanReport};
+use crate::media::scanner::{self, ScanOptions, ScanProgress, ScanReport};
 use crate::media::staging::{CleanupReport, StagingManager};
 use crate::media::tools::{self, ToolDownloadResult, ToolsStatus};
 use crate::models::{
     AppInfo, AppSettings, DashboardSummary, EncoderCapabilities, HardwareSnapshot, JobHistoryEntry,
-    QueueJob, SchedulerSnapshot, SkipListEntry,
+    QueueJob, SchedulerSnapshot, SchedulerState, SkipListEntry, WatchCycleReport, WatchedFolder,
 };
 use crate::scheduler::SchedulerEngine;
 
@@ -166,6 +166,105 @@ impl AppCore {
 
     pub async fn get_skip_list(&self) -> Result<Vec<SkipListEntry>, AppError> {
         run_db(&self.db, |db| db.list_skip_entries()).await
+    }
+
+    pub async fn get_watched_folders(&self) -> Result<Vec<WatchedFolder>, AppError> {
+        run_db(&self.db, |db| db.list_watched_folders()).await
+    }
+
+    pub async fn add_watched_folder(&self, path: String) -> Result<WatchedFolder, AppError> {
+        run_db(&self.db, move |db| db.add_watched_folder(&path)).await
+    }
+
+    pub async fn remove_watched_folder(&self, id: String) -> Result<bool, AppError> {
+        run_db(&self.db, move |db| db.remove_watched_folder(&id)).await
+    }
+
+    pub async fn set_watched_folder_enabled(
+        &self,
+        id: String,
+        enabled: bool,
+    ) -> Result<bool, AppError> {
+        run_db(&self.db, move |db| {
+            db.set_watched_folder_enabled(&id, enabled)
+        })
+        .await
+    }
+
+    /// Prüft einen bestimmten oder alle aktiven überwachten Ordner intelligent auf neue,
+    /// noch nicht verarbeitete Videos und startet bei Bedarf den Scheduler.
+    pub async fn scan_watched_folders(
+        &self,
+        only_folder_id: Option<String>,
+        progress_tx: Option<mpsc::UnboundedSender<ScanProgress>>,
+    ) -> Result<WatchCycleReport, AppError> {
+        let settings = run_db(&self.db, |db| db.get_settings()).await?;
+        let all_folders = run_db(&self.db, |db| db.list_watched_folders()).await?;
+
+        let targets: Vec<WatchedFolder> = match only_folder_id {
+            Some(ref id) => all_folders.into_iter().filter(|f| &f.id == id).collect(),
+            None => all_folders.into_iter().filter(|f| f.enabled).collect(),
+        };
+
+        let mut cycle = WatchCycleReport::default();
+        let options = ScanOptions {
+            min_file_age_secs: Some(settings.watch_stability_secs),
+        };
+
+        for folder in targets {
+            cycle.folders_checked += 1;
+            let path = PathBuf::from(folder.path.trim());
+            let tx_clone = progress_tx.clone();
+
+            match scanner::scan_folder_with_options(
+                &path,
+                &self.db,
+                &self.nas_lock,
+                &settings,
+                options,
+                move |progress| {
+                    if let Some(tx) = &tx_clone {
+                        let _ = tx.send(progress);
+                    }
+                },
+            )
+            .await
+            {
+                Ok(report) => {
+                    cycle.total_enqueued += report.enqueued_count;
+                    cycle.total_skipped_processed += report.skipped_processed_count;
+                    cycle.total_skipped_unstable += report.skipped_unstable_count;
+                    let folder_id = folder.id.clone();
+                    let enq = report.enqueued_count as i64;
+                    let total = report.scanned_files as i64;
+                    let _ = run_db(&self.db, move |db| {
+                        db.update_watched_folder_scan_result(&folder_id, enq, total, None)
+                    })
+                    .await;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    cycle.folders_failed += 1;
+                    cycle.errors.push(format!("{}: {msg}", folder.path));
+                    let folder_id = folder.id.clone();
+                    let msg_db = msg.clone();
+                    let _ = run_db(&self.db, move |db| {
+                        db.update_watched_folder_scan_result(&folder_id, 0, 0, Some(&msg_db))
+                    })
+                    .await;
+                }
+            }
+        }
+
+        if cycle.total_enqueued > 0
+            && settings.watch_auto_start
+            && self.scheduler.snapshot().state == SchedulerState::Idle
+            && self.scheduler.start().is_ok()
+        {
+            cycle.auto_started = true;
+        }
+
+        Ok(cycle)
     }
 
     pub async fn check_tools(&self) -> Result<ToolsStatus, AppError> {
@@ -401,6 +500,8 @@ pub fn normalize_settings(mut settings: AppSettings) -> AppSettings {
     settings.xpsnr_target = settings.xpsnr_target.clamp(25.0, 60.0);
     settings.min_savings_percent = settings.min_savings_percent.clamp(0.0, 90.0);
     settings.ramdisk_reserve_mb = settings.ramdisk_reserve_mb.clamp(256, 65536);
+    settings.watch_interval_mins = settings.watch_interval_mins.clamp(1, 1440);
+    settings.watch_stability_secs = settings.watch_stability_secs.clamp(0, 3600);
 
     settings
 }

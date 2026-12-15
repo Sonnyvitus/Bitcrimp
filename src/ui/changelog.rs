@@ -43,6 +43,32 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.5.0",
+        date: "2026-12-15",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Dauerhafte, intelligente Ordner-Überwachung direkt in der Warteschlange: erkennt zuverlässig neue, noch nicht verarbeitete Videos und schont NAS sowie laufende Downloads.",
+            "Permanent, smart folder watching right in the Queue: reliably detects new, unprocessed videos while protecting your NAS and active downloads.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Added,
+            items: &[
+                LocalizedText::new(
+                    "Überwachte Ordner in der Warteschlange: Lokale Ordner und NAS-/SMB-Freigaben dauerhaft eintragen, einzeln aktivieren/pausieren und im wählbaren Intervall (5 / 15 / 30 / 60 Min.), beim Start oder per „Jetzt prüfen“ überwachen.",
+                    "Watched folders in Queue: permanently add local or NAS/SMB folders, toggle each folder individually, and scan automatically on a schedule (5 / 15 / 30 / 60 min), on startup, or on demand.",
+                ),
+                LocalizedText::new(
+                    "Intelligenter Abgleich & Schreibschutz: Bereits verarbeitete Videos (auch Testmodus-Originale und erzeugte Ausgabedateien), Merklisten-Einträge und frisch geschriebene Dateien (< 30 s Ruhezeit) werden automatisch übersprungen.",
+                    "Smart deduplication & write protection: already processed videos (including dry-run originals and generated outputs), skip-list items, and freshly modified files (< 30 s settle time) are skipped automatically.",
+                ),
+                LocalizedText::new(
+                    "Optionaler Auto-Start: Neue Videos landen standardmäßig sicher in der Warteschlange; auf Wunsch startet der Schalter „Automatisch starten“ die Verarbeitung direkt mit.",
+                    "Optional auto-start: newly detected videos are safely queued by default, with an optional 'Auto-start' toggle to begin processing immediately.",
+                ),
+            ],
+        }],
+    },
+    ChangelogRelease {
         version: "1.4.0",
         date: "2026-12-13",
         is_preview: false,
