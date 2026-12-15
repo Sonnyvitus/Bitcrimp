@@ -34,7 +34,12 @@ pub const RAM_SOURCE_BUFFER_RESERVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Container-Endungen, die FFmpeg ohne Rückwärts-Seek zuverlässig über `pipe:0` demuxt.
 const PIPE_FRIENDLY_EXTENSIONS: &[&str] = &["mkv", "ts", "m2ts", "webm", "flv", "mpg", "mpeg", "vob"];
 
-/// Prüft, ob ein Container direkt (ohne Remux) über `pipe:0` eingelesen werden kann.
+/// Prüft anhand der Magic-Bytes (`0x1A 0x45 0xDF 0xA3`), ob der Puffer tatsächlich mit einem Matroska/EBML-Header beginnt.
+pub fn has_matroska_ebml_header(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])
+}
+
+/// Prüft, ob ein Container direkt (ohne Remux) über `pipe:0` eingelesen werden kann (Fallback anhand Dateiendung).
 pub fn is_pipe_friendly_container(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -42,13 +47,27 @@ pub fn is_pipe_friendly_container(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Prüft, ob eine Datei ohne Untertitel verlustfrei beim Einlesen nach Matroska gestreamt werden kann.
+/// Prüft anhand des echten Container-Formats aus `ffprobe` (oder Endungs-Fallback),
+/// ob die Datei ohne vorherigen Remux direkt über `pipe:0` gelesen werden kann.
+pub fn is_pipe_friendly_container_for_probe(path: &Path, probe: &ProbeResult) -> bool {
+    if probe.format_name.is_some() {
+        return probe.is_pipe_friendly_format();
+    }
+    is_pipe_friendly_container(path)
+}
+
+/// Prüft, ob eine MP4/MOV-Datei ohne Untertitel verlustfrei beim Einlesen nach Matroska gestreamt werden kann
+/// (erkennt auch MP4-Container mit falscher Dateiendung wie `.mkv`).
 fn is_stream_remuxable_mp4(path: &Path, probe: &ProbeResult) -> bool {
-    probe.subtitle_count == 0
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov"))
+    if probe.subtitle_count != 0 {
+        return false;
+    }
+    if probe.format_name.is_some() {
+        return probe.is_mp4_mov_container();
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "mp4" | "m4v" | "mov"))
 }
 
 /// Entscheidet, ob die Quelldatei sicher im System-RAM gepuffert werden kann.
@@ -71,7 +90,7 @@ pub fn can_buffer_source_in_ram(
     }
 
     // Direkt pipe-fähig, ohnehin remux-pflichtig oder untertitelfreies MP4/MOV -> ab in den RAM!
-    is_pipe_friendly_container(source_path)
+    is_pipe_friendly_container_for_probe(source_path, probe)
         || needs_input_remux(source_path, probe, settings)
         || is_stream_remuxable_mp4(source_path, probe)
 }
@@ -158,10 +177,8 @@ where
         _ = wait_for_cancel(cancel_rx) => return Err(AppError::Cancelled),
     };
 
-    let is_mkv = source_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
+    // Nur `-f matroska` setzen, wenn der RAM-Puffer tatsächlich mit einem EBML-Header beginnt!
+    let is_mkv = has_matroska_ebml_header(&data);
 
     Ok((data, is_mkv, probe.clone()))
 }
@@ -762,6 +779,7 @@ mod tests {
             color_primaries: None,
             color_transfer: None,
             color_space: None,
+            format_name: None,
         }
     }
 
@@ -836,5 +854,53 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-i", "pipe:0"]));
         assert!(args.windows(2).any(|w| w == ["-cq", "26"]));
         assert_eq!(args.last().unwrap(), r"C:\Temp_Encode\out.av1.mkv");
+    }
+
+    #[test]
+    fn detects_mp4_disguised_as_mkv_and_ebml_magic_bytes() {
+        let settings = AppSettings::default();
+        let mut fake_mkv = mkv_probe(150 * 1024 * 1024);
+        fake_mkv.format_name = Some("mov,mp4,m4a,3gp,3g2,mj2".to_string());
+
+        // MP4-Container mit `.mkv`-Endung darf NICHT roh als Matroska gepipt werden
+        assert!(!is_pipe_friendly_container_for_probe(
+            Path::new("misnamed.mkv"),
+            &fake_mkv
+        ));
+        // Ohne Untertitel wird er stattdessen beim Einlesen verlustfrei als Matroska in den RAM gemuxt
+        assert!(is_stream_remuxable_mp4(Path::new("misnamed.mkv"), &fake_mkv));
+        assert!(can_buffer_source_in_ram(
+            Path::new("misnamed.mkv"),
+            &fake_mkv,
+            &settings,
+            40 * 1024 * 1024 * 1024
+        ));
+
+        // Mit Untertiteln fällt er sicher auf Datei-Staging zurück (kein Pipe-Crash)
+        let mut fake_mkv_subs = fake_mkv.clone();
+        fake_mkv_subs.subtitle_count = 1;
+        assert!(!is_stream_remuxable_mp4(
+            Path::new("misnamed.mkv"),
+            &fake_mkv_subs
+        ));
+        assert!(!can_buffer_source_in_ram(
+            Path::new("misnamed.mkv"),
+            &fake_mkv_subs,
+            &settings,
+            40 * 1024 * 1024 * 1024
+        ));
+
+        // Echte Matroska-Datei bleibt direkt pipe-fähig
+        let mut real_mkv = mkv_probe(150 * 1024 * 1024);
+        real_mkv.format_name = Some("matroska,webm".to_string());
+        assert!(is_pipe_friendly_container_for_probe(
+            Path::new("real.mkv"),
+            &real_mkv
+        ));
+
+        // EBML-Magic-Bytes-Prüfung
+        assert!(has_matroska_ebml_header(&[0x1A, 0x45, 0xDF, 0xA3, 0x9F]));
+        assert!(!has_matroska_ebml_header(&[0x00, 0x00, 0x00, 0x18, b'f', b't', b'y', b'p']));
+        assert!(!has_matroska_ebml_header(&[]));
     }
 }

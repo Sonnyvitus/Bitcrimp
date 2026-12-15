@@ -162,6 +162,10 @@ pub fn needs_input_remux(path: &Path, probe: &ProbeResult, settings: &AppSetting
         return true;
     }
 
+    if probe.format_name.is_some() {
+        return probe.is_legacy_remux_format();
+    }
+
     path.extension()
         .and_then(|ext| ext.to_str())
         .map(|ext| LEGACY_REMUX_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
@@ -482,6 +486,7 @@ mod tests {
             color_primaries: None,
             color_transfer: None,
             color_space: None,
+            format_name: None,
         }
     }
 
@@ -563,6 +568,15 @@ mod tests {
         assert!(needs_input_remux(
             Path::new("old.vob"),
             &normal_probe,
+            &settings
+        ));
+
+        // Echter Container-Typ aus ffprobe hat Vorrang vor einer irreführenden Dateiendung
+        let mut disguised_avi = probe_fixture(false, 0);
+        disguised_avi.format_name = Some("avi".to_string());
+        assert!(needs_input_remux(
+            Path::new("disguised.mkv"),
+            &disguised_avi,
             &settings
         ));
     }

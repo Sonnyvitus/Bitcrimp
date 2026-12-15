@@ -1281,6 +1281,7 @@ mod tests {
             color_primaries: None,
             color_transfer: None,
             color_space: None,
+            format_name: None,
         }
     }
 

@@ -57,6 +57,43 @@ pub struct ProbeResult {
     pub color_transfer: Option<String>,
     #[serde(default)]
     pub color_space: Option<String>,
+    #[serde(default)]
+    pub format_name: Option<String>,
+}
+
+impl ProbeResult {
+    fn format_tokens(&self) -> impl Iterator<Item = &str> {
+        self.format_name
+            .as_deref()
+            .into_iter()
+            .flat_map(|s| s.split(','))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// True, wenn der echte Container laut `ffprobe` Matroska oder WebM ist.
+    pub fn is_matroska_container(&self) -> bool {
+        self.format_tokens()
+            .any(|t| matches!(t, "matroska" | "webm"))
+    }
+
+    /// True, wenn der echte Container laut `ffprobe` MP4/MOV/M4V/3GP ist (auch bei falscher Dateiendung wie `.mkv`).
+    pub fn is_mp4_mov_container(&self) -> bool {
+        self.format_tokens()
+            .any(|t| matches!(t, "mp4" | "mov" | "m4v" | "3gp" | "3g2"))
+    }
+
+    /// True, wenn der echte Container ohne Rückwärts-Seek zuverlässig über `pipe:0` gelesen werden kann.
+    pub fn is_pipe_friendly_format(&self) -> bool {
+        self.format_tokens()
+            .any(|t| matches!(t, "matroska" | "webm" | "mpegts" | "flv" | "mpeg" | "mpegvideo"))
+    }
+
+    /// True, wenn der echte Container ein Legacy-Format ist, das vorab sauber nach Matroska gemuxt werden sollte.
+    pub fn is_legacy_remux_format(&self) -> bool {
+        self.format_tokens()
+            .any(|t| matches!(t, "asf" | "avi" | "flv" | "mpeg" | "mpegvideo"))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +130,7 @@ struct RawDisposition {
 
 #[derive(Debug, Deserialize)]
 struct RawFormat {
+    format_name: Option<String>,
     duration: Option<String>,
     bit_rate: Option<String>,
     size: Option<String>,
@@ -178,6 +216,13 @@ pub fn parse_ffprobe_json(
         .as_deref()
         .and_then(parse_fraction)
         .or_else(|| video_stream.r_frame_rate.as_deref().and_then(parse_fraction));
+
+    let format_name = raw
+        .format
+        .as_ref()
+        .and_then(|f| f.format_name.as_deref())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
 
     let format_duration = raw
         .format
@@ -291,6 +336,7 @@ pub fn parse_ffprobe_json(
         color_primaries,
         color_transfer,
         color_space,
+        format_name,
     })
 }
 
@@ -499,5 +545,31 @@ mod tests {
             without_stderr_none,
             r"ffprobe fehlgeschlagen für 'Z:\media\broken.mkv': Exit-Code unbekannt"
         );
+    }
+
+    #[test]
+    fn parses_real_container_format_even_with_mismatched_extension() {
+        let json = r#"{
+            "streams": [
+                {
+                    "index": 0,
+                    "codec_type": "video",
+                    "codec_name": "h264",
+                    "width": 1280,
+                    "height": 720
+                }
+            ],
+            "format": {
+                "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+                "duration": "1802.6"
+            }
+        }"#;
+
+        let res = parse_ffprobe_json(json, Path::new("misnamed_mp4.mkv"), 144_635_649)
+            .expect("Misnamed MP4 JSON sollte gültig sein");
+        assert_eq!(res.format_name.as_deref(), Some("mov,mp4,m4a,3gp,3g2,mj2"));
+        assert!(res.is_mp4_mov_container());
+        assert!(!res.is_matroska_container());
+        assert!(!res.is_pipe_friendly_format());
     }
 }

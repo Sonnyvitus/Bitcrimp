@@ -43,6 +43,28 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.5.1",
+        date: "2026-12-15",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Falscher Alarm „Defekte Videodatei“ bei umbenannten MP4-Dateien behoben: Bitcrimp erkennt jetzt den echten Container statt nur der Dateiendung.",
+            "Fixed false 'Corrupt video file' errors for renamed MP4 files: Bitcrimp now detects the real container instead of relying on the file extension.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Fixed,
+            items: &[
+                LocalizedText::new(
+                    "MP4-Dateien mit .mkv-Endung: Werden jetzt anhand des echten Formats erkannt und beim Einlesen in den RAM verlustfrei nach Matroska umgepackt, statt fälschlich als defekt gemeldet zu werden.",
+                    "MP4 files with a .mkv extension: now detected by their real format and losslessly remuxed to Matroska while loading into RAM, instead of being wrongly reported as corrupt.",
+                ),
+                LocalizedText::new(
+                    "Zusätzliche Sicherheitsprüfung: Das Matroska-Format wird nur noch erzwungen, wenn die Datei tatsächlich mit einem Matroska-Header beginnt.",
+                    "Extra safety check: the Matroska input format is only forced when the file actually starts with a Matroska header.",
+                ),
+            ],
+        }],
+    },
+    ChangelogRelease {
         version: "1.5.0",
         date: "2026-12-15",
         is_preview: false,

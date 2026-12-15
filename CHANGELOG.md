@@ -4,6 +4,14 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.5.1] – 2026-12-15
+
+> Falscher Alarm „Defekte Videodatei“ bei umbenannten MP4-Dateien behoben: Bitcrimp erkennt jetzt den echten Container statt nur der Dateiendung.
+
+### 🐛 Behoben
+- **MP4-Dateien mit `.mkv`-Endung:** Videos, die intern ein MP4-Container sind, aber `.mkv` heißen, wurden beim RAM-Encode fälschlich als Matroska eingelesen und als „Defekte Videodatei“ gemeldet. Bitcrimp liest jetzt das echte Format per `ffprobe` aus und packt solche Dateien beim Einlesen verlustfrei nach Matroska um.
+- **Zusätzliche Sicherheitsprüfung:** Das Matroska-Format wird nur noch erzwungen, wenn die Datei tatsächlich mit einem Matroska-Header beginnt.
+
 ## [1.5.0] – 2026-12-15
 
 > Dauerhafte, intelligente Ordner-Überwachung direkt in der Warteschlange – findet neue, noch unverarbeitete Videos automatisch und schont NAS sowie laufende Downloads.
