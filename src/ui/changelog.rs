@@ -43,6 +43,22 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.5.6",
+        date: "2026-12-19",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Fehlende Schreibrechte im Ordner werden vor dem Kodieren erkannt.",
+            "Missing write permission in the folder is detected before encoding.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Changed,
+            items: &[LocalizedText::new(
+                "Vor dem Kodieren prüft Bitcrimp, ob es im Ordner der Quelldatei schreiben darf, und nennt sonst den betroffenen Ordner, statt nach dem Encoding mit „Zugriff verweigert“ zu scheitern.",
+                "Before encoding, Bitcrimp checks write access to the source folder and names the folder otherwise, instead of failing with 'access denied' after encoding.",
+            )],
+        }],
+    },
+    ChangelogRelease {
         version: "1.5.5",
         date: "2026-12-19",
         is_preview: false,

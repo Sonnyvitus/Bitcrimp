@@ -509,6 +509,7 @@ where
             source_path.display()
         )));
     }
+    safe_replace::ensure_source_dir_writable(source_path, settings)?;
 
     let lang = settings.language;
 

@@ -4,6 +4,13 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.5.6] – 2026-12-19
+
+> Fehlende Schreibrechte im Ordner werden jetzt vor dem Kodieren erkannt, statt erst nach minutenlangem Encoding.
+
+### 🔧 Verbessert
+- **Schreibrecht-Prüfung vor dem Kodieren:** Darf Bitcrimp im Ordner der Quelldatei nicht schreiben (z. B. NAS-Ordner mit Rechten 755), scheiterte das Ersetzen bisher erst nach dem ganzen Encoding mit „Zugriff verweigert“. Bei Tonfehlern sah es dann sogar wie ein gescheiterter Reparaturversuch aus. Jetzt prüft Bitcrimp vorher kurz mit einer Testdatei und meldet verständlich, welcher Ordner betroffen ist.
+
 ## [1.5.5] – 2026-12-19
 
 > Updates installieren sich wieder zuverlässig, auch wenn beim Klick auf „Installieren“ gerade Encodes laufen.

@@ -130,6 +130,47 @@ pub async fn verify_encoded_file(
     })
 }
 
+/// Prüft vor dem Kodieren, ob Bitcrimp im Ordner der Quelldatei schreiben und löschen darf
+/// (nur wenn Originale ersetzt werden). Sonst liefe das ganze Encoding umsonst und scheiterte
+/// erst beim Ersetzen mit „Zugriff verweigert“, z. B. bei NAS-Ordnern mit Rechten 755.
+pub fn ensure_source_dir_writable(source_path: &Path, settings: &AppSettings) -> Result<(), AppError> {
+    if settings.dry_run || !settings.replace_originals {
+        return Ok(());
+    }
+    let Some(dir) = source_path.parent() else {
+        return Ok(());
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = dir.join(format!(".bitcrimp-schreibtest-{}-{nanos}.tmp", std::process::id()));
+    let result = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .and_then(|file| {
+            drop(file);
+            std::fs::remove_file(&probe)
+        });
+    match result {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            let _ = std::fs::remove_file(&probe);
+            Err(AppError::Internal(format!(
+                "Kein Schreibrecht im Ordner '{}': Das Original kann dort nicht ersetzt werden. \
+                 Ordnerrechte auf dem Server prüfen (die Freigabe-Benutzer brauchen Schreibrecht), \
+                 dann „Fehlgeschlagene erneut versuchen“.",
+                dir.display()
+            )))
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&probe);
+            Err(AppError::Io(e))
+        }
+    }
+}
+
 fn build_dry_run_target(source_path: &Path, settings: &AppSettings) -> Result<PathBuf, AppError> {
     let stem = source_path
         .file_stem()
