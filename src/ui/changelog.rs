@@ -43,6 +43,22 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.5.10",
+        date: "2026-12-19",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Lange Dateinamen und Pfade bleiben in ihrer Spalte, auch bei kleinem Fenster.",
+            "Long file names and paths stay inside their column, even in a small window.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Fixed,
+            items: &[LocalizedText::new(
+                "Überlappende Dateinamen bei kleinem Fenster: Namen brechen notfalls im Wort um, die zweite Zeile zeigt nur den Ordner und wird an der Spaltenkante abgeschnitten (voller Pfad im Tooltip).",
+                "Overlapping file names in a small window: names now wrap inside words if needed, the second line shows only the folder and is clipped at the column edge (full path in the tooltip).",
+            )],
+        }],
+    },
+    ChangelogRelease {
         version: "1.5.9",
         date: "2026-12-19",
         is_preview: false,

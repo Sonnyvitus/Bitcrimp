@@ -4,6 +4,13 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.5.10] – 2026-12-19
+
+> Lange Dateinamen und Pfade bleiben in ihrer Spalte, auch wenn das Fenster klein ist.
+
+### 🐛 Behoben
+- **Überlappende Dateinamen bei kleinem Fenster:** Lange Pfade ohne Leerzeichen liefen in Verlauf und Warteschlange über ihre Spalte hinaus in die Nachbarspalten. Dateinamen brechen jetzt notfalls mitten im Wort um. Die zweite Zeile zeigt nur noch den Ordner, einzeilig und an der Spaltenkante abgeschnitten (der volle Pfad steht im Tooltip). Im Dashboard schieben lange Dateinamen die Werte rechts nicht mehr zusammen.
+
 ## [1.5.9] – 2026-12-19
 
 > Neuer Standard für das Qualitätsziel: VMAF 95 statt 95,5.

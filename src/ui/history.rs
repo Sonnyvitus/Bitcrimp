@@ -1,6 +1,7 @@
 use iced::widget::{
     Column, Row, Space, button, column, container, pick_list, row, text, text_input,
 };
+use iced::widget::text::Wrapping;
 use iced::{Alignment, Element, Length};
 
 use crate::models::{
@@ -626,13 +627,22 @@ pub fn view<'a>(
 
                     let file_col = column![
                         tooltip_wrap(
-                            text(&item.file_name).size(12).color(tokens.text),
+                            text(&item.file_name)
+                                .size(12)
+                                .color(tokens.text)
+                                .wrapping(Wrapping::WordOrGlyph),
                             item.source_path.clone(),
                             tokens,
                         ),
                         tooltip_wrap(
-                            button(text(target_path.clone()).size(11))
+                            button(
+                                text(crate::ui::widgets::parent_folder(&target_path))
+                                    .size(11)
+                                    .wrapping(Wrapping::None),
+                            )
                                 .padding(0)
+                                .width(Length::Fill)
+                                .clip(true)
                                 .style(link_button_style(tokens))
                                 .on_press(HistoryMsg::RevealPath(target_path.clone())),
                             pick(
@@ -804,7 +814,7 @@ pub fn view<'a>(
                                         .color(tokens.text_muted),
                                 )
                                 .width(Length::Fixed(116.0)),
-                                container(file_col).width(Length::FillPortion(4)),
+                                container(file_col).width(Length::FillPortion(4)).clip(true),
                                 container(old_new_cell).width(Length::Fixed(122.0)),
                                 container(savings_cell).width(Length::Fixed(116.0)),
                                 container(cq_cell).width(Length::Fixed(96.0)),
@@ -957,11 +967,17 @@ pub fn view<'a>(
 
                     let file_col = column![
                         tooltip_wrap(
-                            text(&item.file_name).size(12).color(tokens.text),
+                            text(&item.file_name)
+                                .size(12)
+                                .color(tokens.text)
+                                .wrapping(Wrapping::WordOrGlyph),
                             item.source_path.clone(),
                             tokens,
                         ),
-                        text(detail).size(11).color(tokens.text_muted),
+                        text(detail)
+                            .size(11)
+                            .color(tokens.text_muted)
+                            .wrapping(Wrapping::WordOrGlyph),
                     ]
                     .spacing(2);
 
@@ -1000,7 +1016,7 @@ pub fn view<'a>(
                     table_col = table_col.push(
                         container(
                             row![
-                                container(file_col).width(Length::FillPortion(4)),
+                                container(file_col).width(Length::FillPortion(4)).clip(true),
                                 container(badge(
                                     format_skip_reason(item.reason, lang),
                                     skip_tone,

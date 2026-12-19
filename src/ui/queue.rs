@@ -4,6 +4,7 @@ use chrono::{DateTime, Local};
 use iced::widget::{
     Column, Row, Space, button, checkbox, column, container, pick_list, row, text, text_input,
 };
+use iced::widget::text::Wrapping;
 use iced::{Alignment, Element, Length};
 
 use crate::media::scanner::{ScanPhase, ScanProgress, ScanReport};
@@ -1349,14 +1350,26 @@ pub fn view<'a>(
             if job.priority > 0 {
                 file_title = file_title.push(render_icon(Icon::Star, 12.0, tokens.status_warn));
             }
-            file_title = file_title.push(text(&job.file_name).size(12).color(tokens.text));
+            file_title = file_title.push(
+                text(&job.file_name)
+                    .size(12)
+                    .color(tokens.text)
+                    .width(Length::Fill)
+                    .wrapping(Wrapping::WordOrGlyph),
+            );
 
             let sub_line: Element<'a, QueueMsg> = if job.status == QueueStatus::Completed
                 && let Some(out_p) = output_path
             {
                 tooltip_wrap(
-                    button(text(out_p.clone()).size(11))
+                    button(
+                        text(crate::ui::widgets::parent_folder(&out_p))
+                            .size(11)
+                            .wrapping(Wrapping::None),
+                    )
                         .padding(0)
+                        .width(Length::Fill)
+                        .clip(true)
                         .style(link_button_style(tokens))
                         .on_press(QueueMsg::RevealPath(out_p)),
                     pick(lang, "Im Windows Explorer öffnen", "Open in Windows Explorer"),
@@ -1365,6 +1378,7 @@ pub fn view<'a>(
             } else {
                 text(&job.folder_group)
                     .size(11)
+                    .wrapping(Wrapping::WordOrGlyph)
                     .color(tokens.text_muted)
                     .into()
             };
@@ -1509,7 +1523,7 @@ pub fn view<'a>(
                 container(
                     row![
                         container(row_cb).width(Length::Fixed(28.0)),
-                        container(file_col).width(Length::FillPortion(4)),
+                        container(file_col).width(Length::FillPortion(4)).clip(true),
                         container(res_cell).width(Length::FillPortion(2)),
                         container(text(codec_txt).size(12).font(MONO_FONT).color(tokens.text_muted))
                             .width(Length::Fixed(70.0)),

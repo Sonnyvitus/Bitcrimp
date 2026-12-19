@@ -601,3 +601,24 @@ pub fn format_pct_label(value: f64, decimals: usize, lang: AppLanguage) -> Strin
         AppLanguage::En => format!("{num}%"),
     }
 }
+
+/// Ordner einer Datei für die zweite Zeile in Tabellen (der Dateiname steht schon darüber).
+pub fn parent_folder(path: &str) -> String {
+    std::path::Path::new(path)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty())
+        .unwrap_or_else(|| path.to_string())
+}
+
+#[cfg(test)]
+mod parent_folder_tests {
+    use super::parent_folder;
+
+    #[test]
+    fn shows_folder_without_file_name() {
+        assert_eq!(parent_folder(r"\\NAS\data\media\Film.mkv"), r"\\NAS\data\media");
+        assert_eq!(parent_folder(r"C:\Videos\a.mp4"), r"C:\Videos");
+        assert_eq!(parent_folder("a.mp4"), "a.mp4");
+    }
+}

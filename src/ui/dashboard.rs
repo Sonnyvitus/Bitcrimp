@@ -1,4 +1,5 @@
 use iced::widget::{Column, Row, Space, button, column, container, row, text};
+use iced::widget::text::Wrapping;
 use iced::{Alignment, Color, Element, Length};
 
 use crate::models::{
@@ -789,7 +790,11 @@ fn worker_row<'a>(
 
     let mut left_info = row![
         badge(format!("#{}", w.slot_id), Tone::Neutral, tokens),
-        text(&w.file_name).size(12).color(tokens.text),
+        text(&w.file_name)
+            .size(12)
+            .color(tokens.text)
+            .width(Length::Fill)
+            .wrapping(Wrapping::WordOrGlyph),
     ]
     .spacing(8)
     .align_y(Alignment::Center)
