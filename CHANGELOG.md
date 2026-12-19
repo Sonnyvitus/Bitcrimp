@@ -4,6 +4,22 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.5.7] – 2026-12-19
+
+> Alte SD-Videos werden wieder fair bewertet und verlieren beim Kodieren keine Bilder mehr.
+
+### 🐛 Behoben
+- **Verlorene Bilder bei alten WMV/ASF-Dateien:** Meldet eine Datei eine falsche Bildrate (z. B. 29 statt 29,97), hat ffmpeg im fertigen Video Bilder verworfen, um auf die gemeldete Rate zu kommen. Gemessen an einer max-hardcore-Datei: 550 von 17.303 Bildern (3 %). Jetzt wird jedes Bild 1:1 übernommen, wie es ab-av1 schon immer macht.
+- **Unsinnige VMAF-Werte um 15:** Dieselbe Ursache hat in der Voranalyse Encode und Original gegeneinander verschoben. Solche Videos galten als „VMAF unerreichbar“, obwohl die Qualität stimmte.
+
+### 🔧 Verbessert
+- **SD-Videos werden in echter Größe gemessen:** Für VMAF wird nur noch höchstens 1,5-fach hochgerechnet (720p → 1080p, 1440p → 4K). Bei kleineren Videos hat die Hochrechnung vor allem Blöcke und Rauschen der alten Quelle vergrößert. VMAF 95,5 war dann nur mit Dateien erreichbar, die größer waren als das Original.
+
+  | 320×240-WMV, Ziel VMAF 95,5 | Ergebnis |
+  |---|---|
+  | auf 1080p hochgerechnet (bisher) | unerreichbar oder bis zu 3× so groß |
+  | echte Größe (jetzt) | 6–41 % kleiner |
+
 ## [1.5.6] – 2026-12-19
 
 > Fehlende Schreibrechte im Ordner werden jetzt vor dem Kodieren erkannt, statt erst nach minutenlangem Encoding.

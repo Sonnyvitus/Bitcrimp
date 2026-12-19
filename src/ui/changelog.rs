@@ -43,6 +43,37 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.5.7",
+        date: "2026-12-19",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Alte SD-Videos werden fair bewertet und verlieren keine Bilder mehr.",
+            "Old SD videos are rated fairly and no longer lose frames.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[
+                    LocalizedText::new(
+                        "Bei Dateien mit falsch gemeldeter Bildrate (alte WMV/ASF) verwarf ffmpeg im fertigen Video Bilder (bis 3 %). Jetzt wird jedes Bild 1:1 übernommen.",
+                        "For files with a wrongly reported frame rate (old WMV/ASF), ffmpeg dropped frames in the final video (up to 3%). Every frame is now kept 1:1.",
+                    ),
+                    LocalizedText::new(
+                        "Dieselbe Ursache verschob in der Voranalyse Encode und Original (VMAF um 15), solche Videos galten fälschlich als „VMAF unerreichbar“.",
+                        "The same cause misaligned encode and original in the pre-analysis (VMAF around 15), so such videos were wrongly marked 'VMAF unreachable'.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[LocalizedText::new(
+                    "VMAF rechnet nur noch höchstens 1,5-fach hoch (720p → 1080p). SD-Videos werden in echter Größe gemessen, statt dass vergrößerte Blöcke alter Quellen jede Ersparnis verhindern.",
+                    "VMAF now upscales by at most 1.5x (720p → 1080p). SD videos are measured at their real size instead of magnified source blocking preventing any savings.",
+                )],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.5.6",
         date: "2026-12-19",
         is_preview: false,

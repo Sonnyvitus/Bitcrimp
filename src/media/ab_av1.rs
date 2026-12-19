@@ -517,12 +517,17 @@ pub fn build_crf_search_args(
     let duration = probe.map(|p| p.duration_secs).unwrap_or(0.0);
 
     // Gleiche VMAF-Messung wie die RAM-Voranalyse (`ram_crf::build_metric_filtergraph`):
-    // klassisches v0.6.1-Modell (4K-Variante ab 3000x1600). Das Hochrechnen kleiner Videos
-    // übernimmt ab-av1 selbst (`--vmaf-scale auto`, dieselbe Regel wie
-    // `ram_crf::vmaf_upscale_target`). Ohne festes Modell nähme ab-av1 ≥ 0.12 vmaf_v1.0.16.
+    // klassisches v0.6.1-Modell (4K-Variante ab 3000x1600). Hochgerechnet wird nur bis 1,5-fach
+    // (`ram_crf::vmaf_upscale_target`): Das übernimmt ab-av1 selbst (`--vmaf-scale auto`), für
+    // alles andere schalten wir es ab. Ohne festes Modell nähme ab-av1 ≥ 0.12 vmaf_v1.0.16.
     if settings.quality_metric == QualityMetric::Vmaf {
         let model = if is_4k { "vmaf_4k_v0.6.1" } else { "vmaf_v0.6.1" };
         args.extend(["--vmaf".to_string(), format!("model=version={model}")]);
+        if probe.is_some_and(|p| {
+            crate::media::ram_crf::vmaf_upscale_target(p.width, p.height, is_4k).is_none()
+        }) {
+            args.extend(["--vmaf-scale".to_string(), "none".to_string()]);
+        }
     }
 
     match settings.search_speed {
@@ -1596,7 +1601,7 @@ mod tests {
         assert!(!thorough.contains(&"--min-crf".to_string()));
         // Gleiches VMAF-Modell wie die RAM-Voranalyse, ohne Hochskalieren
         assert!(thorough.windows(2).any(|w| w == ["--vmaf", "model=version=vmaf_4k_v0.6.1"]));
-        assert!(!thorough.contains(&"--vmaf-scale".to_string()));
+        assert!(thorough.windows(2).any(|w| w == ["--vmaf-scale", "none"]));
 
         let probe_sd = ProbeResult {
             width: 640,
@@ -1612,7 +1617,24 @@ mod tests {
             Some(&probe_sd),
         );
         assert!(sd.windows(2).any(|w| w == ["--vmaf", "model=version=vmaf_v0.6.1"]));
-        assert!(!sd.contains(&"--vmaf-scale".to_string()));
+        // SD in echter Größe messen, wie die RAM-Voranalyse
+        assert!(sd.windows(2).any(|w| w == ["--vmaf-scale", "none"]));
+
+        let probe_720 = ProbeResult {
+            width: 1280,
+            height: 720,
+            ..probe_4k.clone()
+        };
+        let hd720 = build_crf_search_args(
+            Path::new("in.mkv"),
+            Path::new("tmp"),
+            enc(VideoCodec::Av1, EncoderBackend::Nvenc),
+            &settings,
+            false,
+            Some(&probe_720),
+        );
+        // 720p rechnet ab-av1 selbst auf 1080p hoch (auto)
+        assert!(!hd720.contains(&"--vmaf-scale".to_string()));
     }
 
     #[test]

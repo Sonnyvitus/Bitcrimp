@@ -454,6 +454,12 @@ pub fn build_ffmpeg_sample_encode_args(
     };
 
     args.extend([
+        // Jedes dekodierte Bild 1:1 durchreichen. Ohne das nimmt ffmpeg für Matroska eine feste
+        // Bildrate aus `r_frame_rate` an und verwirft bzw. verdoppelt Bilder, wenn die Quelle davon
+        // abweicht (alte WMV/ASF: 29/1 gemeldet, echt 29,97). Das verschiebt die VMAF-Paarung
+        // (Werte um 15) und kostet im fertigen Encode Bilder. ab-av1 macht es genauso.
+        "-fps_mode".to_string(),
+        "passthrough".to_string(),
         "-c:v".to_string(),
         encoder.ffmpeg_name.to_string(),
         "-pix_fmt".to_string(),
@@ -729,6 +735,15 @@ pub fn vmaf_upscale_target(width: i32, height: i32, is_4k: bool) -> Option<(i32,
         }
         (1920, 1080)
     };
+    // Höchstens 1,5-fach hochrechnen (720p → 1080p, 1440p → 4K). Kleinere Videos (SD, 540p) werden
+    // in ihrer echten Größe gemessen: Stärkeres Hochrechnen vergrößert vor allem die Blöcke und das
+    // Rauschen alter Quellen. AV1 müsste die dann Bild für Bild nachbauen, und VMAF 95,5 wäre nur
+    // mit einer Datei erreichbar, die größer ist als das Original (gemessen an 320x240-WMVs:
+    // nativ 6–41 % Ersparnis, auf 1080p hochgerechnet bis zu dreimal so groß).
+    let factor = (f64::from(tw) / f64::from(width)).min(f64::from(th) / f64::from(height));
+    if factor > VMAF_MAX_UPSCALE {
+        return None;
+    }
     // wie ab-av1 `minimally_scale`: die knappere Seite auf die Zielgröße, die andere folgt
     if f64::from(height) / f64::from(th) > f64::from(width) / f64::from(tw) {
         Some((-1, th))
@@ -736,6 +751,9 @@ pub fn vmaf_upscale_target(width: i32, height: i32, is_4k: bool) -> Option<(i32,
         Some((tw, -1))
     }
 }
+
+/// Größter Faktor, um den ein Video für die VMAF-Messung hochgerechnet wird.
+pub const VMAF_MAX_UPSCALE: f64 = 1.5;
 
 /// Baut den FFmpeg-Filtergraph für VMAF oder XPSNR inkl. Subsampling & Deinterlacing.
 pub fn build_metric_filtergraph(
@@ -1380,6 +1398,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-hwaccel", "cuda"]));
         assert!(args.windows(2).any(|w| w == ["-c:v", "av1_nvenc"]));
         assert!(args.windows(2).any(|w| w == ["-tune", "uhq"]));
+        assert!(args.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
         assert!(args.windows(2).any(|w| w == ["-cq", "28"]));
         assert!(args.windows(2).any(|w| w == ["-f", "matroska"]));
         assert_eq!(args.last().unwrap(), "pipe:1");
@@ -1394,13 +1413,19 @@ mod tests {
         let fg_interlaced = build_metric_filtergraph(&settings, true, Some(&probe));
         assert!(fg_interlaced.contains("bwdif=mode=0:parity=-1:deint=1,settb=1/1000,setpts=N*40[ref]"));
 
-        // Kleine Videos werden für VMAF wie bei ab-av1 auf 1080p hochgerechnet (beide Seiten)
+        // 720p wird für VMAF wie bei ab-av1 auf 1080p hochgerechnet (beide Seiten)
+        let probe_720 = sample_probe(1200.0, 1280, 720);
+        let fg_720 = build_metric_filtergraph(&settings, false, Some(&probe_720));
+        assert!(fg_720.starts_with("[0:v]scale=1920:-1:flags=bicubic,settb=1/1000,setpts=N*40[dist];[1:v]scale=1920:-1:flags=bicubic,settb=1/1000,setpts=N*40[ref]"));
+        let fg_720_int = build_metric_filtergraph(&settings, true, Some(&probe_720));
+        assert!(fg_720_int.contains("bwdif=mode=0:parity=-1:deint=1,scale=1920:-1:flags=bicubic,"));
+        // SD wird in echter Größe gemessen (Hochrechnen höchstens 1,5-fach)
         let probe_sd = sample_probe(1200.0, 640, 480);
         let fg_sd = build_metric_filtergraph(&settings, false, Some(&probe_sd));
-        assert!(fg_sd.starts_with("[0:v]scale=-1:1080:flags=bicubic,settb=1/1000,setpts=N*40[dist];[1:v]scale=-1:1080:flags=bicubic,settb=1/1000,setpts=N*40[ref]"));
-        let fg_sd_int = build_metric_filtergraph(&settings, true, Some(&probe_sd));
-        assert!(fg_sd_int.contains("bwdif=mode=0:parity=-1:deint=1,scale=-1:1080:flags=bicubic,"));
-        assert_eq!(vmaf_upscale_target(640, 480, false), Some((-1, 1080)));
+        assert!(!fg_sd.contains("scale="));
+        assert_eq!(vmaf_upscale_target(640, 480, false), None);
+        assert_eq!(vmaf_upscale_target(320, 240, false), None);
+        assert_eq!(vmaf_upscale_target(960, 540, false), None);
         assert_eq!(vmaf_upscale_target(1280, 536, false), Some((1920, -1)));
         assert_eq!(vmaf_upscale_target(1920, 1080, false), None);
         assert_eq!(vmaf_upscale_target(1280, 720, false), Some((1920, -1)));
