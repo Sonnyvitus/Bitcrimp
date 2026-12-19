@@ -307,7 +307,8 @@ impl Default for AppSettings {
             ffprobe_path: String::new(),
             ab_av1_path: String::new(),
             quality_metric: QualityMetric::Vmaf,
-            vmaf_target: 95.5,
+            // 95 wie ab-av1: gegenüber 95,5 rund 9 % kleiner, sichtbar kein Unterschied (Test 19.12.2026)
+            vmaf_target: 95.0,
             xpsnr_target: 42.0,
             min_savings_percent: 12.0,
             video_codec: VideoCodec::Av1,

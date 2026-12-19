@@ -43,6 +43,22 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.5.9",
+        date: "2026-12-19",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Neuer Standard für das Qualitätsziel: VMAF 95 statt 95,5.",
+            "New default quality target: VMAF 95 instead of 95.5.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Changed,
+            items: &[LocalizedText::new(
+                "VMAF-Ziel 95 als Standard (wie ab-av1): rund 9 % kleinere Dateien, praktisch kein sichtbarer Unterschied. Bestehende Einstellungen bleiben.",
+                "VMAF target 95 as default (like ab-av1): about 9% smaller files, practically no visible difference. Existing settings are kept.",
+            )],
+        }],
+    },
+    ChangelogRelease {
         version: "1.5.8",
         date: "2026-12-19",
         is_preview: false,

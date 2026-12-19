@@ -1874,7 +1874,7 @@ mod tests {
         assert!(!settings.replace_originals);
         assert_eq!(settings.max_workers_4k, 2);
         assert_eq!(settings.max_workers_hd, 4);
-        assert!((settings.vmaf_target - 95.5).abs() < f64::EPSILON);
+        assert!((settings.vmaf_target - 95.0).abs() < f64::EPSILON);
         assert_eq!(settings.aq_strength, 8);
         assert_eq!(settings.encoder_profile, EncoderProfile::Uhq);
         assert_eq!(settings.quality_metric, QualityMetric::Vmaf);

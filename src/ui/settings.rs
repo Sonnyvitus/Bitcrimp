@@ -1217,7 +1217,7 @@ pub fn view<'a>(
     let mut adv_col = Column::new().spacing(0).push(adv_toggle);
     if state.advanced_open {
         let target_lbl = match draft.quality_metric {
-            QualityMetric::Vmaf => pick(lang, "VMAF-Zielwert (z. B. 95.5)", "VMAF Target (e.g. 95.5)"),
+            QualityMetric::Vmaf => pick(lang, "VMAF-Zielwert (z. B. 95)", "VMAF Target (e.g. 95)"),
             QualityMetric::Xpsnr => pick(lang, "XPSNR-Zielwert (z. B. 42.0)", "XPSNR Target (e.g. 42.0)"),
         };
         let aq_disabled = !matches!(
@@ -1269,10 +1269,10 @@ pub fn view<'a>(
                     target_lbl,
                     pick(
                         lang,
-                        "Höher = näher am Original. 95,5 VMAF ist visuell kaum vom Original unterscheidbar.",
-                        "Higher = closer to original. 95.5 VMAF is virtually indistinguishable."
+                        "Höher = näher am Original, aber größer. Ab 95 ist praktisch kein Unterschied zum Original sichtbar, 94 spart mehr Platz.",
+                        "Higher = closer to the original but larger. From 95 on there is practically no visible difference, 94 saves more space."
                     ),
-                    text_input("95.5", &state.quality_target_input)
+                    text_input("95", &state.quality_target_input)
                         .on_input(SettingsMsg::QualityTargetInputChanged)
                         .size(12)
                         .padding([6, 9])

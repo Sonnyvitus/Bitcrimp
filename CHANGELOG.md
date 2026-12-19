@@ -4,6 +4,13 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.5.9] – 2026-12-19
+
+> Neuer Standard für das Qualitätsziel: VMAF 95 statt 95,5.
+
+### 🔧 Verbessert
+- **VMAF-Ziel 95 als Standard:** Wie bei ab-av1. Gegenüber 95,5 werden die Dateien rund 9 % kleiner, ein Unterschied zum Original ist praktisch nicht sichtbar. Bestehende Einstellungen bleiben unverändert. Der Hinweis in den Einstellungen nennt jetzt 95 und 94 als sinnvolle Werte.
+
 ## [1.5.8] – 2026-12-19
 
 > Der Ton wird nie mehr größer als im Original, und die Vorhersage „wäre größer“ rechnet den Ton genau so wie das echte Encode.
