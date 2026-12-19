@@ -338,11 +338,9 @@ fn push_encoder_common_args(
         args.extend(["--enc".to_string(), format!("colorspace={space}")]);
     }
 
-    if interlaced {
-        args.extend([
-            "--vfilter".to_string(),
-            "bwdif=mode=0:parity=-1:deint=1".to_string(),
-        ]);
+    // Deinterlacer und vollständige Farbangabe (siehe `color_tags`)
+    if let Some(vf) = crate::media::color_tags::video_filter_chain(interlaced, probe) {
+        args.extend(["--vfilter".to_string(), vf]);
     }
 }
 

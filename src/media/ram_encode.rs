@@ -391,11 +391,9 @@ pub fn build_ffmpeg_pipe_encode_args(
         "4096".to_string(),
     ]);
 
-    if interlaced {
-        args.extend([
-            "-vf".to_string(),
-            "bwdif=mode=0:parity=-1:deint=1".to_string(),
-        ]);
+    // Deinterlacer und vollständige Farbangabe (siehe `color_tags`)
+    if let Some(vf) = crate::media::color_tags::video_filter_chain(interlaced, Some(probe)) {
+        args.extend(["-vf".to_string(), vf]);
     }
 
     let pix_fmt = if encoder.codec.supports_10bit() {

@@ -4,6 +4,21 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.5.11] – 2026-12-19
+
+> Encodes zeigen die Farben jetzt wie das Original: Haut wirkt nicht mehr blasser.
+
+### 🐛 Behoben
+- **Blassere Farben im Encode:** Viele Videos haben keine Farbangabe. Der Player musste raten, wie er die Farben umrechnet, und tat das bei AV1 anders als beim Original (H.264). Haut sah dadurch blasser aus, obwohl die Bilddaten gleich waren. Jedes Encode bekommt jetzt eine vollständige Farbangabe: die der Quelle, fehlende Werte nach Auflösung.
+
+  | Quelle ohne Angabe | Farbangabe im Encode |
+  |---|---|
+  | HD (ab 720p) | BT.709 |
+  | SD, PAL (576 Zeilen) | BT.601 (PAL) |
+  | übriges SD | BT.601 (NTSC) |
+
+  Die Angabe wird nur eingetragen, die Bilddaten bleiben unverändert. Kein Mehrplatz, keine Qualitätsänderung.
+
 ## [1.5.10] – 2026-12-19
 
 > Lange Dateinamen und Pfade bleiben in ihrer Spalte, auch wenn das Fenster klein ist.

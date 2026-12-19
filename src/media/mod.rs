@@ -2,6 +2,7 @@
 
 pub mod ab_av1;
 pub mod audio_plan;
+pub mod color_tags;
 pub mod encoders;
 pub mod ffprobe;
 pub mod idet;

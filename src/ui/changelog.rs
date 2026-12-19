@@ -43,6 +43,22 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.5.11",
+        date: "2026-12-19",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Encodes zeigen die Farben wie das Original: Haut wirkt nicht mehr blasser.",
+            "Encodes show colours like the original: skin no longer looks paler.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Fixed,
+            items: &[LocalizedText::new(
+                "Blassere Farben: Jedes Encode bekommt eine vollständige Farbangabe (von der Quelle, sonst HD BT.709, SD BT.601). Bisher rechnete der Player AV1 ohne Angabe anders um als das Original. Die Bilddaten bleiben unverändert.",
+                "Paler colours: every encode now gets complete colour tags (from the source, otherwise HD BT.709, SD BT.601). Before, players converted untagged AV1 differently from the original. Picture data stays unchanged.",
+            )],
+        }],
+    },
+    ChangelogRelease {
         version: "1.5.10",
         date: "2026-12-19",
         is_preview: false,
