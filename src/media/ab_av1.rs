@@ -516,6 +516,15 @@ pub fn build_crf_search_args(
     let is_hd = probe.is_some_and(|p| p.width >= 1600 || p.height >= 900);
     let duration = probe.map(|p| p.duration_secs).unwrap_or(0.0);
 
+    // Gleiche VMAF-Messung wie die RAM-Voranalyse (`ram_crf::build_metric_filtergraph`):
+    // klassisches v0.6.1-Modell (4K-Variante ab 3000x1600). Das Hochrechnen kleiner Videos
+    // übernimmt ab-av1 selbst (`--vmaf-scale auto`, dieselbe Regel wie
+    // `ram_crf::vmaf_upscale_target`). Ohne festes Modell nähme ab-av1 ≥ 0.12 vmaf_v1.0.16.
+    if settings.quality_metric == QualityMetric::Vmaf {
+        let model = if is_4k { "vmaf_4k_v0.6.1" } else { "vmaf_v0.6.1" };
+        args.extend(["--vmaf".to_string(), format!("model=version={model}")]);
+    }
+
     match settings.search_speed {
         SearchSpeed::Balanced => {
             if duration <= 0.0 || duration >= 45.0 {
@@ -1583,8 +1592,27 @@ mod tests {
             Some(&probe_4k),
         );
         assert!(!thorough.contains(&"--samples".to_string()));
-        assert!(!thorough.contains(&"--vmaf".to_string()));
+        assert!(!thorough.iter().any(|a| a.starts_with("n_subsample")));
         assert!(!thorough.contains(&"--min-crf".to_string()));
+        // Gleiches VMAF-Modell wie die RAM-Voranalyse, ohne Hochskalieren
+        assert!(thorough.windows(2).any(|w| w == ["--vmaf", "model=version=vmaf_4k_v0.6.1"]));
+        assert!(!thorough.contains(&"--vmaf-scale".to_string()));
+
+        let probe_sd = ProbeResult {
+            width: 640,
+            height: 480,
+            ..probe_4k.clone()
+        };
+        let sd = build_crf_search_args(
+            Path::new("in.mkv"),
+            Path::new("tmp"),
+            enc(VideoCodec::Av1, EncoderBackend::Nvenc),
+            &settings,
+            false,
+            Some(&probe_sd),
+        );
+        assert!(sd.windows(2).any(|w| w == ["--vmaf", "model=version=vmaf_v0.6.1"]));
+        assert!(!sd.contains(&"--vmaf-scale".to_string()));
     }
 
     #[test]

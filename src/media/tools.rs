@@ -15,6 +15,11 @@ use crate::models::AppSettings;
 
 const AB_AV1_LATEST_API: &str = "https://api.github.com/repos/alexheretic/ab-av1/releases/latest";
 const FFMPEG_LATEST_API: &str = "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest";
+/// Vergleich zweier Stände im offiziellen FFmpeg-Repo (`{commit}...release/{major}.{minor}`).
+const FFMPEG_COMPARE_API: &str = "https://api.github.com/repos/FFmpeg/FFmpeg/compare";
+/// Ohne GitHub-Vergleich gilt ein Build erst nach so vielen Tagen als veraltet (die Builds
+/// werden täglich neu erzeugt, auch ohne Änderungen am ffmpeg-Zweig).
+const FFMPEG_FALLBACK_MAX_AGE_DAYS: i64 = 7;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -366,6 +371,76 @@ pub fn parse_ffmpeg_version(raw: &str) -> Option<FfmpegVersion> {
     None
 }
 
+/// Commit und Build-Datum eines BtbN-Builds, z. B. aus `ffmpeg version n9.1-55-g7b14643730-20261218`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FfmpegBuild {
+    pub commit: String,
+    pub date: chrono::NaiveDate,
+}
+
+pub fn parse_ffmpeg_build(raw: &str) -> Option<FfmpegBuild> {
+    let token = raw
+        .split_whitespace()
+        .find(|t| t.contains("-g") && t.chars().next().is_some_and(|c| c == 'n' || c == 'N'))?;
+    let parts: Vec<&str> = token.split('-').collect();
+    let commit = parts.iter().find_map(|p| {
+        let hex = p.strip_prefix('g')?;
+        (hex.len() >= 7 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| hex.to_string())
+    })?;
+    let date = parts
+        .iter()
+        .rev()
+        .find(|p| p.len() == 8 && p.chars().all(|c| c.is_ascii_digit()))
+        .and_then(|p| chrono::NaiveDate::parse_from_str(p, "%Y%m%d").ok())?;
+    Some(FfmpegBuild { commit, date })
+}
+
+/// Datum eines Auto-Build-Releases (aus `published_at`, sonst aus dem Namen).
+fn release_build_date(release: &GitHubRelease) -> Option<chrono::NaiveDate> {
+    let from = |s: &str| {
+        s.find(|c: char| c.is_ascii_digit())
+            .and_then(|i| s.get(i..i + 10))
+            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+    };
+    release
+        .published_at
+        .as_deref()
+        .and_then(from)
+        .or_else(|| release.name.as_deref().and_then(from))
+}
+
+/// Entscheidet, ob ein neuerer Build derselben Hauptversion vorliegt.
+/// `ahead_by`: neue Commits im ffmpeg-Zweig seit dem installierten Build (None = unbekannt).
+pub fn is_newer_ffmpeg_build(
+    installed: &FfmpegBuild,
+    release_date: chrono::NaiveDate,
+    ahead_by: Option<u64>,
+) -> bool {
+    if release_date <= installed.date {
+        return false;
+    }
+    match ahead_by {
+        Some(n) => n > 0,
+        None => (release_date - installed.date).num_days() >= FFMPEG_FALLBACK_MAX_AGE_DAYS,
+    }
+}
+
+/// Fragt bei GitHub, wie viele Commits der Zweig `release/{major}.{minor}` dem Build voraus ist.
+async fn fetch_ffmpeg_commits_ahead(commit: &str, major: u32, minor: u32) -> Option<u64> {
+    let url = format!("{FFMPEG_COMPARE_API}/{commit}...release/{major}.{minor}");
+    let client = build_http_client(30, false).ok()?;
+    let resp = client
+        .get(&url)
+        .header(ACCEPT, "application/vnd.github+json")
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    let json: serde_json::Value = resp.json().await.ok()?;
+    json.get("ahead_by").and_then(|v| v.as_u64())
+}
+
 fn extract_latest_ffmpeg_version(release: &GitHubRelease) -> Option<String> {
     if let Some(asset) = select_ffmpeg_win64_asset(&release.assets) {
         if let Some((major, minor)) = parse_ffmpeg_n_version(&asset.name) {
@@ -454,7 +529,10 @@ async fn inspect_tool(name: &str, configured: &str, version_args: &[&str]) -> To
                 if name == "ab-av1" {
                     parse_ab_av1_version(v)
                 } else {
-                    parse_ffmpeg_version(v).map(|fv| fv.display())
+                    parse_ffmpeg_version(v).map(|fv| match parse_ffmpeg_build(v) {
+                        Some(b) => format!("{} (Build {})", fv.display(), b.date.format("%d.%m.%Y")),
+                        None => fv.display(),
+                    })
                 }
             });
             let available = version.is_some();
@@ -489,6 +567,7 @@ async fn inspect_tool(name: &str, configured: &str, version_args: &[&str]) -> To
 fn apply_ffmpeg_release_status(
     info: &mut ToolInfo,
     res: &Result<(GitHubRelease, String), AppError>,
+    newer_build: Option<&str>,
 ) {
     match res {
         Ok((_, latest)) => {
@@ -498,6 +577,13 @@ fn apply_ffmpeg_release_status(
                 info.update_state = ToolUpdateState::Missing;
             } else if let Some(parsed) = info.version.as_deref().and_then(parse_ffmpeg_version) {
                 info.update_state = compare_ffmpeg_versions(&parsed, latest);
+                // Gleiche Hauptversion, aber neuerer Build mit echten ffmpeg-Änderungen
+                if info.update_state == ToolUpdateState::UpToDate
+                    && let Some(label) = newer_build
+                {
+                    info.update_state = ToolUpdateState::UpdateAvailable;
+                    info.latest_version = Some(label.to_string());
+                }
             } else {
                 info.update_state = ToolUpdateState::CheckFailed;
             }
@@ -570,8 +656,9 @@ pub async fn check_tools_with_online(settings: &AppSettings, check_online: bool)
             }
         }
 
-        apply_ffmpeg_release_status(&mut ffmpeg, &ff_res);
-        apply_ffmpeg_release_status(&mut ffprobe, &ff_res);
+        let newer_build = ffmpeg_newer_build_label(&ffmpeg, &ff_res).await;
+        apply_ffmpeg_release_status(&mut ffmpeg, &ff_res, newer_build.as_deref());
+        apply_ffmpeg_release_status(&mut ffprobe, &ff_res, newer_build.as_deref());
     }
 
     ToolsStatus {
@@ -579,6 +666,27 @@ pub async fn check_tools_with_online(settings: &AppSettings, check_online: bool)
         ffprobe,
         ab_av1,
     }
+}
+
+/// Liefert z. B. `"9.1 (Build 18.12.2026)"`, wenn das Online-Release ein neuerer Build derselben
+/// Hauptversion mit neuen ffmpeg-Commits ist; sonst `None`.
+async fn ffmpeg_newer_build_label(
+    ffmpeg: &ToolInfo,
+    res: &Result<(GitHubRelease, String), AppError>,
+) -> Option<String> {
+    let (release, latest) = res.as_ref().ok()?;
+    let raw = ffmpeg.version.as_deref()?;
+    let FfmpegVersion::Release { major, minor, .. } = parse_ffmpeg_version(raw)? else {
+        return None;
+    };
+    let build = parse_ffmpeg_build(raw)?;
+    let release_date = release_build_date(release)?;
+    if release_date <= build.date {
+        return None;
+    }
+    let ahead_by = fetch_ffmpeg_commits_ahead(&build.commit, major, minor).await;
+    is_newer_ffmpeg_build(&build, release_date, ahead_by)
+        .then(|| format!("{latest} (Build {})", release_date.format("%d.%m.%Y")))
 }
 
 /// Prüft Verfügbarkeit und Version von `ffmpeg`, `ffprobe` und `ab-av1` lokal.
@@ -921,6 +1029,28 @@ mod tests {
         );
         assert_eq!(storage_root_path(Path::new(r"relative\video.mkv")), None);
         assert!(is_storage_root_available(Path::new(r"relative\video.mkv")));
+    }
+
+    #[test]
+    fn detects_newer_ffmpeg_builds_of_the_same_version() {
+        let build = parse_ffmpeg_build(
+            "ffmpeg version n9.1-34-g0cad0744d7-20261214 Copyright (c) 2000-2026",
+        )
+        .expect("Build-Info");
+        assert_eq!(build.commit, "0cad0744d7");
+        assert_eq!(build.date, chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap());
+        assert!(parse_ffmpeg_build("ffmpeg version 9.0.2-essentials_build-www.gyan.dev").is_none());
+
+        let d = |day| chrono::NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        // Neuer Build mit neuen Commits -> Update
+        assert!(is_newer_ffmpeg_build(&build, d(18), Some(21)));
+        // Neuer Build, aber ffmpeg selbst unverändert -> kein Update (kein täglicher Download)
+        assert!(!is_newer_ffmpeg_build(&build, d(18), Some(0)));
+        // Gleicher Tag -> kein Update
+        assert!(!is_newer_ffmpeg_build(&build, d(14), Some(5)));
+        // GitHub-Vergleich nicht erreichbar: erst nach 7 Tagen
+        assert!(!is_newer_ffmpeg_build(&build, d(18), None));
+        assert!(is_newer_ffmpeg_build(&build, d(21), None));
     }
 
     #[test]

@@ -710,6 +710,33 @@ pub fn parse_xpsnr_score(stderr: &str) -> Option<f64> {
 /// Zeitstempel = Bildnummer (feste Zeitbasis 1 ms, 40 ms Abstand), identisch für Encode und Referenz.
 const FRAME_INDEX_PTS: &str = "settb=1/1000,setpts=N*40";
 
+/// Zielgröße für die VMAF-Messung kleiner Videos, genau wie ab-av1 (`--vmaf-scale auto`):
+/// Das 1080p-Modell wird für Videos unter 1728x972 auf 1080p hochgerechnet, das 4K-Modell unter
+/// 3456x1944 auf 4K (bikubisch, Seitenverhältnis bleibt). VMAF bewertet so, wie das Video auf
+/// einem großen Bildschirm aussieht; ohne Hochrechnen liegt der Wert bei SD fast immer um 99.
+pub fn vmaf_upscale_target(width: i32, height: i32, is_4k: bool) -> Option<(i32, i32)> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    let (tw, th) = if is_4k {
+        if width >= 3456 || height >= 1944 {
+            return None;
+        }
+        (3840, 2160)
+    } else {
+        if width >= 1728 || height >= 972 {
+            return None;
+        }
+        (1920, 1080)
+    };
+    // wie ab-av1 `minimally_scale`: die knappere Seite auf die Zielgröße, die andere folgt
+    if f64::from(height) / f64::from(th) > f64::from(width) / f64::from(tw) {
+        Some((-1, th))
+    } else {
+        Some((tw, -1))
+    }
+}
+
 /// Baut den FFmpeg-Filtergraph für VMAF oder XPSNR inkl. Subsampling & Deinterlacing.
 pub fn build_metric_filtergraph(
     settings: &AppSettings,
@@ -730,6 +757,16 @@ pub fn build_metric_filtergraph(
 
     match settings.quality_metric {
         QualityMetric::Vmaf => {
+            // Kleine Videos für die Messung hochrechnen (nach dem Deinterlacen, wie ab-av1)
+            let scale = probe
+                .and_then(|p| vmaf_upscale_target(p.width, p.height, is_4k))
+                .map(|(w, h)| format!("scale={w}:{h}:flags=bicubic,"))
+                .unwrap_or_default();
+            let ref_chain = if interlaced {
+                format!("[1:v]bwdif=mode=0:parity=-1:deint=1,{scale}{FRAME_INDEX_PTS}[ref]")
+            } else {
+                format!("[1:v]{scale}{FRAME_INDEX_PTS}[ref]")
+            };
             let threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
@@ -764,7 +801,7 @@ pub fn build_metric_filtergraph(
             }
 
             format!(
-                "[0:v]{FRAME_INDEX_PTS}[dist];{ref_chain};[dist][ref]libvmaf={}",
+                "[0:v]{scale}{FRAME_INDEX_PTS}[dist];{ref_chain};[dist][ref]libvmaf={}",
                 opts.join(":")
             )
         }
@@ -1356,6 +1393,19 @@ mod tests {
         assert!(!fg.contains("PTS-STARTPTS"));
         let fg_interlaced = build_metric_filtergraph(&settings, true, Some(&probe));
         assert!(fg_interlaced.contains("bwdif=mode=0:parity=-1:deint=1,settb=1/1000,setpts=N*40[ref]"));
+
+        // Kleine Videos werden für VMAF wie bei ab-av1 auf 1080p hochgerechnet (beide Seiten)
+        let probe_sd = sample_probe(1200.0, 640, 480);
+        let fg_sd = build_metric_filtergraph(&settings, false, Some(&probe_sd));
+        assert!(fg_sd.starts_with("[0:v]scale=-1:1080:flags=bicubic,settb=1/1000,setpts=N*40[dist];[1:v]scale=-1:1080:flags=bicubic,settb=1/1000,setpts=N*40[ref]"));
+        let fg_sd_int = build_metric_filtergraph(&settings, true, Some(&probe_sd));
+        assert!(fg_sd_int.contains("bwdif=mode=0:parity=-1:deint=1,scale=-1:1080:flags=bicubic,"));
+        assert_eq!(vmaf_upscale_target(640, 480, false), Some((-1, 1080)));
+        assert_eq!(vmaf_upscale_target(1280, 536, false), Some((1920, -1)));
+        assert_eq!(vmaf_upscale_target(1920, 1080, false), None);
+        assert_eq!(vmaf_upscale_target(1280, 720, false), Some((1920, -1)));
+        assert_eq!(vmaf_upscale_target(3840, 2160, true), None);
+        assert_eq!(vmaf_upscale_target(3000, 1600, true), Some((3840, -1)));
     }
 
     #[test]

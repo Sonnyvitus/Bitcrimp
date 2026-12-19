@@ -4,6 +4,27 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.5.4] – 2026-12-19
+
+> ffmpeg und ab-av1 aktualisieren sich beim Start von selbst, die Update-Prüfung erkennt neue ffmpeg-Builds zuverlässig, und VMAF bewertet kleine Videos jetzt realistisch.
+
+### ✨ Neu
+- **Automatisches Tool-Update beim Start:** Ist „Automatisch nach Updates suchen“ an, lädt Bitcrimp neuere ffmpeg- und ab-av1-Versionen beim Programmstart selbst. Das passiert nur, solange kein Job läuft. Ein Hinweis oben im Fenster zeigt, was aktualisiert wurde.
+
+### 🔧 Verbessert
+- **Update-Prüfung für ffmpeg:** Bisher wurde nur die Hauptversion verglichen (9.1 gegen 9.1), neue Builds mit Fehlerkorrekturen blieben unentdeckt. Jetzt vergleicht Bitcrimp das Build-Datum und fragt bei GitHub, ob es seit dem installierten Build neue Änderungen am ffmpeg-Zweig gibt. Ohne echte Änderungen wird nicht neu geladen. Die installierte Version zeigt das Build-Datum, z. B. „9.1 (Build 18.12.2026)“.
+
+### 🐛 Behoben
+- **VMAF bei kleinen Videos zu nachsichtig:** Die RAM-Voranalyse hat SD-Videos ohne Hochrechnen gemessen. Dann liegt VMAF fast unabhängig vom CQ bei etwa 99, und Bitcrimp wählte fast immer die stärkste Kompression. Jetzt werden Videos unter 1728×972 für die Messung auf 1080p hochgerechnet, so wie man sie auf einem großen Bildschirm sieht. 1080p und 4K ändern sich nicht.
+
+  | CQ (640×480-Clip) | vorher | jetzt |
+  |---|---|---|
+  | 36 | 99,2 | 96,9 |
+  | 44 | 99,1 | 95,1 |
+  | 48 | 99,0 | 93,9 |
+
+- **VMAF auf dem SSD-Weg anders gemessen:** ab-av1 0.12 nahm das neue Modell v1.0.16. Jetzt nutzen beide Wege v0.6.1 mit derselben Hochrechnung, am echten Clip geprüft mit identischen Werten.
+
 ## [1.5.3] – 2026-12-19
 
 > MPEG-Videos werden wieder komplett im RAM analysiert, die Warteschlange zeigt laufende Transcodes richtig an, und Dashboard sowie Warteschlange aktualisieren sich flüssiger.

@@ -36,9 +36,14 @@ use crate::ui::pipeline::PipelineMsg;
 use crate::ui::queue::{QueueMsg, QueueViewState, apply_row_selection, is_active_status};
 use crate::ui::settings::{FolderPickerTarget, SettingsMsg, SettingsViewState, format_cleanup_result};
 use crate::ui::sidebar::{NavSection, SidebarMsg};
+use crate::ui::icons::{Icon, render_icon};
 use crate::ui::theme::{
-    PaletteTokens, Tone, banner_style, canvas_style, iced_theme, resolve_is_dark, scrollable_style,
+    PaletteTokens, Tone, banner_style, canvas_style, icon_button_style, iced_theme, resolve_is_dark,
+    scrollable_style,
 };
+
+/// So lange bleibt der Hinweis „Werkzeuge aktualisiert“ sichtbar (Fehler bleiben bis zum Schließen).
+const TOOL_NOTICE_SECS: Duration = Duration::from_secs(20);
 use crate::ui::widgets::{changelog_modal_overlay, confirm_dialog_overlay, log_modal_overlay};
 use crate::updater::{self, AvailableUpdate};
 
@@ -81,6 +86,9 @@ pub enum Message {
     ToolsChecked(Result<ToolsStatus, String>),
     EncodersDetected(Result<EncoderCapabilities, String>),
     ToolDownloaded(Result<crate::media::tools::ToolDownloadResult, String>),
+    /// Ergebnis des automatischen Tool-Updates beim Programmstart (ein Eintrag je Tool).
+    ToolsAutoUpdated(Vec<Result<crate::media::tools::ToolDownloadResult, String>>),
+    DismissToolNotice,
     TempCleaned(Result<crate::media::staging::CleanupReport, String>),
     SettingsSaved(Result<Box<AppSettings>, String>),
     SchedulerActionDone(Result<SchedulerSnapshot, String>),
@@ -142,6 +150,10 @@ pub struct BitcrimpApp {
     telemetry: TelemetryHistory,
     /// Letzter Eintrag in die Verlaufs-Grafik (bleibt bei 1 Punkt pro Sekunde, auch bei schnellerer Abfrage).
     last_telemetry_push: Instant,
+    /// Beim Start: nach der Online-Prüfung neuere ffmpeg-/ab-av1-Versionen automatisch laden.
+    auto_tool_update_pending: bool,
+    /// Kurzer Hinweis oben im Fenster (Text, Fehler?, seit wann sichtbar).
+    tool_notice: Option<(String, bool, Instant)>,
     telemetry_mode: TelemetryChartMode,
     savings_mode: SavingsChartMode,
 
@@ -243,6 +255,8 @@ impl BitcrimpApp {
             last_scheduler_state: initial_snap.state,
             last_refresh_at: Instant::now(),
             last_telemetry_push: Instant::now(),
+            auto_tool_update_pending: false,
+            tool_notice: None,
             refresh_in_flight: false,
             refresh_pending: false,
             shutting_down_window: false,
@@ -319,6 +333,42 @@ impl BitcrimpApp {
         self.settings.language
     }
 
+    /// Lädt beim Programmstart neuere ffmpeg-/ab-av1-Versionen automatisch, aber nur, solange
+    /// kein Job läuft (ein laufendes Encoding darf sein Werkzeug nicht verlieren).
+    fn spawn_auto_tool_update(&mut self, ts: &ToolsStatus) -> Option<Task<Message>> {
+        use crate::media::tools::ToolUpdateState;
+        if !self.scheduler.active_workers.is_empty()
+            || self.scheduler.state != SchedulerState::Idle
+            || self.settings_state.downloading_tool.is_some()
+        {
+            return None;
+        }
+        let mut names: Vec<&'static str> = Vec::new();
+        if ts.ffmpeg.update_state == ToolUpdateState::UpdateAvailable
+            || ts.ffprobe.update_state == ToolUpdateState::UpdateAvailable
+        {
+            names.push("ffmpeg");
+        }
+        if ts.ab_av1.update_state == ToolUpdateState::UpdateAvailable {
+            names.push("ab-av1");
+        }
+        if names.is_empty() {
+            return None;
+        }
+        self.settings_state.downloading_tool = Some(names.join(", "));
+        let core = Arc::clone(&self.core);
+        Some(Task::perform(
+            async move {
+                let mut results = Vec::new();
+                for name in names {
+                    results.push(core.download_tool(name.to_string()).await.map_err(|e| e.to_string()));
+                }
+                results
+            },
+            Message::ToolsAutoUpdated,
+        ))
+    }
+
     fn needs_animation_tick(&self) -> bool {
         if self.scanning || self.watch_scanning || self.installing_update {
             return true;
@@ -387,6 +437,7 @@ impl BitcrimpApp {
                         );
                         tasks.push(self.spawn_update_check(true));
                         tasks.push(online_tools_task);
+                        self.auto_tool_update_pending = true;
                     }
 
                     if self.settings.watch_enabled
@@ -431,6 +482,14 @@ impl BitcrimpApp {
                     self.queue_state
                         .selected_ids
                         .retain(|id| !active_ids.contains(id.as_str()));
+                }
+
+                if self
+                    .tool_notice
+                    .as_ref()
+                    .is_some_and(|(_, is_err, since)| !is_err && since.elapsed() >= TOOL_NOTICE_SECS)
+                {
+                    self.tool_notice = None;
                 }
 
                 let mut tasks: Vec<Task<Message>> = Vec::new();
@@ -1334,6 +1393,11 @@ impl BitcrimpApp {
                 let lang = self.lang();
                 match res {
                     Ok(ts) => {
+                        let auto_task = if std::mem::take(&mut self.auto_tool_update_pending) {
+                            self.spawn_auto_tool_update(&ts)
+                        } else {
+                            None
+                        };
                         let first_err = ts
                             .ab_av1
                             .check_error
@@ -1357,6 +1421,9 @@ impl BitcrimpApp {
                         } else if matches!(self.settings_state.tool_message, Some((_, true))) {
                             self.settings_state.tool_message = None;
                         }
+                        if let Some(task) = auto_task {
+                            return task;
+                        }
                     }
                     Err(err) => {
                         self.settings_state.tool_message = Some((
@@ -1369,6 +1436,83 @@ impl BitcrimpApp {
                     }
                 }
             }
+
+            Message::ToolsAutoUpdated(results) => {
+                self.settings_state.downloading_tool = None;
+                let lang = self.lang();
+                let mut ok_parts = Vec::new();
+                let mut err_parts = Vec::new();
+                for res in results {
+                    match res {
+                        Ok(dl) => {
+                            let ver = dl
+                                .version
+                                .as_deref()
+                                .and_then(|v| {
+                                    if dl.tool == "ab-av1" {
+                                        crate::media::tools::parse_ab_av1_version(v)
+                                    } else {
+                                        crate::media::tools::parse_ffmpeg_version(v).map(|fv| {
+                                            match crate::media::tools::parse_ffmpeg_build(v) {
+                                                Some(b) => format!(
+                                                    "{} (Build {})",
+                                                    fv.display(),
+                                                    b.date.format("%d.%m.%Y")
+                                                ),
+                                                None => fv.display(),
+                                            }
+                                        })
+                                    }
+                                })
+                                .map(|v| format!(" {v}"))
+                                .unwrap_or_default();
+                            ok_parts.push(format!("{}{ver}", dl.tool));
+                        }
+                        Err(e) => err_parts.push(e),
+                    }
+                }
+                tracing::info!(updated = ?ok_parts, errors = ?err_parts, "Automatisches Tool-Update");
+                let notice = if err_parts.is_empty() {
+                    (
+                        format!(
+                            "{} {}",
+                            pick(lang, "Werkzeuge automatisch aktualisiert:", "Tools updated automatically:"),
+                            ok_parts.join(", ")
+                        ),
+                        false,
+                    )
+                } else {
+                    (
+                        format!(
+                            "{} {}",
+                            pick(lang, "Automatisches Tool-Update fehlgeschlagen:", "Automatic tool update failed:"),
+                            err_parts.join(" | ")
+                        ),
+                        true,
+                    )
+                };
+                self.tool_notice = Some((notice.0, notice.1, Instant::now()));
+                self.settings_state.checking_tools = true;
+                let core1 = Arc::clone(&self.core);
+                let core2 = Arc::clone(&self.core);
+                return Task::batch([
+                    Task::perform(
+                        async move { core1.check_tools_online().await.map_err(|e| e.to_string()) },
+                        Message::ToolsChecked,
+                    ),
+                    Task::perform(
+                        async move {
+                            core2
+                                .detect_encoders(false)
+                                .await
+                                .map_err(|e| e.to_string())
+                        },
+                        Message::EncodersDetected,
+                    ),
+                ]);
+            }
+
+            Message::DismissToolNotice => self.tool_notice = None,
 
             Message::EncodersDetected(res) => {
                 self.settings_state.checking_encoders = false;
@@ -1714,6 +1858,31 @@ impl BitcrimpApp {
                     .width(Length::Fill)
                     .padding([8, 12])
                     .style(banner_style(tokens, Tone::Err)),
+            );
+        }
+
+        if let Some((msg, is_err, _)) = &self.tool_notice {
+            let (icon, color, tone) = if *is_err {
+                (Icon::AlertTriangle, tokens.status_err, Tone::Err)
+            } else {
+                (Icon::Download, tokens.status_ok, Tone::Ok)
+            };
+            main_col = main_col.push(
+                container(
+                    row![
+                        render_icon(icon, 14.0, color),
+                        text(msg.as_str()).size(12).color(color).width(Length::Fill),
+                        iced::widget::button(render_icon(Icon::X, 12.0, tokens.text_muted))
+                            .padding(3)
+                            .style(icon_button_style(tokens))
+                            .on_press(Message::DismissToolNotice),
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
+                )
+                .width(Length::Fill)
+                .padding([8, 12])
+                .style(banner_style(tokens, tone)),
             );
         }
 

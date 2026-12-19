@@ -43,6 +43,44 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.5.4",
+        date: "2026-12-19",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "ffmpeg und ab-av1 aktualisieren sich beim Start von selbst, die Update-Prüfung erkennt neue ffmpeg-Builds zuverlässig, und VMAF bewertet kleine Videos jetzt realistisch.",
+            "ffmpeg and ab-av1 update themselves at startup, the update check reliably detects new ffmpeg builds, and VMAF now rates small videos realistically.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Added,
+                items: &[LocalizedText::new(
+                    "Automatisches Tool-Update beim Start (nur ohne laufende Jobs), mit Hinweis oben im Fenster.",
+                    "Automatic tool update at startup (only while no job is running), with a notice at the top of the window.",
+                )],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[LocalizedText::new(
+                    "ffmpeg-Update-Prüfung erkennt jetzt neue Builds derselben Version (Build-Datum + GitHub-Abgleich) und zeigt das Build-Datum an.",
+                    "The ffmpeg update check now detects new builds of the same version (build date + GitHub comparison) and shows the build date.",
+                )],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[
+                    LocalizedText::new(
+                        "VMAF war bei kleinen Videos zu nachsichtig (fast immer ~99). Videos unter 1728×972 werden für die Messung jetzt auf 1080p hochgerechnet; 1080p und 4K unverändert.",
+                        "VMAF was too lenient for small videos (almost always ~99). Videos below 1728×972 are now upscaled to 1080p for measurement; 1080p and 4K unchanged.",
+                    ),
+                    LocalizedText::new(
+                        "RAM-Voranalyse und SSD-Weg (ab-av1) messen VMAF jetzt identisch (Modell v0.6.1, gleiche Hochrechnung).",
+                        "RAM pre-analysis and SSD path (ab-av1) now measure VMAF identically (model v0.6.1, same upscaling).",
+                    ),
+                ],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.5.3",
         date: "2026-12-19",
         is_preview: false,
