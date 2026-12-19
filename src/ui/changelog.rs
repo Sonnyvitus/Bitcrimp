@@ -43,6 +43,43 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.5.3",
+        date: "2026-12-19",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "MPEG-Videos werden wieder komplett im RAM analysiert, die Warteschlange zeigt laufende Transcodes richtig an, und die Live-Anzeige ist flüssiger.",
+            "MPEG videos are analysed fully in RAM again, the queue shows running transcodes correctly, and the live display is smoother.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[
+                    LocalizedText::new(
+                        "MPEG-Dateien (.mpg) wichen bei der Voranalyse still auf die SSD aus, weil der Probenschnitt an fehlenden Zeitstempeln scheiterte. Behoben.",
+                        "MPEG files (.mpg) silently fell back to the SSD during pre-analysis because sample cutting failed on missing timestamps. Fixed.",
+                    ),
+                    LocalizedText::new(
+                        "„Im Transcode“ in der Warteschlange zeigte immer 0. Zähler und Status nutzen jetzt den Live-Status der laufenden Jobs.",
+                        "'Transcoding' in the queue always showed 0. Counters and status badges now use the live state of running jobs.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[
+                    LocalizedText::new(
+                        "Flüssigere Live-Anzeige: Fortschritt und Restzeit 4× pro Sekunde bei laufenden Jobs; Hardware-Werte weiter nur 1× pro Sekunde (kaum Mehrlast).",
+                        "Smoother live display: progress and ETA 4× per second while jobs run; hardware metrics still sampled once per second (negligible extra load).",
+                    ),
+                    LocalizedText::new(
+                        "Warnungen (z. B. Ausweichen auf die SSD) werden jetzt in bitcrimp.log neben bitcrimp.db protokolliert.",
+                        "Warnings (e.g. falling back to the SSD) are now logged to bitcrimp.log next to bitcrimp.db.",
+                    ),
+                ],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.5.2",
         date: "2026-12-19",
         is_preview: false,

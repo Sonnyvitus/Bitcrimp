@@ -140,6 +140,8 @@ pub struct BitcrimpApp {
     load_error: Option<String>,
 
     telemetry: TelemetryHistory,
+    /// Letzter Eintrag in die Verlaufs-Grafik (bleibt bei 1 Punkt pro Sekunde, auch bei schnellerer Abfrage).
+    last_telemetry_push: Instant,
     telemetry_mode: TelemetryChartMode,
     savings_mode: SavingsChartMode,
 
@@ -240,6 +242,7 @@ impl BitcrimpApp {
             last_completed_count: initial_snap.session_completed_count,
             last_scheduler_state: initial_snap.state,
             last_refresh_at: Instant::now(),
+            last_telemetry_push: Instant::now(),
             refresh_in_flight: false,
             refresh_pending: false,
             shutting_down_window: false,
@@ -327,8 +330,15 @@ impl BitcrimpApp {
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
+        // Laufende Jobs: Fortschritt 4x pro Sekunde (flüssig, Hardware wird im Backend trotzdem
+        // nur 1x pro Sekunde gemessen). Leerlauf: 1x pro Sekunde reicht.
+        let tick_interval = if self.scheduler.active_workers.is_empty() {
+            Duration::from_secs(1)
+        } else {
+            Duration::from_millis(250)
+        };
         let mut subs = vec![
-            time::every(Duration::from_secs(1)).map(|_| Message::TelemetryTick),
+            time::every(tick_interval).map(|_| Message::TelemetryTick),
             window::events().map(|(id, ev)| Message::WindowEvent(id, ev)),
             event::listen_with(|ev, _status, _id| match ev {
                 Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
@@ -405,7 +415,10 @@ impl BitcrimpApp {
                 self.last_completed_count = snap.session_completed_count;
                 self.last_scheduler_state = snap.state;
                 self.scheduler = snap.clone();
-                self.telemetry.push(&snap);
+                if self.last_telemetry_push.elapsed() >= Duration::from_millis(950) {
+                    self.telemetry.push(&snap);
+                    self.last_telemetry_push = Instant::now();
+                }
 
                 // Aktive Jobs aus Mehrfachauswahl entfernen
                 if !self.queue_state.selected_ids.is_empty() {
@@ -1735,6 +1748,7 @@ impl BitcrimpApp {
                 self.last_scan_report.as_ref(),
                 self.last_watch_report.as_ref(),
                 &self.output_path_by_source,
+                &self.scheduler.active_workers,
                 self.anim_phase,
                 lang,
                 tokens,

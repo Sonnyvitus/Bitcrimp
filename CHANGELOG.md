@@ -4,6 +4,18 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.5.3] – 2026-12-19
+
+> MPEG-Videos werden wieder komplett im RAM analysiert, die Warteschlange zeigt laufende Transcodes richtig an, und Dashboard sowie Warteschlange aktualisieren sich flüssiger.
+
+### 🐛 Behoben
+- **MPEG-Dateien (`.mpg`) landeten auf der SSD:** Der Probenschnitt für die RAM-Voranalyse brach bei MPEG-Videos mit „unknown timestamp“ ab, Bitcrimp wich dann still auf die SSD aus. Fehlende Zeitstempel werden jetzt schon beim Einlesen erzeugt. Gegentest: 36 zufällige Videos (mkv, wmv, mp4, avi, m4v, mpg) laufen alle über den RAM.
+- **„Im Transcode“ zeigte immer 0:** Die Warteschlange las den Status aus der Datenbank, in der während der Verarbeitung nur „Analysiert“ steht. Zähler und Status-Abzeichen nutzen jetzt den Live-Status der laufenden Jobs.
+
+### 🔧 Verbessert
+- **Flüssigere Live-Anzeige:** Bei laufenden Jobs aktualisieren sich Fortschritt, Restzeit und Status 4× pro Sekunde statt 1×. GPU- und CPU-Werte werden weiterhin nur 1× pro Sekunde gemessen, im Leerlauf bleibt es bei 1×, deshalb steigt die CPU-Last kaum.
+- **Logdatei `bitcrimp.log`:** Warnungen wie „weiche auf SSD aus“ landen jetzt in `bitcrimp.log` neben `bitcrimp.db` (über 5 MB wird sie beim Start nach `.old` verschoben). Vorher waren sie unsichtbar.
+
 ## [1.5.2] – 2026-12-19
 
 > Viel mehr Platzersparnis: Ein Messfehler bei der VMAF-Qualitätsprüfung ließ unzählige Videos fälschlich als „Qualitätsziel unerreichbar“ durchfallen. Außerdem repariert Bitcrimp kaputten Ton in alten AVI-Dateien jetzt selbst.

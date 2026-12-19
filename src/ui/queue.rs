@@ -8,7 +8,8 @@ use iced::{Alignment, Element, Length};
 
 use crate::media::scanner::{ScanPhase, ScanProgress, ScanReport};
 use crate::models::{
-    AppLanguage, AppSettings, QueueJob, QueueStatus, WatchCycleReport, WatchedFolder,
+    ActiveWorkerSnapshot, AppLanguage, AppSettings, QueueJob, QueueStatus, WatchCycleReport,
+    WatchedFolder,
 };
 use crate::ui::i18n::{
     format_mb, format_resolution, format_status_note, format_step_label, pick,
@@ -617,10 +618,20 @@ pub fn view<'a>(
     last_scan_report: Option<&'a ScanReport>,
     last_watch_report: Option<&'a WatchCycleReport>,
     output_path_by_source: &'a HashMap<String, String>,
+    active_workers: &'a [ActiveWorkerSnapshot],
     anim_phase: f32,
     lang: AppLanguage,
     tokens: PaletteTokens,
 ) -> Element<'a, QueueMsg> {
+    // Die DB kennt während der Verarbeitung nur „Analysiert“ (SSD-schonend wird nur der Start
+    // gespeichert). Der echte Schritt kommt live aus dem Scheduler.
+    let live_step: HashMap<&str, (QueueStatus, Option<i32>)> = active_workers
+        .iter()
+        .map(|w| (w.job_id.as_str(), (w.step, w.determined_cq)))
+        .collect();
+    let status_of = |j: &QueueJob| -> QueueStatus {
+        live_step.get(j.id.as_str()).map(|(s, _)| *s).unwrap_or(j.status)
+    };
     let pick_btn_label = if scanning {
         pick(lang, "Scanne Ordner...", "Scanning folders...")
     } else {
@@ -895,10 +906,15 @@ pub fn view<'a>(
         let mut analyzing = 0_usize;
         let mut transcoding = 0_usize;
         for j in jobs {
-            match j.status {
+            let cq_known = live_step
+                .get(j.id.as_str())
+                .and_then(|(_, cq)| *cq)
+                .or(j.determined_cq)
+                .is_some();
+            match status_of(j) {
                 QueueStatus::Pending | QueueStatus::Paused => waiting += 1,
                 QueueStatus::Analyzing => analyzing += 1,
-                QueueStatus::Staging if j.determined_cq.is_none() => analyzing += 1,
+                QueueStatus::Staging if !cq_known => analyzing += 1,
                 QueueStatus::Staging
                 | QueueStatus::Encoding
                 | QueueStatus::Verifying
@@ -1393,7 +1409,7 @@ pub fn view<'a>(
             )
             .unwrap_or_default();
             let status_cell = tooltip_wrap(
-                badge(format_step_label(job.status, lang), status_tone(job.status), tokens),
+                badge(format_step_label(status_of(job), lang), status_tone(status_of(job)), tokens),
                 status_note,
                 tokens,
             );

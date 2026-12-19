@@ -157,6 +157,10 @@ pub async fn extract_samples_to_ram(
             "-nostdin",
             "-loglevel",
             "error",
+            // Als Eingabe-Option (vor `-i`): erzeugt fehlende Zeitstempel beim Lesen, sonst bricht
+            // der Matroska-Muxer bei MPEG-PS (.mpg/.vob) mit „unknown timestamp“ ab.
+            "-fflags",
+            "+genpts",
             "-ss",
             &format!("{ts:.3}"),
             "-i",

@@ -61,6 +61,9 @@ fn smooth_eta(
     }
 }
 
+/// Mindestabstand zwischen zwei Hardware-Messungen für die Live-Anzeige.
+const HARDWARE_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(900);
+
 /// Berechnet die sekundengenau heruntergezählte Restzeit seit der letzten Glättung.
 fn live_eta_secs(
     smoothed: Option<f64>,
@@ -80,6 +83,9 @@ pub struct SchedulerEngine {
     nas_lock: Arc<NasIoLock>,
     staging: Arc<StagingManager>,
     hardware: Arc<HardwareMonitor>,
+    /// Zuletzt gemessene Hardware-Werte (NVML/sysinfo sind teuer): die Oberfläche fragt den
+    /// Fortschritt bis zu 4x pro Sekunde ab, die Hardware wird aber höchstens 1x pro Sekunde gemessen.
+    hardware_cache: Mutex<Option<(Instant, crate::models::HardwareSnapshot)>>,
     runtime: Mutex<RuntimeState>,
     cancel_tx: Mutex<watch::Sender<bool>>,
     notify: Arc<Notify>,
@@ -99,6 +105,7 @@ impl SchedulerEngine {
             nas_lock,
             staging,
             hardware: Arc::new(HardwareMonitor::new()),
+            hardware_cache: Mutex::new(None),
             runtime: Mutex::new(RuntimeState {
                 state: SchedulerState::Idle,
                 session_started_at: None,
@@ -297,9 +304,24 @@ impl SchedulerEngine {
         self.hardware.sample(&ramdisk_path)
     }
 
+    /// Liefert Hardware-Werte, die höchstens ~1 s alt sind (misst nur bei Bedarf neu).
+    fn cached_hardware(&self, ramdisk_path: &str) -> crate::models::HardwareSnapshot {
+        if let Ok(guard) = self.hardware_cache.lock()
+            && let Some((at, hw)) = guard.as_ref()
+            && at.elapsed() < HARDWARE_SAMPLE_INTERVAL
+        {
+            return hw.clone();
+        }
+        let hw = self.hardware.sample(ramdisk_path);
+        if let Ok(mut guard) = self.hardware_cache.lock() {
+            *guard = Some((Instant::now(), hw.clone()));
+        }
+        hw
+    }
+
     pub fn snapshot(&self) -> SchedulerSnapshot {
         let settings = self.db.get_settings().unwrap_or_default();
-        let hardware = self.hardware.sample(&settings.ramdisk_path);
+        let hardware = self.cached_hardware(&settings.ramdisk_path);
         let pending_count = self.db.count_pending_jobs().unwrap_or(0).max(0) as u64;
         let now = Instant::now();
 
