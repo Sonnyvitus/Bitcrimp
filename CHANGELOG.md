@@ -4,6 +4,16 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.5.5] – 2026-12-19
+
+> Updates installieren sich wieder zuverlässig, auch wenn beim Klick auf „Installieren“ gerade Encodes laufen.
+
+### 🐛 Behoben
+- **Update wurde oft nicht installiert:** Der Installer beendete Bitcrimp mit `taskkill /T`, also samt allen Kindprozessen. Beim Auto-Update ist der Installer selbst ein Kindprozess von Bitcrimp. Brauchte Bitcrimp beim Beenden etwas länger (z. B. wegen laufender Encodes), beendete sich der Installer dadurch selbst: Bitcrimp war zu, das Update aber nicht installiert. Jetzt wartet der Installer bis zu 60 Sekunden, bis Bitcrimp sich beendet hat, und beendet nur Bitcrimp selbst.
+
+### 🔧 Verbessert
+- **Temp-Ordner aufgeräumt:** Alte Update-Installer (je ca. 7 MB) werden beim nächsten Update gelöscht, statt sich im Temp-Ordner zu sammeln.
+
 ## [1.5.4] – 2026-12-19
 
 > ffmpeg und ab-av1 aktualisieren sich beim Start von selbst, die Update-Prüfung erkennt neue ffmpeg-Builds zuverlässig, und VMAF bewertet kleine Videos jetzt realistisch.

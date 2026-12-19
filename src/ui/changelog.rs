@@ -43,6 +43,31 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.5.5",
+        date: "2026-12-19",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Updates installieren sich wieder zuverlässig, auch wenn gerade Encodes laufen.",
+            "Updates install reliably again, even while encodes are running.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[LocalizedText::new(
+                    "Der Installer beendete sich beim Auto-Update oft selbst mit (taskkill /T), dann war Bitcrimp zu, aber nicht aktualisiert. Er wartet jetzt bis zu 60 s auf das Beenden von Bitcrimp.",
+                    "The installer often killed itself during auto-update (taskkill /T), leaving Bitcrimp closed but not updated. It now waits up to 60 s for Bitcrimp to exit.",
+                )],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[LocalizedText::new(
+                    "Alte Update-Installer werden aus dem Temp-Ordner gelöscht.",
+                    "Old update installers are removed from the temp folder.",
+                )],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.5.4",
         date: "2026-12-19",
         is_preview: false,

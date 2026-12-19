@@ -40,11 +40,24 @@ ShowUninstDetails show
 Section "Bitcrimp" SecMain
   SectionIn RO
 
-  ; Laufende Instanz bei Update sauber schliessen lassen (kurz warten, dann falls noetig beenden)
-  nsExec::ExecToLog 'taskkill /IM ${EXE_NAME} /T'
-  Sleep 800
-  nsExec::ExecToLog 'taskkill /F /IM ${EXE_NAME} /T'
-  Sleep 300
+  ; Laufende Instanz schliessen. WICHTIG: kein /T - beim Auto-Update ist dieser Installer selbst
+  ; ein Kindprozess von bitcrimp.exe und wuerde sich mit /T mitbeenden (Update dann nie installiert).
+  ; Bitcrimp bricht beim Beenden laufende Encodes ab, das kann dauern: bis zu 60 s warten.
+  nsExec::ExecToLog 'taskkill /IM ${EXE_NAME}'
+  StrCpy $R2 0
+  wait_for_exit:
+    nsExec::ExecToStack 'cmd /c tasklist /FI "IMAGENAME eq ${EXE_NAME}" /NH | find /I "${EXE_NAME}"'
+    Pop $R3
+    Pop $R4
+    StrCmp $R3 "0" 0 app_closed
+    IntOp $R2 $R2 + 1
+    IntCmp $R2 120 force_close 0 force_close
+    Sleep 500
+    Goto wait_for_exit
+  force_close:
+    nsExec::ExecToLog 'taskkill /F /IM ${EXE_NAME}'
+    Sleep 1500
+  app_closed:
 
   SetOutPath "$INSTDIR"
   File "..\target\release\${EXE_NAME}"

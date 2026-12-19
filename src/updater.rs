@@ -196,6 +196,7 @@ where
         .map_err(|e| format!("HTTP-Client konnte nicht erstellt werden: {e}"))?;
     let ua = format!("Bitcrimp/{}", env!("CARGO_PKG_VERSION"));
 
+    remove_old_installers(&update.version);
     let temp_path = std::env::temp_dir().join(format!("Bitcrimp-Update-{}.exe", update.version));
     let mut last_err = String::new();
 
@@ -281,6 +282,23 @@ where
         .await
         .map_err(|e| format!("Datei-Flush fehlgeschlagen: {e}"))?;
     Ok(())
+}
+
+/// Entfernt Installer früherer Updates aus dem Temp-Ordner (je ~7 MB, sammelten sich sonst an).
+fn remove_old_installers(current_version: &str) {
+    let keep = format!("Bitcrimp-Update-{current_version}.exe");
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if name.starts_with("Bitcrimp-Update-") && name.ends_with(".exe") && name != keep {
+            let _ = std::fs::remove_file(&path);
+        } else if name.starts_with("Bitcrimp-") && name.contains("-updater-") && path.is_dir() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 fn launch_installer(installer_path: &PathBuf) -> Result<(), String> {
