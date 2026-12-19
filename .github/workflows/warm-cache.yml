@@ -1,0 +1,42 @@
+name: Build-Cache aufwärmen
+
+# Füllt den Rust-Cache auf `main`, damit Release-Builds (Tags) ihn nutzen können.
+# GitHub erlaubt Tag-Builds nur den Zugriff auf den eigenen Cache und den von `main`.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - '.github/workflows/warm-cache.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: warm-cache
+  cancel-in-progress: true
+
+jobs:
+  warm-cache:
+    runs-on: windows-latest
+    steps:
+      - name: Repository auschecken
+        uses: actions/checkout@v4
+
+      - name: Rust-Toolchain einrichten
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust-Cache laden
+        uses: swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+
+      - name: Tests und Release-Binary bauen (wie im Release-Workflow)
+        run: |
+          cargo test --release --no-run
+          cargo build --release

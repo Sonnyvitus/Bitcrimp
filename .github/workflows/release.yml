@@ -19,11 +19,18 @@ jobs:
       - name: Rust-Toolchain einrichten
         uses: dtolnay/rust-toolchain@stable
 
+      # Gemeinsamer Cache mit warm-cache.yml: Tag-Builds dürfen nur den Cache von `main` lesen,
+      # darum füllt warm-cache.yml ihn bei jedem Push auf `main`. Tags speichern selbst nichts.
       - name: Rust-Cache laden
         uses: swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # Tests im Release-Profil: nutzt dieselben übersetzten Pakete wie der Build danach
+      # (statt alles zweimal zu übersetzen).
       - name: Alle Rust-Tests ausführen
-        run: cargo test
+        run: cargo test --release
 
       - name: Release-Binary bauen (100 % natives Rust)
         run: cargo build --release
