@@ -154,6 +154,7 @@ pub enum SettingsMsg {
     KeepSubtitleLangsChanged(String),
     SearchSpeedChanged(SearchSpeed),
     PreserveHdrChanged(bool),
+    RestoreFilmGrainChanged(bool),
     RefreshEncoders,
     LanguageChanged(AppLanguage),
     ThemeChanged(ThemePreference),
@@ -831,6 +832,7 @@ pub fn view<'a>(
             ]
             .spacing(6)
             .align_y(Alignment::Center),
+            film_grain_row(draft.restore_film_grain, state.downloading_tool.as_deref(), lang, tokens),
             container(enc_box_col)
                 .width(Length::Fill)
                 .padding(10)
@@ -1639,6 +1641,41 @@ fn browse_btn<'a>(
     .style(secondary_button_style(tokens))
     .on_press(SettingsMsg::BrowseFolder(target))
     .into()
+}
+
+/// Schalter „Filmkorn wiederherstellen“ samt Download-Knopf, falls das Werkzeug fehlt.
+fn film_grain_row<'a>(
+    enabled: bool,
+    downloading: Option<&str>,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, SettingsMsg> {
+    let mut r = row![
+        checkbox(enabled)
+            .label(pick(
+                lang,
+                "Filmkorn wiederherstellen (natürlichere Haut, ca. +1–2 % Größe)",
+                "Restore film grain (more natural skin, approx. +1–2% size)",
+            ))
+            .on_toggle(SettingsMsg::RestoreFilmGrainChanged)
+            .size(15)
+            .text_size(12)
+            .style(checkbox_style(tokens)),
+        help_tip(
+            pick(
+                lang,
+                "NVENC glättet feines Korn und Hautstruktur. Nach dem Encode misst Bitcrimp an zwei kurzen Ausschnitten, wie viel Korn im Original fehlt, und trägt es als AV1-Korn-Beschreibung ein (nur Helligkeit). Der Player fügt es beim Abspielen hinzu; die Bilddaten bleiben unverändert. Nicht bei HDR- und Halbbild-Videos. Braucht das Werkzeug grav1synth (~95 MB Download).",
+                "NVENC smooths away fine grain and skin texture. After encoding, Bitcrimp measures on two short excerpts how much grain is missing compared to the source and writes it as AV1 film grain parameters (luma only). The player adds it during playback; picture data stays unchanged. Not for HDR or interlaced videos. Needs the grav1synth tool (~95 MB download).",
+            ),
+            tokens,
+        ),
+    ]
+    .spacing(6)
+    .align_y(Alignment::Center);
+    if enabled && !crate::media::film_grain::is_grain_tool_installed() {
+        r = r.push(dl_tool_btn("grav1synth", "grav1synth", downloading, true, lang, tokens));
+    }
+    r.into()
 }
 
 fn dl_tool_btn<'a>(

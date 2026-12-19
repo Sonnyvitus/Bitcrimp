@@ -15,6 +15,10 @@ use crate::models::AppSettings;
 
 const AB_AV1_LATEST_API: &str = "https://api.github.com/repos/alexheretic/ab-av1/releases/latest";
 const FFMPEG_LATEST_API: &str = "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/latest";
+/// grav1synth (Filmkorn) gibt es upstream nicht für Windows: Bitcrimp baut es per Workflow
+/// `grav1synth.yml` und legt es als Vorab-Release `tools-grav1synth` ab.
+const GRAIN_TOOL_URL: &str =
+    "https://github.com/Sonnyvitus/Bitcrimp/releases/download/tools-grav1synth/grav1synth.exe";
 /// Vergleich zweier Stände im offiziellen FFmpeg-Repo (`{commit}...release/{major}.{minor}`).
 const FFMPEG_COMPARE_API: &str = "https://api.github.com/repos/FFmpeg/FFmpeg/compare";
 /// Ohne GitHub-Vergleich gilt ein Build erst nach so vielen Tagen als veraltet (die Builds
@@ -157,6 +161,17 @@ pub fn select_ffmpeg_win64_asset<'a>(assets: &'a [GitHubAsset]) -> Option<&'a Gi
 }
 
 /// Erzeugt ein `tokio::process::Command`, das unter Windows kein Konsolenfenster öffnet.
+/// Wählt das Archiv mit den ffmpeg-9.x-Bibliotheken (DLLs), gegen die grav1synth gebaut ist.
+pub fn select_ffmpeg_shared_9_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
+    assets
+        .iter()
+        .filter(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower.ends_with(".zip") && lower.contains("win64-gpl-shared-9.")
+        })
+        .max_by(|a, b| a.name.cmp(&b.name))
+}
+
 pub fn silent_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
@@ -932,6 +947,86 @@ pub async fn download_official_tool(tool: &str) -> Result<ToolDownloadResult, Ap
                     .collect(),
             })
         }
+        "grav1synth" | "filmkorn" => {
+            use crate::media::film_grain::{grain_tool_dir, GRAIN_TOOL_DLLS, GRAIN_TOOL_EXE};
+            let dir = grain_tool_dir();
+            std::fs::create_dir_all(&dir)?;
+
+            let exe = dir.join(GRAIN_TOOL_EXE);
+            download_to_file(GRAIN_TOOL_URL, &exe).await?;
+
+            let release = fetch_github_release(FFMPEG_LATEST_API).await?;
+            let asset = select_ffmpeg_shared_9_asset(&release.assets).ok_or_else(|| {
+                AppError::NotFound(
+                    "Kein ffmpeg-9.x-Archiv mit Bibliotheken (shared) gefunden".to_string(),
+                )
+            })?;
+            let zip_path = dir.join("ffmpeg-shared-download.zip");
+            download_to_file(&asset.browser_download_url, &zip_path).await?;
+
+            let dir_c = dir.clone();
+            let zip_c = zip_path.clone();
+            let mut saved = tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>, AppError> {
+                let file = std::fs::File::open(&zip_c)?;
+                let mut archive = zip::ZipArchive::new(file)
+                    .map_err(|e| AppError::Internal(format!("ZIP-Archiv ungültig: {e}")))?;
+                let mut saved = Vec::new();
+                for i in 0..archive.len() {
+                    let mut entry = archive
+                        .by_index(i)
+                        .map_err(|e| AppError::Internal(format!("ZIP-Lesefehler: {e}")))?;
+                    let name = entry
+                        .name()
+                        .map_err(|e| AppError::Internal(format!("ZIP-Eintragsname ungültig: {e}")))?
+                        .replace('\\', "/");
+                    let Some(dll) = GRAIN_TOOL_DLLS
+                        .iter()
+                        .find(|d| name.ends_with(&format!("/bin/{d}")))
+                    else {
+                        continue;
+                    };
+                    let out_path = dir_c.join(dll);
+                    let tmp_path = out_path.with_extension("tmp");
+                    {
+                        let mut out_file = std::fs::File::create(&tmp_path)?;
+                        std::io::copy(&mut entry, &mut out_file)?;
+                        out_file.flush()?;
+                    }
+                    if out_path.exists() {
+                        let _ = std::fs::remove_file(&out_path);
+                    }
+                    std::fs::rename(&tmp_path, &out_path)?;
+                    saved.push(out_path);
+                }
+                let _ = std::fs::remove_file(&zip_c);
+                if saved.len() != GRAIN_TOOL_DLLS.len() {
+                    return Err(AppError::NotFound(format!(
+                        "Im ffmpeg-Archiv fehlen Bibliotheken für grav1synth ({} von {})",
+                        saved.len(),
+                        GRAIN_TOOL_DLLS.len()
+                    )));
+                }
+                Ok(saved)
+            })
+            .await
+            .map_err(|e| AppError::Internal(format!("Entpacken abgebrochen: {e}")))??;
+
+            let version = probe_tool_version(&exe, &["--version"]).await;
+            if version.is_none() {
+                return Err(AppError::Internal(
+                    "grav1synth startet nicht (Bibliotheken passen nicht)".to_string(),
+                ));
+            }
+            saved.insert(0, exe);
+            Ok(ToolDownloadResult {
+                tool: "grav1synth".to_string(),
+                version,
+                installed_paths: saved
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
+            })
+        }
         other => Err(AppError::InvalidConfig(format!(
             "Unbekanntes Tool für den Download: '{other}'"
         ))),
@@ -962,6 +1057,27 @@ mod tests {
 
         // Falls ein Tool im PATH existiert, schlägt zumindest nichts unkontrolliert fehl.
         let _ = resolve_tools(&settings);
+    }
+
+    #[test]
+    fn selects_ffmpeg_9_shared_asset_for_grain_tool() {
+        let assets: Vec<GitHubAsset> = [
+            "ffmpeg-master-latest-win64-gpl-shared.zip",
+            "ffmpeg-n8.1-latest-win64-gpl-shared-8.1.zip",
+            "ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip",
+            "ffmpeg-n9.1-latest-win64-gpl-9.1.zip",
+            "ffmpeg-n9.1-latest-linux64-gpl-shared-9.1.tar.xz",
+        ]
+        .iter()
+        .map(|n| GitHubAsset {
+            name: n.to_string(),
+            browser_download_url: format!("https://example.invalid/{n}"),
+        })
+        .collect();
+        assert_eq!(
+            select_ffmpeg_shared_9_asset(&assets).map(|a| a.name.as_str()),
+            Some("ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip")
+        );
     }
 
     #[test]

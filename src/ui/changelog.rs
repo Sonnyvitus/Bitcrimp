@@ -43,6 +43,22 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.5.12",
+        date: "2026-12-19",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Neuer Schalter „Filmkorn wiederherstellen“: Haut und feine Strukturen sehen fast wie im Original aus.",
+            "New option “Restore film grain”: skin and fine textures look almost like the original.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Added,
+            items: &[LocalizedText::new(
+                "Filmkorn wiederherstellen (Einstellungen, standardmäßig aus): Nach dem Encode misst Bitcrimp das fehlende Korn an zwei kurzen Ausschnitten und trägt es als AV1-Korn-Beschreibung ein (nur Helligkeit, ca. +1–2 % Größe). Nicht bei HDR- und Halbbild-Videos. Lädt beim Einschalten einmalig das Werkzeug grav1synth.",
+                "Restore film grain (settings, off by default): after encoding, Bitcrimp measures the missing grain on two short excerpts and writes it as AV1 film grain parameters (luma only, approx. +1–2% size). Not for HDR or interlaced videos. Downloads the grav1synth tool once when enabled.",
+            )],
+        }],
+    },
+    ChangelogRelease {
         version: "1.5.11",
         date: "2026-12-19",
         is_preview: false,

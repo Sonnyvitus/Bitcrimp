@@ -264,6 +264,9 @@ pub struct AppSettings {
     pub keep_subtitle_languages: Vec<String>,
     /// HDR10-/HLG-/BT.2020-Farbraum-Metadaten automatisch im Encode erhalten.
     pub preserve_hdr_metadata: bool,
+    /// Nach dem Encode fehlendes Filmkorn messen und als AV1-Korn-Beschreibung eintragen
+    /// (nur Helligkeit, ~1–2 % größer, natürlichere Hautstruktur).
+    pub restore_film_grain: bool,
     /// Geschwindigkeit / Genauigkeit der `ab-av1 crf-search`-Stichprobenanalyse.
     pub search_speed: SearchSpeed,
     /// Benutzeroberflächen-Sprache (`de` oder `en`).
@@ -321,6 +324,7 @@ impl Default for AppSettings {
             keep_audio_languages: Vec::new(),
             keep_subtitle_languages: Vec::new(),
             preserve_hdr_metadata: true,
+            restore_film_grain: false,
             search_speed: SearchSpeed::Balanced,
             language: AppLanguage::De,
             skip_codecs: vec!["av1".to_string(), "hevc".to_string()],

@@ -3,6 +3,7 @@
 pub mod ab_av1;
 pub mod audio_plan;
 pub mod color_tags;
+pub mod film_grain;
 pub mod encoders;
 pub mod ffprobe;
 pub mod idet;
@@ -1436,6 +1437,52 @@ where
         }
     };
     ensure_not_cancelled(cancel_rx)?;
+
+    // 3b. Filmkorn wiederherstellen (optional, best effort): vor der Größenprüfung, damit die
+    // Ersparnis inklusive Korn-Beschreibung gemessen wird.
+    match film_grain::grain_applicable(settings, resolved_encoder.codec, &probe, idet_res.interlaced) {
+        Ok(()) => {
+            on_update(WorkerProgressUpdate {
+                step: QueueStatus::Verifying,
+                progress_pct: 86.0,
+                stage_progress_pct: None,
+                stage_detail: Some(match lang {
+                    AppLanguage::De => "Messe Filmkorn & trage es ein...".to_string(),
+                    AppLanguage::En => "Measuring & restoring film grain...".to_string(),
+                }),
+                staging_location: Some(staging_loc),
+                determined_cq: Some(cq_rounded),
+                fps: None,
+                eta_secs: None,
+            });
+            match film_grain::restore_film_grain(
+                &tools.ffmpeg,
+                &tools.ffprobe,
+                source_path,
+                &staged_output,
+                &probe,
+            )
+            .await
+            {
+                Ok(film_grain::GrainOutcome::Applied { luma_strength }) => tracing::info!(
+                    "Filmkorn eingetragen (Stärke {luma_strength:.1}): {}",
+                    job.file_name
+                ),
+                Ok(film_grain::GrainOutcome::Skipped(why)) => {
+                    tracing::info!("Filmkorn übersprungen ({why}): {}", job.file_name)
+                }
+                Err(err) => tracing::warn!(
+                    "Filmkorn fehlgeschlagen, Encode bleibt ohne Korn ({err}): {}",
+                    job.file_name
+                ),
+            }
+            ensure_not_cancelled(cancel_rx)?;
+        }
+        Err(why) if settings.restore_film_grain => {
+            tracing::info!("Filmkorn nicht angewendet ({why}): {}", job.file_name)
+        }
+        Err(_) => {}
+    }
 
     // 4. Verifizierung (Laufzeit & Größenschutz, 86% -> 91%)
     on_update(WorkerProgressUpdate {

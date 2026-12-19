@@ -4,6 +4,22 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.5.12] – 2026-12-19
+
+> Neuer Schalter „Filmkorn wiederherstellen“: Haut und feine Strukturen sehen fast wie im Original aus.
+
+### ✨ Neu
+- **Filmkorn wiederherstellen:** NVENC glättet feines Korn und Hautstruktur weg. Mit dem neuen Schalter in den Einstellungen misst Bitcrimp nach dem Encode an zwei kurzen Ausschnitten, wie viel Korn im Original fehlt, und trägt es als AV1-Korn-Beschreibung in die Datei ein. Der Player legt das Korn beim Abspielen wieder darüber, die Bilddaten bleiben unverändert.
+
+  | | |
+  |---|---|
+  | Größe | ca. +1–2 % (nur Helligkeits-Korn) |
+  | Zeit | ca. 20 s pro 1080p-Video, wenige Sekunden bei SD |
+  | Standard | aus |
+  | ausgenommen | HDR- und Halbbild-Videos |
+
+  Dafür lädt Bitcrimp beim Einschalten einmalig das Werkzeug grav1synth (~95 MB). Geht beim Korn etwas schief, bleibt das Encode einfach ohne Korn.
+
 ## [1.5.11] – 2026-12-19
 
 > Encodes zeigen die Farben jetzt wie das Original: Haut wirkt nicht mehr blasser.

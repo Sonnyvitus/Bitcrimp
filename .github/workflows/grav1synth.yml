@@ -1,0 +1,70 @@
+name: Werkzeug grav1synth bauen
+
+# grav1synth (Filmkorn-Synthese, MIT-Lizenz) gibt es upstream nicht als Windows-Programm.
+# Dieser Workflow baut eine feste Version und legt sie als Vorab-Release `tools-grav1synth` ab.
+# Bitcrimp lädt grav1synth.exe von dort; die passenden ffmpeg-9.x-DLLs holt die App direkt
+# von FFmpeg-Builds. Nur bei Bedarf von Hand starten (Actions → Run workflow).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  GRAV1SYNTH_COMMIT: 2bb338132d64e4dc18dd5ef7f19d919938b9f584
+  FFMPEG_SHARED_ASSET: ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: grav1synth auschecken
+        uses: actions/checkout@v4
+        with:
+          repository: rust-av/grav1synth
+          ref: ${{ env.GRAV1SYNTH_COMMIT }}
+
+      - name: Rust-Toolchain einrichten
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: ffmpeg-9.1-Bibliotheken (shared) laden
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download latest -R FFmpeg-Builds/FFmpeg-Builds -p $env:FFMPEG_SHARED_ASSET -D ffdl
+          Expand-Archive "ffdl/$env:FFMPEG_SHARED_ASSET" -DestinationPath ffdl
+          $dir = (Get-ChildItem ffdl -Directory | Select-Object -First 1).FullName
+          "FFMPEG_DIR=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: grav1synth bauen
+        run: cargo build --release --locked
+
+      - name: Kurztest mit genau den DLLs, die Bitcrimp mitlädt
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force test | Out-Null
+          Copy-Item target/release/grav1synth.exe test/
+          foreach ($d in 'avcodec-63','avformat-63','avutil-61','swresample-7') {
+            Copy-Item "$env:FFMPEG_DIR/bin/$d.dll" test/
+          }
+          ./test/grav1synth.exe --version
+          if ($LASTEXITCODE -ne 0) { throw "grav1synth startet nicht" }
+          Copy-Item target/release/grav1synth.exe grav1synth.exe
+
+      - name: Als Vorab-Release tools-grav1synth veröffentlichen
+        uses: softprops/action-gh-release@v2
+        with:
+          repository: ${{ github.repository }}
+          tag_name: tools-grav1synth
+          target_commitish: ${{ github.sha }}
+          name: "Werkzeug: grav1synth (Filmkorn)"
+          prerelease: true
+          make_latest: false
+          body: |
+            Windows-Build von [grav1synth](https://github.com/rust-av/grav1synth) (MIT), Commit `${{ env.GRAV1SYNTH_COMMIT }}`.
+            Wird von Bitcrimp für „Filmkorn wiederherstellen“ geladen. Braucht die ffmpeg-9.x-DLLs
+            avcodec-63, avformat-63, avutil-61 und swresample-7 im selben Ordner (lädt Bitcrimp selbst).
+          files: grav1synth.exe

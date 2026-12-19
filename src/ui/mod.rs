@@ -1235,6 +1235,26 @@ impl BitcrimpApp {
                 SettingsMsg::PreserveHdrChanged(v) => {
                     self.settings_state.draft.preserve_hdr_metadata = v
                 }
+                SettingsMsg::RestoreFilmGrainChanged(v) => {
+                    self.settings_state.draft.restore_film_grain = v;
+                    // Werkzeug gleich mitladen, damit der nächste Job schon Korn bekommt.
+                    if v
+                        && !crate::media::film_grain::is_grain_tool_installed()
+                        && self.settings_state.downloading_tool.is_none()
+                    {
+                        self.settings_state.downloading_tool = Some("grav1synth".to_string());
+                        self.settings_state.tool_message = None;
+                        let core = Arc::clone(&self.core);
+                        return Task::perform(
+                            async move {
+                                core.download_tool("grav1synth".to_string())
+                                    .await
+                                    .map_err(|e| e.to_string())
+                            },
+                            Message::ToolDownloaded,
+                        );
+                    }
+                }
                 SettingsMsg::RefreshEncoders => {
                     self.settings_state.checking_encoders = true;
                     let core = Arc::clone(&self.core);
