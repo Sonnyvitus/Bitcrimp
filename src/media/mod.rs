@@ -1,6 +1,7 @@
 //! Medien-Engine (Phase 2): Scanner, Analyse, Staging, Encoding und Safe-Replace.
 
 pub mod ab_av1;
+pub mod audio_plan;
 pub mod encoders;
 pub mod ffprobe;
 pub mod idet;

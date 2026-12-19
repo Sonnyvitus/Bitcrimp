@@ -24,8 +24,7 @@ use crate::media::preprocess::{
 };
 use crate::media::tools::{is_os_termination_exit_status, kill_child_process_tree, silent_command};
 use crate::models::{
-    AppSettings, AudioMode, EncoderBackend, EncoderProfile, OutputFormat, SmartAudioSurround,
-    VideoCodec,
+    AppSettings, AudioMode, EncoderBackend, EncoderProfile, OutputFormat, VideoCodec,
 };
 
 /// Mindestens freizuhaltender System-RAM für Windows & andere Apps (8 GiB).
@@ -554,78 +553,23 @@ fn push_ffmpeg_audio_args(args: &mut Vec<String>, settings: &AppSettings, probe:
                 "aresample=async=1".to_string(),
             ]);
         }
-        AudioMode::Auto => {
-            if probe.audio_streams.is_empty() {
+        AudioMode::Auto => match crate::media::audio_plan::auto_audio_plan(probe, settings) {
+            crate::media::audio_plan::AutoAudioPlan::Copy => {
                 args.extend(["-c:a".to_string(), "copy".to_string()]);
-                return;
             }
-
-            let all_efficient = probe.audio_streams.iter().all(|s| {
-                let codec = s.codec.trim().to_ascii_lowercase();
-                if codec == "opus" {
-                    return true;
-                }
-                if codec == "aac" {
-                    let ch_ok = s.channels.unwrap_or(2) <= 2;
-                    let br_ok = s.bitrate.is_some_and(|b| b <= 128_000);
-                    return ch_ok && br_ok;
-                }
-                false
-            });
-            // Im Reparatur-Modus liegt der Ton als FLAC vor: nie 1:1 kopieren.
-            if all_efficient && !settings.repair_audio {
-                args.extend(["-c:a".to_string(), "copy".to_string()]);
-                return;
-            }
-
-            let max_channels = probe
-                .audio_streams
-                .iter()
-                .filter_map(|s| s.channels)
-                .max()
-                .unwrap_or(2);
-
-            if max_channels >= 5 {
-                match settings.smart_audio_surround {
-                    SmartAudioSurround::Copy if !settings.repair_audio => {
-                        args.extend(["-c:a".to_string(), "copy".to_string()]);
-                    }
-                    _ => {
-                        let bitrate = if max_channels >= 7 { "320k" } else { "256k" };
-                        args.extend([
-                            "-c:a".to_string(),
-                            "libopus".to_string(),
-                            "-b:a".to_string(),
-                            bitrate.to_string(),
-                            "-af".to_string(),
-                            "aresample=async=1".to_string(),
-                        ]);
-                    }
-                }
-            } else if max_channels == 1 {
+            crate::media::audio_plan::AutoAudioPlan::Opus { bitrate_bps, channels } => {
                 args.extend([
                     "-c:a".to_string(),
                     "libopus".to_string(),
                     "-b:a".to_string(),
-                    "64k".to_string(),
-                    "-ac".to_string(),
-                    "1".to_string(),
-                    "-af".to_string(),
-                    "aresample=async=1".to_string(),
+                    crate::media::audio_plan::AutoAudioPlan::bitrate_arg(bitrate_bps),
                 ]);
-            } else {
-                args.extend([
-                    "-c:a".to_string(),
-                    "libopus".to_string(),
-                    "-b:a".to_string(),
-                    "112k".to_string(),
-                    "-ac".to_string(),
-                    "2".to_string(),
-                    "-af".to_string(),
-                    "aresample=async=1".to_string(),
-                ]);
+                if let Some(ch) = channels {
+                    args.extend(["-ac".to_string(), ch.to_string()]);
+                }
+                args.extend(["-af".to_string(), "aresample=async=1".to_string()]);
             }
-        }
+        },
     }
 }
 

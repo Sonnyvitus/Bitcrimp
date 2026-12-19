@@ -43,6 +43,34 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.5.8",
+        date: "2026-12-19",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Der Ton wird nie größer als im Original, die Vorhersage rechnet ihn wie das echte Encode.",
+            "Audio never gets bigger than the original, and the prediction calculates it like the real encode.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[LocalizedText::new(
+                    "Ton-Automatik: Opus bekommt nie mehr Bitrate als das Original (WMA 64k → Opus 64k statt 112k, Mono 32k → 32k). MP3 bis 128k wird verlustfrei kopiert.",
+                    "Audio auto mode: Opus never gets more bitrate than the original (WMA 64k → Opus 64k instead of 112k, mono 32k → 32k). MP3 up to 128k is copied losslessly.",
+                ), LocalizedText::new(
+                    "Puffer für Grenzfälle: Vorab übersprungen wird erst 10 Prozentpunkte unter der Mindest-Ersparnis. Knappe Fälle werden kodiert, danach entscheidet die exakte Größenprüfung.",
+                    "Margin for borderline cases: skipping before encoding now needs a prediction 10 points below the minimum savings. Close cases are encoded and the exact size check decides afterwards.",
+                )],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[LocalizedText::new(
+                    "Die Vorhersage „wäre größer“ schätzte den Ton mit eigener Regel (Mono immer 112k) und lag bei kleinen Videos 10–14 % zu hoch. Jetzt gilt dieselbe Regel wie beim Encode.",
+                    "The 'would be larger' prediction estimated audio with its own rule (mono always 112k) and was 10–14% too high for small videos. It now uses the same rule as the encode.",
+                )],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.5.7",
         date: "2026-12-19",
         is_preview: false,

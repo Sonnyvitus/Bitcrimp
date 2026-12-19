@@ -4,6 +4,25 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.5.8] – 2026-12-19
+
+> Der Ton wird nie mehr größer als im Original, und die Vorhersage „wäre größer“ rechnet den Ton genau so wie das echte Encode.
+
+### 🔧 Verbessert
+- **Intelligentere Ton-Automatik:** Opus bekommt nie mehr Bitrate als das Original. Bisher wurde Stereo immer mit 112 kbit/s kodiert, auch wenn das Original nur 64 kbit/s hatte, und die Datei wurde dadurch größer.
+
+  | Ton im Original | bisher | jetzt |
+  |---|---|---|
+  | WMA 64k Stereo | Opus 112k | Opus 64k |
+  | WMA 32k Mono | Opus 64k | Opus 32k |
+  | MP3 bis 128k Stereo | Opus 112k | 1:1 kopiert, ohne Verlust |
+  | AC3/DTS Stereo, AAC über 128k | Opus 112k | Opus 112k |
+
+- **Puffer für Grenzfälle:** Die Vorhersage aus wenigen Proben kann um bis zu 17 % danebenliegen. Vorab übersprungen wird darum erst, wenn sie mehr als 10 Prozentpunkte unter der Mindest-Ersparnis liegt. Grenzfälle werden kodiert, danach entscheidet die exakte Prüfung mit dem echten Minimum.
+
+### 🐛 Behoben
+- **Ton-Schätzung der Vorhersage:** Die Vorhersage „wäre größer“ rechnete den Ton mit einer eigenen Regel, z. B. Mono immer mit 112 kbit/s. Bei kleinen alten Videos lag sie dadurch um 10–14 % zu hoch. Jetzt nutzen Vorhersage und Encode dieselbe Regel.
+
 ## [1.5.7] – 2026-12-19
 
 > Alte SD-Videos werden wieder fair bewertet und verlieren beim Kodieren keine Bilder mehr.

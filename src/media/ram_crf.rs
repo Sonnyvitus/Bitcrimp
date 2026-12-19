@@ -27,8 +27,7 @@ use crate::media::idet::{IdetResult, is_4k_or_above, parse_idet_output};
 use crate::media::nas_lock::NasIoLock;
 use crate::media::tools::{is_os_termination_exit_status, kill_child_process_tree, silent_command};
 use crate::models::{
-    AppSettings, AudioMode, EncoderBackend, EncoderProfile, QualityMetric, SearchSpeed,
-    SmartAudioSurround, VideoCodec,
+    AppSettings, AudioMode, EncoderBackend, EncoderProfile, QualityMetric, SearchSpeed, VideoCodec,
 };
 
 /// Mindestens benötigter freier System-RAM für die RAM-Voranalyse (2 GiB Sicherheitsreserve).
@@ -1031,26 +1030,24 @@ fn estimate_output_audio_bytes(probe: &ProbeResult, settings: &AppSettings) -> u
     let output_bps: u64 = match settings.audio_mode {
         AudioMode::Passthrough => source_audio_bps,
         AudioMode::Opus96 => 96_000 * probe.audio_streams.len() as u64,
-        AudioMode::Auto => {
-            let max_ch = probe
-                .audio_streams
-                .iter()
-                .filter_map(|s| s.channels)
-                .max()
-                .unwrap_or(2);
-            if max_ch >= 5 && settings.smart_audio_surround == SmartAudioSurround::Copy {
-                source_audio_bps
-            } else if max_ch >= 7 {
-                320_000 * probe.audio_streams.len() as u64
-            } else if max_ch >= 5 {
-                256_000 * probe.audio_streams.len() as u64
-            } else {
-                112_000 * probe.audio_streams.len() as u64
-            }
-        }
+        // dieselbe Regel wie das echte Encode (`audio_plan::auto_audio_plan`)
+        AudioMode::Auto => crate::media::audio_plan::auto_audio_output_bps(probe, settings),
     };
 
     ((output_bps as f64 / 8.0) * probe.duration_secs).round() as u64
+}
+
+/// Puffer in Prozentpunkten für die Vorab-Entscheidung „zu wenig Ersparnis“.
+///
+/// Die Hochrechnung aus wenigen Proben lag im Test (19.12.2026, 4 Videos) bis zu 17 % neben der
+/// echten Videogröße. Darum wird erst übersprungen, wenn die Vorhersage deutlich unter dem
+/// Minimum liegt. Grenzfälle werden kodiert, und die exakte Prüfung nach dem Encode
+/// (`safe_replace`) entscheidet mit dem echten Minimum.
+pub const PREDICTION_SAVINGS_MARGIN_PCT: f64 = 10.0;
+
+/// Größte vorhergesagte Dateigröße (in % des Originals), bei der ein Video noch kodiert wird.
+pub fn pre_encode_max_encoded_pct(settings: &AppSettings) -> f64 {
+    (100.0 - settings.min_savings_percent + PREDICTION_SAVINGS_MARGIN_PCT).clamp(10.0, 110.0)
 }
 
 /// Rechnet die aus den Samples gemessene Video-Größe inkl. Audio auf die Gesamtdatei hoch.
@@ -1167,7 +1164,7 @@ where
         QualityMetric::Vmaf => settings.vmaf_target,
         QualityMetric::Xpsnr => settings.xpsnr_target,
     };
-    let max_encoded_pct = (100.0 - settings.min_savings_percent).clamp(10.0, 99.0);
+    let max_encoded_pct = pre_encode_max_encoded_pct(settings);
 
     let mut attempts: Vec<SampleAttempt> = Vec::new();
     let mut tried_scores: Vec<(i32, f64)> = Vec::new();
@@ -1431,6 +1428,20 @@ mod tests {
         assert_eq!(vmaf_upscale_target(1280, 720, false), Some((1920, -1)));
         assert_eq!(vmaf_upscale_target(3840, 2160, true), None);
         assert_eq!(vmaf_upscale_target(3000, 1600, true), Some((3840, -1)));
+    }
+
+    #[test]
+    fn pre_encode_limit_has_margin_for_prediction_errors() {
+        let mut settings = AppSettings {
+            min_savings_percent: 8.0,
+            ..AppSettings::default()
+        };
+        // Vorab erst überspringen, wenn die Vorhersage mehr als 2 % größer als das Original ist
+        assert!((pre_encode_max_encoded_pct(&settings) - 102.0).abs() < 1e-9);
+        settings.min_savings_percent = 30.0;
+        assert!((pre_encode_max_encoded_pct(&settings) - 80.0).abs() < 1e-9);
+        settings.min_savings_percent = 0.0;
+        assert!((pre_encode_max_encoded_pct(&settings) - 110.0).abs() < 1e-9);
     }
 
     #[test]

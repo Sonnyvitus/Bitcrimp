@@ -13,7 +13,7 @@ use crate::media::ffprobe::ProbeResult;
 use crate::media::tools::silent_command;
 use crate::models::{
     AppSettings, AudioMode, EncoderBackend, EncoderProfile, OutputFormat, QualityMetric,
-    SearchSpeed, SmartAudioSurround, VideoCodec,
+    SearchSpeed, VideoCodec,
 };
 
 /// Einzelner Stichproben-Versuch aus `ab-av1 crf-search --stdout-format json`.
@@ -398,75 +398,25 @@ pub fn push_audio_args(
                 args.extend(["--acodec".to_string(), "copy".to_string()]);
                 return;
             };
-            if probe.audio_streams.is_empty() {
-                args.extend(["--acodec".to_string(), "copy".to_string()]);
-                return;
-            }
-
-            let all_efficient = probe.audio_streams.iter().all(|s| {
-                let codec = s.codec.trim().to_ascii_lowercase();
-                if codec == "opus" {
-                    return true;
+            match crate::media::audio_plan::auto_audio_plan(probe, settings) {
+                crate::media::audio_plan::AutoAudioPlan::Copy => {
+                    args.extend(["--acodec".to_string(), "copy".to_string()]);
                 }
-                if codec == "aac" {
-                    let ch_ok = s.channels.unwrap_or(2) <= 2;
-                    let br_ok = s.bitrate.is_some_and(|b| b <= 128_000);
-                    return ch_ok && br_ok;
-                }
-                false
-            });
-            // Im Reparatur-Modus liegt der Ton als FLAC vor: nie 1:1 kopieren.
-            if all_efficient && !settings.repair_audio {
-                args.extend(["--acodec".to_string(), "copy".to_string()]);
-                return;
-            }
-
-            let max_channels = probe
-                .audio_streams
-                .iter()
-                .filter_map(|s| s.channels)
-                .max()
-                .unwrap_or(2);
-
-            if max_channels >= 5 {
-                match settings.smart_audio_surround {
-                    SmartAudioSurround::Copy if !settings.repair_audio => {
-                        args.extend(["--acodec".to_string(), "copy".to_string()]);
+                crate::media::audio_plan::AutoAudioPlan::Opus { bitrate_bps, channels } => {
+                    args.extend([
+                        "--acodec".to_string(),
+                        "libopus".to_string(),
+                        "--enc".to_string(),
+                        format!(
+                            "b:a={}",
+                            crate::media::audio_plan::AutoAudioPlan::bitrate_arg(bitrate_bps)
+                        ),
+                    ]);
+                    if let Some(ch) = channels {
+                        args.extend(["--enc".to_string(), format!("ac={ch}")]);
                     }
-                    _ => {
-                        let bitrate = if max_channels >= 7 { "320k" } else { "256k" };
-                        args.extend([
-                            "--acodec".to_string(),
-                            "libopus".to_string(),
-                            "--enc".to_string(),
-                            format!("b:a={bitrate}"),
-                            "--enc".to_string(),
-                            "af=aresample=async=1".to_string(),
-                        ]);
-                    }
+                    args.extend(["--enc".to_string(), "af=aresample=async=1".to_string()]);
                 }
-            } else if max_channels == 1 {
-                args.extend([
-                    "--acodec".to_string(),
-                    "libopus".to_string(),
-                    "--enc".to_string(),
-                    "b:a=64k".to_string(),
-                    "--enc".to_string(),
-                    "ac=1".to_string(),
-                    "--enc".to_string(),
-                    "af=aresample=async=1".to_string(),
-                ]);
-            } else {
-                args.extend([
-                    "--acodec".to_string(),
-                    "libopus".to_string(),
-                    "--enc".to_string(),
-                    "b:a=112k".to_string(),
-                    "--enc".to_string(),
-                    "ac=2".to_string(),
-                    "--enc".to_string(),
-                    "af=aresample=async=1".to_string(),
-                ]);
             }
         }
     }
@@ -508,7 +458,7 @@ pub fn build_crf_search_args(
         }
     }
 
-    let max_encoded_percent = (100.0 - settings.min_savings_percent).clamp(10.0, 99.0);
+    let max_encoded_percent = crate::media::ram_crf::pre_encode_max_encoded_pct(settings);
     args.push("--max-encoded-percent".to_string());
     args.push(format!("{max_encoded_percent:.2}"));
 
@@ -1251,6 +1201,7 @@ pub async fn run_encode(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::SmartAudioSurround;
 
     #[test]
     fn parses_successful_crf_search_ndjson() {
@@ -1330,7 +1281,8 @@ mod tests {
         assert!(args.contains(&"p7".to_string()));
         assert!(args.contains(&"bwdif=mode=0:parity=-1:deint=1".to_string()));
         assert!(args.contains(&"--min-vmaf".to_string()));
-        assert!(args.contains(&"88.00".to_string()));
+        // Minimum 12 % mit 10 Punkten Puffer für die Vorhersage: bis 98 % der Originalgröße
+        assert!(args.contains(&"98.00".to_string()));
     }
 
     #[test]
