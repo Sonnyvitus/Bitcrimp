@@ -831,6 +831,15 @@ impl SchedulerEngine {
                         Path::new(&job.source_path),
                         settings.language,
                     );
+                } else if !Path::new(&job.source_path).exists() {
+                    // Datei wurde nach dem Einreihen gelöscht/umbenannt: kein echter Fehler,
+                    // Eintrag still aus der Warteschlange nehmen statt den Verlauf zu füllen.
+                    tracing::info!(
+                        "Quelldatei '{}' existiert nicht mehr, Job wird entfernt: {}",
+                        job.source_path,
+                        err
+                    );
+                    let _ = self.db.complete_and_remove_queue_job(&job.id);
                 } else {
                     let msg = err.to_string();
                     self.record_job_failure(&job, &settings, &msg);

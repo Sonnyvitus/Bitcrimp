@@ -134,6 +134,7 @@ where
             source_path,
             probe.video_stream_index,
             &selection,
+            settings.repair_audio,
             total_bytes,
             cancel_rx,
             on_progress,
@@ -183,11 +184,13 @@ where
     Ok((data, is_mkv, probe.clone()))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_remux_to_ram<F>(
     ffmpeg_bin: &Path,
     source_path: &Path,
     video_stream_index: usize,
     selection: &StreamSelection,
+    repair_audio: bool,
     estimated_total_bytes: u64,
     cancel_rx: &mut watch::Receiver<bool>,
     on_progress: F,
@@ -202,11 +205,14 @@ where
         "error".to_string(),
         "-fflags".to_string(),
         "+genpts".to_string(),
+    ];
+    crate::media::preprocess::push_repair_input_args(&mut args, repair_audio);
+    args.extend([
         "-i".to_string(),
         source_path.to_string_lossy().into_owned(),
         "-map".to_string(),
         format!("0:{video_stream_index}"),
-    ];
+    ]);
 
     match &selection.audio_indices {
         None => args.extend(["-map".to_string(), "0:a?".to_string()]),
@@ -232,8 +238,9 @@ where
         "-dn".to_string(),
         "-max_muxing_queue_size".to_string(),
         "4096".to_string(),
-        "-c".to_string(),
-        "copy".to_string(),
+    ]);
+    crate::media::preprocess::push_remux_codec_args(&mut args, false, repair_audio);
+    args.extend([
         "-f".to_string(),
         "matroska".to_string(),
         "pipe:1".to_string(),
@@ -559,7 +566,8 @@ fn push_ffmpeg_audio_args(args: &mut Vec<String>, settings: &AppSettings, probe:
                 }
                 false
             });
-            if all_efficient {
+            // Im Reparatur-Modus liegt der Ton als FLAC vor: nie 1:1 kopieren.
+            if all_efficient && !settings.repair_audio {
                 args.extend(["-c:a".to_string(), "copy".to_string()]);
                 return;
             }
@@ -573,10 +581,10 @@ fn push_ffmpeg_audio_args(args: &mut Vec<String>, settings: &AppSettings, probe:
 
             if max_channels >= 5 {
                 match settings.smart_audio_surround {
-                    SmartAudioSurround::Copy => {
+                    SmartAudioSurround::Copy if !settings.repair_audio => {
                         args.extend(["-c:a".to_string(), "copy".to_string()]);
                     }
-                    SmartAudioSurround::Opus => {
+                    _ => {
                         let bitrate = if max_channels >= 7 { "320k" } else { "256k" };
                         args.extend([
                             "-c:a".to_string(),

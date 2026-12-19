@@ -703,6 +703,9 @@ pub fn parse_xpsnr_score(stderr: &str) -> Option<f64> {
         })
 }
 
+/// Zeitstempel = Bildnummer (feste Zeitbasis 1 ms, 40 ms Abstand), identisch für Encode und Referenz.
+const FRAME_INDEX_PTS: &str = "settb=1/1000,setpts=N*40";
+
 /// Baut den FFmpeg-Filtergraph für VMAF oder XPSNR inkl. Subsampling & Deinterlacing.
 pub fn build_metric_filtergraph(
     settings: &AppSettings,
@@ -712,10 +715,13 @@ pub fn build_metric_filtergraph(
     let is_4k = probe.is_some_and(|p| p.width >= 3000 || p.height >= 1600);
     let is_hd = probe.is_some_and(|p| p.width >= 1600 || p.height >= 900);
 
+    // Bilder nach ihrer Reihenfolge paaren statt nach Zeitstempeln: Stream-Copy-Samples haben oft
+    // unsaubere PTS, dann vergleicht libvmaf versetzte Bilder (Scores 0..50 statt ~99) und Videos
+    // gelten fälschlich als „VMAF unerreichbar“. Feste Zeitbasis, damit es auch bei VFR funktioniert.
     let ref_chain = if interlaced {
-        "[1:v]bwdif=mode=0:parity=-1:deint=1,setpts=PTS-STARTPTS[ref]"
+        format!("[1:v]bwdif=mode=0:parity=-1:deint=1,{FRAME_INDEX_PTS}[ref]")
     } else {
-        "[1:v]setpts=PTS-STARTPTS[ref]"
+        format!("[1:v]{FRAME_INDEX_PTS}[ref]")
     };
 
     match settings.quality_metric {
@@ -754,12 +760,12 @@ pub fn build_metric_filtergraph(
             }
 
             format!(
-                "[0:v]setpts=PTS-STARTPTS[dist];{ref_chain};[dist][ref]libvmaf={}",
+                "[0:v]{FRAME_INDEX_PTS}[dist];{ref_chain};[dist][ref]libvmaf={}",
                 opts.join(":")
             )
         }
         QualityMetric::Xpsnr => {
-            format!("[0:v]setpts=PTS-STARTPTS[dist];{ref_chain};[dist][ref]xpsnr")
+            format!("[0:v]{FRAME_INDEX_PTS}[dist];{ref_chain};[dist][ref]xpsnr")
         }
     }
 }
@@ -1341,6 +1347,11 @@ mod tests {
         assert!(fg.contains("libvmaf="));
         assert!(fg.contains("n_subsample=4"));
         assert!(fg.contains("model=version=vmaf_4k_v0.6.1"));
+        // Encode und Referenz werden nach Bildnummer gepaart, nicht nach (unsauberen) Zeitstempeln.
+        assert!(fg.starts_with("[0:v]settb=1/1000,setpts=N*40[dist];[1:v]settb=1/1000,setpts=N*40[ref]"));
+        assert!(!fg.contains("PTS-STARTPTS"));
+        let fg_interlaced = build_metric_filtergraph(&settings, true, Some(&probe));
+        assert!(fg_interlaced.contains("bwdif=mode=0:parity=-1:deint=1,settb=1/1000,setpts=N*40[ref]"));
     }
 
     #[test]

@@ -418,8 +418,72 @@ where
 }
 
 /// Führt die vollständige Pipeline für einen einzelnen `QueueJob` abbrechbar und mit Live-Updates aus.
+///
+/// Bricht `ffmpeg` an kaputten Audio-Paketen ab (typisch für alte AVI-Dateien mit mp3/ac3-Ton),
+/// folgt automatisch ein zweiter Versuch, bei dem der Ton fehlertolerant repariert wird.
 #[allow(clippy::too_many_arguments)]
 pub async fn process_single_job_with_control<F>(
+    job: &QueueJob,
+    db: &Database,
+    nas_lock: &NasIoLock,
+    staging: &Arc<StagingManager>,
+    settings: &AppSettings,
+    precomputed_probe: Option<ffprobe::ProbeResult>,
+    cancel_rx: &mut watch::Receiver<bool>,
+    on_update: F,
+) -> Result<JobProcessResult, AppError>
+where
+    F: Fn(WorkerProgressUpdate) + Send + Sync + Clone + 'static,
+{
+    let first = process_single_job_attempt(
+        job,
+        db,
+        nas_lock,
+        staging,
+        settings,
+        precomputed_probe.clone(),
+        cancel_rx,
+        on_update.clone(),
+    )
+    .await;
+
+    match first {
+        Err(err)
+            if !settings.repair_audio
+                && !*cancel_rx.borrow()
+                && preprocess::is_audio_decode_failure(&err.to_string()) =>
+        {
+            tracing::warn!(
+                "Ton-Dekodierfehler bei '{}', zweiter Versuch mit Ton-Reparatur: {}",
+                job.file_name,
+                err
+            );
+            let mut repair_settings = settings.clone();
+            repair_settings.repair_audio = true;
+            process_single_job_attempt(
+                job,
+                db,
+                nas_lock,
+                staging,
+                &repair_settings,
+                precomputed_probe,
+                cancel_rx,
+                on_update,
+            )
+            .await
+            .map_err(|retry_err| match retry_err {
+                AppError::Cancelled => AppError::Cancelled,
+                other => AppError::Internal(format!(
+                    "Auch der zweite Versuch mit Ton-Reparatur ist fehlgeschlagen: {other}"
+                )),
+            })
+        }
+        other => other,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn process_single_job_attempt<F>(
     job: &QueueJob,
     db: &Database,
     nas_lock: &NasIoLock,

@@ -415,7 +415,8 @@ pub fn push_audio_args(
                 }
                 false
             });
-            if all_efficient {
+            // Im Reparatur-Modus liegt der Ton als FLAC vor: nie 1:1 kopieren.
+            if all_efficient && !settings.repair_audio {
                 args.extend(["--acodec".to_string(), "copy".to_string()]);
                 return;
             }
@@ -429,10 +430,10 @@ pub fn push_audio_args(
 
             if max_channels >= 5 {
                 match settings.smart_audio_surround {
-                    SmartAudioSurround::Copy => {
+                    SmartAudioSurround::Copy if !settings.repair_audio => {
                         args.extend(["--acodec".to_string(), "copy".to_string()]);
                     }
-                    SmartAudioSurround::Opus => {
+                    _ => {
                         let bitrate = if max_channels >= 7 { "320k" } else { "256k" };
                         args.extend([
                             "--acodec".to_string(),

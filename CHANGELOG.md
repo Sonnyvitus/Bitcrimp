@@ -4,6 +4,21 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.5.2] – 2026-12-19
+
+> Viel mehr Platzersparnis: Ein Messfehler bei der VMAF-Qualitätsprüfung ließ unzählige Videos fälschlich als „Qualitätsziel unerreichbar“ durchfallen. Außerdem repariert Bitcrimp kaputten Ton in alten AVI-Dateien jetzt selbst.
+
+### 🐛 Behoben
+- **Falsches „VMAF-Ziel unerreichbar“:** Bei manchen Proben verglich die Qualitätsmessung versetzte Bilder (Encode-Bild 5 mit Original-Bild 6), weil die geschnittenen Proben unsaubere Zeitstempel hatten. Einzelne Bilder bekamen dann Werte von 0–50 statt ~99. Dadurch galten Videos selbst bei bester Qualität (CQ 14–18) als „unerreichbar“ und wurden übersprungen, oder sie wurden mit unnötig niedrigem CQ (zu groß) kodiert. Encode und Original werden jetzt bildgenau nach Reihenfolge gepaart.
+
+  | Beispiel (1080p) | vorher | jetzt |
+  |---|---|---|
+  | VMAF bei CQ 18 | 88,9 → übersprungen | 99,8 |
+  | Ziel 95,5 erreicht bei | – | ca. CQ 38 |
+
+- **Kaputter Ton in alten AVI-Dateien:** Beschädigte mp3/ac3-Pakete (`Header missing`, `Invalid data found`) ließen den Encode sofort abbrechen. Bitcrimp erkennt diesen Fehler jetzt und startet automatisch einen zweiten Versuch: Der Ton wird fehlertolerant gelesen, verlustfrei zwischengespeichert und dann normal kodiert.
+- **Gelöschte oder umbenannte Dateien:** Wird eine Datei nach dem Einreihen gelöscht oder umbenannt, verschwindet der Eintrag jetzt still aus der Warteschlange, statt als „Fehlgeschlagen“ im Verlauf zu landen.
+
 ## [1.5.1] – 2026-12-15
 
 > Falscher Alarm „Defekte Videodatei“ bei umbenannten MP4-Dateien behoben: Bitcrimp erkennt jetzt den echten Container statt nur der Dateiendung.

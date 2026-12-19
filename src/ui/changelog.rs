@@ -43,6 +43,32 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.5.2",
+        date: "2026-12-19",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Viel mehr Platzersparnis: Ein Messfehler bei der VMAF-Prüfung ließ viele Videos fälschlich als „Qualitätsziel unerreichbar“ durchfallen. Außerdem repariert Bitcrimp kaputten Ton in alten AVI-Dateien selbst.",
+            "Much bigger savings: a VMAF measurement bug made many videos wrongly fail as 'quality target unreachable'. Bitcrimp now also repairs broken audio in old AVI files by itself.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Fixed,
+            items: &[
+                LocalizedText::new(
+                    "Falsches „VMAF-Ziel unerreichbar“: Encode und Original werden jetzt bildgenau gepaart. Vorher verglich die Messung bei manchen Proben versetzte Bilder, sodass Videos selbst bei CQ 14–18 durchfielen oder unnötig groß kodiert wurden.",
+                    "False 'VMAF target unreachable': encode and source frames are now paired exactly. Previously some samples compared shifted frames, so videos failed even at CQ 14–18 or were encoded needlessly large.",
+                ),
+                LocalizedText::new(
+                    "Kaputter Ton in alten AVI-Dateien (mp3/ac3 „Header missing“): Automatischer zweiter Versuch, bei dem der Ton fehlertolerant gelesen und verlustfrei zwischengespeichert wird.",
+                    "Broken audio in old AVI files (mp3/ac3 'Header missing'): automatic second attempt that decodes the audio tolerantly and stores it losslessly in between.",
+                ),
+                LocalizedText::new(
+                    "Nach dem Einreihen gelöschte oder umbenannte Dateien verschwinden still aus der Warteschlange, statt als „Fehlgeschlagen“ im Verlauf zu landen.",
+                    "Files deleted or renamed after queueing are now silently removed from the queue instead of showing up as 'Failed' in the history.",
+                ),
+            ],
+        }],
+    },
+    ChangelogRelease {
         version: "1.5.1",
         date: "2026-12-15",
         is_preview: false,

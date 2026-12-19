@@ -154,6 +154,10 @@ pub fn filter_probe_for_selection(probe: &ProbeResult, selection: &StreamSelecti
 
 /// Prüft, ob die Eingabedatei vor `ab-av1` sauber in MKV umgepackt werden muss.
 pub fn needs_input_remux(path: &Path, probe: &ProbeResult, settings: &AppSettings) -> bool {
+    if settings.repair_audio && !probe.audio_streams.is_empty() {
+        return true;
+    }
+
     if probe.has_attached_pic {
         return true;
     }
@@ -172,6 +176,40 @@ pub fn needs_input_remux(path: &Path, probe: &ProbeResult, settings: &AppSetting
         .unwrap_or(false)
 }
 
+/// Erkennt Fehler, bei denen `ffmpeg` (mit `-xerror`) an kaputten Audio-Paketen abbricht,
+/// z. B. `[mp3float] Header missing` oder `[aist#0:1/ac3] Invalid data found` in alten AVI-Dateien.
+pub fn is_audio_decode_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    let audio_decoder_error = lower.contains("[aist#")
+        && (lower.contains("invalid data found")
+            || lower.contains("error submitting packet to decoder"));
+    audio_decoder_error || (lower.contains("[mp3float") && lower.contains("header missing"))
+}
+
+/// Eingabe-Optionen für den Reparatur-Modus: kaputte Audio-Pakete überspringen statt abbrechen.
+pub fn push_repair_input_args(args: &mut Vec<String>, repair_audio: bool) {
+    if repair_audio {
+        args.extend(["-err_detect".to_string(), "ignore_err".to_string()]);
+    }
+}
+
+/// Codec-Optionen fürs Umpacken. Im Reparatur-Modus wird der Ton fehlertolerant dekodiert und
+/// verlustfrei als FLAC zwischengespeichert, damit der spätere Encode (mit `-xerror`) nicht abbricht.
+pub fn push_remux_codec_args(args: &mut Vec<String>, convert_subs_to_srt: bool, repair_audio: bool) {
+    if !convert_subs_to_srt && !repair_audio {
+        args.extend(["-c".to_string(), "copy".to_string()]);
+        return;
+    }
+    args.extend([
+        "-c:v".to_string(),
+        "copy".to_string(),
+        "-c:a".to_string(),
+        if repair_audio { "flac" } else { "copy" }.to_string(),
+        "-c:s".to_string(),
+        if convert_subs_to_srt { "srt" } else { "copy" }.to_string(),
+    ]);
+}
+
 /// Baut die `ffmpeg`-Argumente für das verlustfreie Umpacken (Remux) nach Matroska.
 pub fn build_remux_args(
     input: &Path,
@@ -179,6 +217,7 @@ pub fn build_remux_args(
     video_stream_index: usize,
     selection: &StreamSelection,
     convert_subs_to_srt: bool,
+    repair_audio: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
@@ -186,11 +225,14 @@ pub fn build_remux_args(
         "-y".to_string(),
         "-fflags".to_string(),
         "+genpts".to_string(),
+    ];
+    push_repair_input_args(&mut args, repair_audio);
+    args.extend([
         "-i".to_string(),
         input.to_string_lossy().into_owned(),
         "-map".to_string(),
         format!("0:{video_stream_index}"),
-    ];
+    ]);
 
     match &selection.audio_indices {
         None => args.extend(["-map".to_string(), "0:a?".to_string()]),
@@ -218,18 +260,7 @@ pub fn build_remux_args(
         "4096".to_string(),
     ]);
 
-    if convert_subs_to_srt {
-        args.extend([
-            "-c:v".to_string(),
-            "copy".to_string(),
-            "-c:a".to_string(),
-            "copy".to_string(),
-            "-c:s".to_string(),
-            "srt".to_string(),
-        ]);
-    } else {
-        args.extend(["-c".to_string(), "copy".to_string()]);
-    }
+    push_remux_codec_args(&mut args, convert_subs_to_srt, repair_audio);
 
     args.push(output.to_string_lossy().into_owned());
     args
@@ -243,6 +274,7 @@ async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_remux_once(
     ffmpeg_bin: &Path,
     input: &Path,
@@ -250,6 +282,7 @@ async fn run_remux_once(
     video_stream_index: usize,
     selection: &StreamSelection,
     convert_subs_to_srt: bool,
+    repair_audio: bool,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Result<(), String>, AppError> {
     if *cancel_rx.borrow() {
@@ -262,6 +295,7 @@ async fn run_remux_once(
         video_stream_index,
         selection,
         convert_subs_to_srt,
+        repair_audio,
     );
     let mut cmd = silent_command(ffmpeg_bin);
     cmd.args(&args)
@@ -353,6 +387,7 @@ pub async fn remux_input_if_needed(
         probe.video_stream_index,
         &selection,
         false,
+        settings.repair_audio,
         cancel_rx,
     )
     .await?;
@@ -377,6 +412,7 @@ pub async fn remux_input_if_needed(
             probe.video_stream_index,
             &selection,
             true,
+            settings.repair_audio,
             cancel_rx,
         )
         .await?;
@@ -426,6 +462,7 @@ pub async fn remux_direct_from_source(
         probe.video_stream_index,
         &selection,
         false,
+        settings.repair_audio,
         cancel_rx,
     )
     .await?;
@@ -447,6 +484,7 @@ pub async fn remux_direct_from_source(
             probe.video_stream_index,
             &selection,
             true,
+            settings.repair_audio,
             cancel_rx,
         )
         .await?;
@@ -658,7 +696,7 @@ mod tests {
             drops_any_stream: false,
         };
 
-        let copy_args = build_remux_args(input, output, 2, &keep_all, false);
+        let copy_args = build_remux_args(input, output, 2, &keep_all, false, false);
         assert!(copy_args.windows(2).any(|w| w == ["-fflags", "+genpts"]));
         assert!(copy_args.windows(2).any(|w| w == ["-map", "0:2"]));
         assert!(copy_args.windows(2).any(|w| w == ["-map", "0:a?"]));
@@ -670,7 +708,7 @@ mod tests {
         assert!(!copy_args.contains(&"srt".to_string()));
         assert_eq!(copy_args.last().unwrap(), r"R:\Temp\clean_src_clip.mkv");
 
-        let srt_args = build_remux_args(input, output, 1, &keep_all, true);
+        let srt_args = build_remux_args(input, output, 1, &keep_all, true, false);
         assert!(srt_args.windows(2).any(|w| w == ["-map", "0:1"]));
         assert!(srt_args.windows(2).any(|w| w == ["-c:v", "copy"]));
         assert!(srt_args.windows(2).any(|w| w == ["-c:a", "copy"]));
@@ -683,9 +721,46 @@ mod tests {
             subtitle_indices: Some(vec![]),
             drops_any_stream: true,
         };
-        let filtered_args = build_remux_args(input, output, 0, &filtered_sel, false);
+        let filtered_args = build_remux_args(input, output, 0, &filtered_sel, false, false);
         assert!(filtered_args.windows(2).any(|w| w == ["-map", "0:1"]));
         assert!(!filtered_args.contains(&"0:a?".to_string()));
         assert!(!filtered_args.contains(&"0:s?".to_string()));
+    }
+
+    #[test]
+    fn repair_mode_decodes_audio_tolerantly_to_flac() {
+        let input = Path::new(r"R:\Temp\old.avi");
+        let output = Path::new(r"R:\Temp\clean_old.mkv");
+        let keep_all = StreamSelection {
+            audio_indices: None,
+            subtitle_indices: None,
+            drops_any_stream: false,
+        };
+
+        let args = build_remux_args(input, output, 0, &keep_all, false, true);
+        let err_pos = args.iter().position(|a| a == "-err_detect").expect("-err_detect");
+        let input_pos = args.iter().position(|a| a == "-i").expect("-i");
+        assert!(err_pos < input_pos, "-err_detect muss vor -i stehen");
+        assert!(args.windows(2).any(|w| w == ["-c:v", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-c:a", "flac"]));
+        assert!(args.windows(2).any(|w| w == ["-c:s", "copy"]));
+        assert!(!args.windows(2).any(|w| w == ["-c", "copy"]));
+
+        let normal = build_remux_args(input, output, 0, &keep_all, false, false);
+        assert!(!normal.contains(&"-err_detect".to_string()));
+        assert!(normal.windows(2).any(|w| w == ["-c", "copy"]));
+    }
+
+    #[test]
+    fn detects_audio_decode_failures_from_real_logs() {
+        let mp3 = "RAM-Pipe-Encode fehlgeschlagen (exit code: 0xbebbb1b7): [mp3float @ 000001fdd9e23d40] Header missing\n\
+                   [aist#0:1/mp3 @ 000001fdd9e23f40] [dec:mp3float @ 000001fddc2a15c0] Error submitting packet to decoder: Invalid data found when processing input";
+        let ac3 = "ab-av1 encode fehlgeschlagen (exit code: 1)\n\
+                   [aist#0:1/ac3 @ 000001811bcafa00] [dec:ac3 @ 0000018106d7ffc0] Error submitting packet to decoder: Invalid data found when processing input";
+        let video = "[vist#0:0/h264 @ 00000148b4e99c80] [dec:h264 @ 00000148b4e9f980] Error submitting packet to decoder: Invalid data found when processing input";
+        assert!(is_audio_decode_failure(mp3));
+        assert!(is_audio_decode_failure(ac3));
+        assert!(!is_audio_decode_failure(video));
+        assert!(!is_audio_decode_failure("ffprobe fehlgeschlagen: No such file or directory"));
     }
 }
