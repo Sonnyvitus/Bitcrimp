@@ -1,409 +1,409 @@
 # Changelog
 
-Alle relevanten Änderungen an **Bitcrimp** im Überblick.
+All notable changes to **Bitcrimp** at a glance.
 
 ## [Unreleased]
 
 ## [1.6.1] – 2026-12-20
 
-> Weniger Fehler bei alten und beschädigten Videos: Bitcrimp kommt jetzt mit kaputten Zeitstempeln, kaputtem Ton und falschen Laufzeitangaben zurecht, egal bei welchem Codec oder Container.
+> Fewer failures with old and damaged videos: Bitcrimp now copes with broken timestamps, broken audio and wrong duration values, regardless of codec or container.
 
-### 🐛 Behoben
-- **Abbruch „Non-monotonic DTS“:** Hatte eine Datei einzelne Bilder mit doppeltem oder rückwärts laufendem Zeitstempel, brach das Encoding kurz vor dem Ende ab. Diese Bilder (meist 1–3) werden jetzt verworfen, alle anderen bleiben erhalten. Betraf alte AVI, MPG und MP4.
-- **Ton-Reparatur griff nicht:** Manche Ton-Fehler wurden nicht erkannt, weil ffmpeg sie mit einem anderen Fehlercode meldete. Jetzt zählt jede Fehlermeldung eines Ton-Decoders, egal welcher Codec.
-- **Ton-Reparatur scheiterte selbst:** Kaputter Ton, der mitten im Film ein anderes Tonformat vortäuscht, ließ auch die Reparatur abbrechen. Solche Stellen werden jetzt übersprungen. Scheitert die Reparatur trotzdem, nennt Bitcrimp den echten Grund, statt den kaputten Ton ein zweites Mal zu versuchen.
-- **Falsche Laufzeit-Abweichung:** Meldete eine Datei eine unsinnige Laufzeit (z. B. 122 Stunden bei 21 Minuten Bild), scheiterte die Prüfung. Jetzt zählt in solchen Fällen die Länge des Bildes.
-- **Überlanger Ton:** Lief eine kaputte Tonspur Stunden über das Bild hinaus, wird sie jetzt auf die Bildlänge gekürzt. Das Bild bleibt vollständig.
+### 🐛 Fixed
+- **“Non-monotonic DTS” abort:** If a file had individual frames with duplicate or backward-running timestamps, encoding aborted just before the end. These frames (usually 1–3) are now dropped, all others are kept. Affected old AVI, MPG and MP4 files.
+- **Audio repair did not kick in:** Some audio errors went undetected because ffmpeg reported them with a different error code. Now every error message from an audio decoder counts, regardless of codec.
+- **Audio repair failed itself:** Broken audio that fakes a different audio format mid-movie also made the repair abort. Such spots are now skipped. If the repair still fails, Bitcrimp reports the real reason instead of retrying the broken audio a second time.
+- **Wrong duration mismatch:** If a file reported a nonsensical duration (e.g. 122 hours for 21 minutes of video), the check failed. In such cases the video length now counts.
+- **Overlong audio:** If a broken audio track ran hours past the video, it is now trimmed to the video length. The video stays complete.
 
-| Vorher Fehler | Ursache | Jetzt |
+| Errors before | Cause | Now |
 |---|---|---|
-| 13 | kaputte Zeitstempel | läuft durch |
-| 2 | Ton-Fehler nicht erkannt / Reparatur abgebrochen | wird repariert |
-| 2 | falsche oder überlange Laufzeit | läuft durch |
+| 13 | broken timestamps | runs through |
+| 2 | audio error not detected / repair aborted | gets repaired |
+| 2 | wrong or overlong duration | runs through |
 
-Tipp: Mit **Verlauf & Statistik** → **Fehler neu starten** lassen sich die bisher gescheiterten Videos erneut versuchen.
+Tip: With **History & Stats** → **Retry Failed** you can retry the videos that failed so far.
 
 ## [1.6.0] – 2026-12-20
 
-> Verlauf & Statistik neu: anklickbare Zähler, der ganze Verlauf zum Durchblättern und zwei getrennte Platz-Zähler. Die Filmkorn-Messung ist genauer und lässt schlechte SD-Quellen aus.
+> History & Stats redesigned: clickable counters, the full history to page through and two separate space counters. Film grain measurement is more accurate and skips poor SD sources.
 
-### ✨ Neu
-- **Zähler zum Anklicken:** „Ersetzt“, „Testmodus“, „Übersprungen“ und „Fehler“ sind jetzt Knöpfe. Ein Klick zeigt nur diese Videos, ein zweiter Klick wieder alle.
-- **Ganzer Verlauf:** Bisher waren nur die letzten 300 Einträge sichtbar. Jetzt lässt sich der komplette Verlauf durchblättern.
-- **Seit Programmstart oder gesamt:** Ein Umschalter zeigt entweder nur die Videos seit dem Start von Bitcrimp oder den gesamten Verlauf.
-- **Zwei Platz-Zähler, getrennt leerbar:**
+### ✨ Added
+- **Clickable counters:** “Replaced”, “Dry-Run”, “Skipped” and “Failed” are now buttons. One click shows only those videos, a second click shows all again.
+- **Full history:** Previously only the last 300 entries were visible. Now the complete history can be paged through.
+- **Since app start or total:** A toggle shows either only the videos since Bitcrimp started or the entire history.
+- **Two space counters, clearable separately:**
 
-  | Zähler | zählt | leeren |
+  | Counter | counts | clear |
   |---|---|---|
-  | Eingespart seit Programmstart | ab jedem Start neu | ein Klick, ohne Rückfrage |
-  | Eingespart seit Installation | dauerhaft, auch nach „Verlauf leeren“ | mit Rückfrage; danach heißt er „seit *Datum*“ |
+  | Saved since app start | restarts at every launch | one click, no confirmation |
+  | Saved since installation | permanent, even after “Clear History” | with confirmation; afterwards it is called “since *date*” |
 
-### 🔧 Verbessert
-- **Filmkorn genauer gemessen:** Statt an 2 Stellen misst Bitcrimp je nach Länge an 2–8 Stellen à 2 s, gleichmäßig verteilt und ohne Vor- und Abspann. Szenen zählen nach ihrer Länge. Korn wird nur eingetragen, wenn mindestens die Hälfte der gemessenen Zeit Korn zeigt; dunkle Szenen ohne messbares Korn drücken die Stärke nicht mehr. Es müssen mindestens die Hälfte der Messstellen verwertbar sein, eine kaputte Stelle bricht die Messung nicht mehr ab. Die Messung dauert dadurch etwas länger.
-- **Kein Filmkorn bei schlechten Quellen:** Bei sehr kleiner Auflösung (unter 640×360) und bei stark komprimierten Videos würde die Messung Blockartefakte und Kompressionsrauschen für Korn halten. Bitcrimp prüft deshalb die Datenrate pro Bildpunkt, umgerechnet auf die Effizienz des Codecs:
+### 🔧 Improved
+- **More accurate film grain measurement:** Instead of 2 spots, Bitcrimp measures at 2–8 spots of 2 s each depending on length, evenly distributed and excluding intro and credits. Scenes count by their length. Grain is only recorded if at least half of the measured time shows grain; dark scenes without measurable grain no longer pull the strength down. At least half of the measuring spots must be usable, and one broken spot no longer aborts the measurement. The measurement takes a little longer as a result.
+- **No film grain for poor sources:** For very low resolution (below 640×360) and heavily compressed videos, the measurement would mistake block artifacts and compression noise for grain. Bitcrimp therefore checks the bitrate per pixel, converted to the codec's efficiency:
 
-  | Quelle | Korn nur ab (H.264-Maßstab) | Beispiel ohne Korn |
+  | Source | Grain only from (H.264 scale) | Example without grain |
   |---|---|---|
-  | SD (unter 1280×720) | 0,15 Bit pro Bildpunkt | Xvid-Rip 640×480 mit 1 Mbit/s |
-  | HD und 4K | 0,05 Bit pro Bildpunkt | 1080p H.264 mit 1,5 Mbit/s |
+  | SD (below 1280×720) | 0.15 bits per pixel | Xvid rip 640×480 at 1 Mbit/s |
+  | HD and 4K | 0.05 bits per pixel | 1080p H.264 at 1.5 Mbit/s |
 
-  SD ohne bekannte Datenrate bekommt sicherheitshalber kein Korn. Im Log steht dann „Quelle zu niedrige Qualität“.
-- **Merkliste leeren:** Der Knopf heißt jetzt so (vorher „Alle zurücksetzen“), der Knopf je Eintrag heißt „Entfernen“. Die Rückfragen nennen die Anzahl der Einträge.
+  SD with unknown bitrate gets no grain to be safe. The log then says “Source quality too low”.
+- **Clear Skip List:** The button is now named this (previously “Reset All”), the per-entry button is named “Remove”. The confirmation prompts state the number of entries.
 
-### 🐛 Behoben
-- **Falsche Zahlen im Verlauf:** Die Zähler oben zählten nur die zuletzt geladenen 300 Einträge, nicht den ganzen Verlauf.
-- **Irreführende Leer-Meldung:** Fand ein Filter oder die Suche nichts, stand dort „Noch keine Verlaufseinträge vorhanden“. Jetzt: „Keine Einträge für diese Auswahl“.
-- **Einheitliche Namen:** Das Dashboard nennt den Gesamtzähler wie der Verlauf („Eingespart seit Installation“), aus „Sitzung“ wurde „Fertig seit Start“.
+### 🐛 Fixed
+- **Wrong numbers in history:** The counters at the top only counted the last 300 loaded entries, not the whole history.
+- **Misleading empty message:** If a filter or search found nothing, it said “No history entries yet”. Now: “No entries for this selection”.
+- **Consistent names:** The dashboard names the total counter like the history (“Saved since installation”), and “Session” became “Done since start”.
 
 ## [1.5.12] – 2026-12-19
 
-> Neuer Schalter „Filmkorn wiederherstellen“: Haut und feine Strukturen sehen fast wie im Original aus.
+> New switch “Restore film grain”: skin and fine textures look almost like the original.
 
-### ✨ Neu
-- **Filmkorn wiederherstellen:** NVENC glättet feines Korn und Hautstruktur weg. Mit dem neuen Schalter in den Einstellungen misst Bitcrimp nach dem Encode an zwei kurzen Ausschnitten, wie viel Korn im Original fehlt, und trägt es als AV1-Korn-Beschreibung in die Datei ein. Der Player legt das Korn beim Abspielen wieder darüber, die Bilddaten bleiben unverändert.
+### ✨ Added
+- **Restore film grain:** NVENC smooths away fine grain and skin texture. With the new switch in the settings, Bitcrimp measures after the encode, on two short excerpts, how much grain is missing compared to the original and writes it into the file as an AV1 grain description. The player applies the grain again during playback; the image data stays unchanged.
 
   | | |
   |---|---|
-  | Größe | ca. +1–2 % (nur Helligkeits-Korn) |
-  | Zeit | ca. 20 s pro 1080p-Video, wenige Sekunden bei SD |
-  | Standard | aus |
-  | ausgenommen | HDR- und Halbbild-Videos |
+  | Size | approx. +1–2 % (luma grain only) |
+  | Time | approx. 20 s per 1080p video, a few seconds for SD |
+  | Default | off |
+  | Excluded | HDR and interlaced videos |
 
-  Dafür lädt Bitcrimp beim Einschalten einmalig das Werkzeug grav1synth (~95 MB). Geht beim Korn etwas schief, bleibt das Encode einfach ohne Korn.
+  For this, Bitcrimp downloads the grav1synth tool (~95 MB) once when you enable it. If anything goes wrong with the grain, the encode simply stays without grain.
 
 ## [1.5.11] – 2026-12-19
 
-> Encodes zeigen die Farben jetzt wie das Original: Haut wirkt nicht mehr blasser.
+> Encodes now show colors like the original: skin no longer looks paler.
 
-### 🐛 Behoben
-- **Blassere Farben im Encode:** Viele Videos haben keine Farbangabe. Der Player musste raten, wie er die Farben umrechnet, und tat das bei AV1 anders als beim Original (H.264). Haut sah dadurch blasser aus, obwohl die Bilddaten gleich waren. Jedes Encode bekommt jetzt eine vollständige Farbangabe: die der Quelle, fehlende Werte nach Auflösung.
+### 🐛 Fixed
+- **Paler colors in the encode:** Many videos carry no color information. The player had to guess how to convert the colors and did so differently for AV1 than for the original (H.264). Skin looked paler as a result, even though the image data was identical. Every encode now gets complete color information: the source's, with missing values filled in by resolution.
 
-  | Quelle ohne Angabe | Farbangabe im Encode |
+  | Source without info | Color info in encode |
   |---|---|
-  | HD (ab 720p) | BT.709 |
-  | SD, PAL (576 Zeilen) | BT.601 (PAL) |
-  | übriges SD | BT.601 (NTSC) |
+  | HD (720p and up) | BT.709 |
+  | SD, PAL (576 lines) | BT.601 (PAL) |
+  | other SD | BT.601 (NTSC) |
 
-  Die Angabe wird nur eingetragen, die Bilddaten bleiben unverändert. Kein Mehrplatz, keine Qualitätsänderung.
+  The info is only written as metadata, the image data stays unchanged. No extra space, no quality change.
 
 ## [1.5.10] – 2026-12-19
 
-> Lange Dateinamen und Pfade bleiben in ihrer Spalte, auch wenn das Fenster klein ist.
+> Long file names and paths stay inside their column, even when the window is small.
 
-### 🐛 Behoben
-- **Überlappende Dateinamen bei kleinem Fenster:** Lange Pfade ohne Leerzeichen liefen in Verlauf und Warteschlange über ihre Spalte hinaus in die Nachbarspalten. Dateinamen brechen jetzt notfalls mitten im Wort um. Die zweite Zeile zeigt nur noch den Ordner, einzeilig und an der Spaltenkante abgeschnitten (der volle Pfad steht im Tooltip). Im Dashboard schieben lange Dateinamen die Werte rechts nicht mehr zusammen.
+### 🐛 Fixed
+- **Overlapping file names in a small window:** Long paths without spaces overflowed their column into the neighboring columns in History and Queue. File names now wrap mid-word if necessary. The second line only shows the folder, single-line and cut off at the column edge (the full path is in the tooltip). On the dashboard, long file names no longer squeeze the values on the right.
 
 ## [1.5.9] – 2026-12-19
 
-> Neuer Standard für das Qualitätsziel: VMAF 95 statt 95,5.
+> New default for the quality target: VMAF 95 instead of 95.5.
 
-### 🔧 Verbessert
-- **VMAF-Ziel 95 als Standard:** Wie bei ab-av1. Gegenüber 95,5 werden die Dateien rund 9 % kleiner, ein Unterschied zum Original ist praktisch nicht sichtbar. Bestehende Einstellungen bleiben unverändert. Der Hinweis in den Einstellungen nennt jetzt 95 und 94 als sinnvolle Werte.
+### 🔧 Improved
+- **VMAF target 95 as default:** Like ab-av1. Files become about 9 % smaller than with 95.5, with practically no visible difference from the original. Existing settings stay unchanged. The hint in the settings now names 95 and 94 as sensible values.
 
 ## [1.5.8] – 2026-12-19
 
-> Der Ton wird nie mehr größer als im Original, und die Vorhersage „wäre größer“ rechnet den Ton genau so wie das echte Encode.
+> Audio never gets larger than in the original, and the “would be larger” prediction calculates audio exactly like the real encode.
 
-### 🔧 Verbessert
-- **Intelligentere Ton-Automatik:** Opus bekommt nie mehr Bitrate als das Original. Bisher wurde Stereo immer mit 112 kbit/s kodiert, auch wenn das Original nur 64 kbit/s hatte, und die Datei wurde dadurch größer.
+### 🔧 Improved
+- **Smarter automatic audio:** Opus never gets more bitrate than the original. Previously stereo was always encoded at 112 kbit/s, even if the original only had 64 kbit/s, which made the file larger.
 
-  | Ton im Original | bisher | jetzt |
+  | Original audio | before | now |
   |---|---|---|
-  | WMA 64k Stereo | Opus 112k | Opus 64k |
-  | WMA 32k Mono | Opus 64k | Opus 32k |
-  | MP3 bis 128k Stereo | Opus 112k | 1:1 kopiert, ohne Verlust |
-  | AC3/DTS Stereo, AAC über 128k | Opus 112k | Opus 112k |
+  | WMA 64k stereo | Opus 112k | Opus 64k |
+  | WMA 32k mono | Opus 64k | Opus 32k |
+  | MP3 up to 128k stereo | Opus 112k | copied 1:1, lossless |
+  | AC3/DTS stereo, AAC above 128k | Opus 112k | Opus 112k |
 
-- **Puffer für Grenzfälle:** Die Vorhersage aus wenigen Proben kann um bis zu 17 % danebenliegen. Vorab übersprungen wird darum erst, wenn sie mehr als 10 Prozentpunkte unter der Mindest-Ersparnis liegt. Grenzfälle werden kodiert, danach entscheidet die exakte Prüfung mit dem echten Minimum.
+- **Buffer for borderline cases:** The prediction from a few samples can be off by up to 17 %. So a video is only skipped up front if the prediction is more than 10 percentage points below the minimum savings. Borderline cases are encoded, then the exact check with the real minimum decides.
 
-### 🐛 Behoben
-- **Ton-Schätzung der Vorhersage:** Die Vorhersage „wäre größer“ rechnete den Ton mit einer eigenen Regel, z. B. Mono immer mit 112 kbit/s. Bei kleinen alten Videos lag sie dadurch um 10–14 % zu hoch. Jetzt nutzen Vorhersage und Encode dieselbe Regel.
+### 🐛 Fixed
+- **Audio estimate of the prediction:** The “would be larger” prediction calculated audio with its own rule, e.g. mono always at 112 kbit/s. For small old videos this made it 10–14 % too high. Now prediction and encode use the same rule.
 
 ## [1.5.7] – 2026-12-19
 
-> Alte SD-Videos werden wieder fair bewertet und verlieren beim Kodieren keine Bilder mehr.
+> Old SD videos are judged fairly again and no longer lose frames when encoding.
 
-### 🐛 Behoben
-- **Verlorene Bilder bei alten WMV/ASF-Dateien:** Meldet eine Datei eine falsche Bildrate (z. B. 29 statt 29,97), hat ffmpeg im fertigen Video Bilder verworfen, um auf die gemeldete Rate zu kommen. Gemessen an einer max-hardcore-Datei: 550 von 17.303 Bildern (3 %). Jetzt wird jedes Bild 1:1 übernommen, wie es ab-av1 schon immer macht.
-- **Unsinnige VMAF-Werte um 15:** Dieselbe Ursache hat in der Voranalyse Encode und Original gegeneinander verschoben. Solche Videos galten als „VMAF unerreichbar“, obwohl die Qualität stimmte.
+### 🐛 Fixed
+- **Lost frames in old WMV/ASF files:** If a file reports a wrong frame rate (e.g. 29 instead of 29.97), ffmpeg dropped frames in the finished video to match the reported rate. Measured on one max-hardcore file: 550 of 17,303 frames (3 %). Now every frame is taken over 1:1, as ab-av1 has always done.
+- **Nonsensical VMAF values around 15:** The same cause shifted the encode and the original against each other in the pre-analysis. Such videos counted as “VMAF unreachable” although the quality was fine.
 
-### 🔧 Verbessert
-- **SD-Videos werden in echter Größe gemessen:** Für VMAF wird nur noch höchstens 1,5-fach hochgerechnet (720p → 1080p, 1440p → 4K). Bei kleineren Videos hat die Hochrechnung vor allem Blöcke und Rauschen der alten Quelle vergrößert. VMAF 95,5 war dann nur mit Dateien erreichbar, die größer waren als das Original.
+### 🔧 Improved
+- **SD videos are measured at true size:** For VMAF, scaling up is now limited to at most 1.5× (720p → 1080p, 1440p → 4K). For smaller videos, upscaling mostly enlarged blocks and noise of the old source. VMAF 95.5 was then only reachable with files larger than the original.
 
-  | 320×240-WMV, Ziel VMAF 95,5 | Ergebnis |
+  | 320×240 WMV, target VMAF 95.5 | Result |
   |---|---|
-  | auf 1080p hochgerechnet (bisher) | unerreichbar oder bis zu 3× so groß |
-  | echte Größe (jetzt) | 6–41 % kleiner |
+  | upscaled to 1080p (before) | unreachable or up to 3× as large |
+  | true size (now) | 6–41 % smaller |
 
 ## [1.5.6] – 2026-12-19
 
-> Fehlende Schreibrechte im Ordner werden jetzt vor dem Kodieren erkannt, statt erst nach minutenlangem Encoding.
+> Missing write permissions in the folder are now detected before encoding, instead of only after minutes of encoding.
 
-### 🔧 Verbessert
-- **Schreibrecht-Prüfung vor dem Kodieren:** Darf Bitcrimp im Ordner der Quelldatei nicht schreiben (z. B. NAS-Ordner mit Rechten 755), scheiterte das Ersetzen bisher erst nach dem ganzen Encoding mit „Zugriff verweigert“. Bei Tonfehlern sah es dann sogar wie ein gescheiterter Reparaturversuch aus. Jetzt prüft Bitcrimp vorher kurz mit einer Testdatei und meldet verständlich, welcher Ordner betroffen ist.
+### 🔧 Improved
+- **Write permission check before encoding:** If Bitcrimp could not write in the source file's folder (e.g. NAS folder with permissions 755), replacing previously only failed after the whole encode with “Access denied”. With audio errors it even looked like a failed repair attempt. Now Bitcrimp first checks briefly with a test file and clearly reports which folder is affected.
 
 ## [1.5.5] – 2026-12-19
 
-> Updates installieren sich wieder zuverlässig, auch wenn beim Klick auf „Installieren“ gerade Encodes laufen.
+> Updates install reliably again, even when encodes are running while you click “Install”.
 
-### 🐛 Behoben
-- **Update wurde oft nicht installiert:** Der Installer beendete Bitcrimp mit `taskkill /T`, also samt allen Kindprozessen. Beim Auto-Update ist der Installer selbst ein Kindprozess von Bitcrimp. Brauchte Bitcrimp beim Beenden etwas länger (z. B. wegen laufender Encodes), beendete sich der Installer dadurch selbst: Bitcrimp war zu, das Update aber nicht installiert. Jetzt wartet der Installer bis zu 60 Sekunden, bis Bitcrimp sich beendet hat, und beendet nur Bitcrimp selbst.
+### 🐛 Fixed
+- **Update often not installed:** The installer closed Bitcrimp with `taskkill /T`, i.e. including all child processes. During auto-update the installer itself is a child process of Bitcrimp. If Bitcrimp took a little longer to exit (e.g. because of running encodes), the installer thereby terminated itself: Bitcrimp was closed, but the update was not installed. Now the installer waits up to 60 seconds for Bitcrimp to exit and only terminates Bitcrimp itself.
 
-### 🔧 Verbessert
-- **Temp-Ordner aufgeräumt:** Alte Update-Installer (je ca. 7 MB) werden beim nächsten Update gelöscht, statt sich im Temp-Ordner zu sammeln.
+### 🔧 Improved
+- **Temp folder cleaned up:** Old update installers (about 7 MB each) are deleted at the next update instead of piling up in the temp folder.
 
 ## [1.5.4] – 2026-12-19
 
-> ffmpeg und ab-av1 aktualisieren sich beim Start von selbst, die Update-Prüfung erkennt neue ffmpeg-Builds zuverlässig, und VMAF bewertet kleine Videos jetzt realistisch.
+> ffmpeg and ab-av1 update themselves at startup, the update check reliably detects new ffmpeg builds, and VMAF now rates small videos realistically.
 
-### ✨ Neu
-- **Automatisches Tool-Update beim Start:** Ist „Automatisch nach Updates suchen“ an, lädt Bitcrimp neuere ffmpeg- und ab-av1-Versionen beim Programmstart selbst. Das passiert nur, solange kein Job läuft. Ein Hinweis oben im Fenster zeigt, was aktualisiert wurde.
+### ✨ Added
+- **Automatic tool update at startup:** If “Check for updates automatically” is on, Bitcrimp downloads newer ffmpeg and ab-av1 versions itself at program start. This only happens while no job is running. A notice at the top of the window shows what was updated.
 
-### 🔧 Verbessert
-- **Update-Prüfung für ffmpeg:** Bisher wurde nur die Hauptversion verglichen (9.1 gegen 9.1), neue Builds mit Fehlerkorrekturen blieben unentdeckt. Jetzt vergleicht Bitcrimp das Build-Datum und fragt bei GitHub, ob es seit dem installierten Build neue Änderungen am ffmpeg-Zweig gibt. Ohne echte Änderungen wird nicht neu geladen. Die installierte Version zeigt das Build-Datum, z. B. „9.1 (Build 18.12.2026)“.
+### 🔧 Improved
+- **Update check for ffmpeg:** Previously only the main version was compared (9.1 vs. 9.1), so new builds with bug fixes went unnoticed. Now Bitcrimp compares the build date and asks GitHub whether there are new changes on the ffmpeg branch since the installed build. Without real changes nothing is re-downloaded. The installed version shows the build date, e.g. “9.1 (Build 18.12.2026)”.
 
-### 🐛 Behoben
-- **VMAF bei kleinen Videos zu nachsichtig:** Die RAM-Voranalyse hat SD-Videos ohne Hochrechnen gemessen. Dann liegt VMAF fast unabhängig vom CQ bei etwa 99, und Bitcrimp wählte fast immer die stärkste Kompression. Jetzt werden Videos unter 1728×972 für die Messung auf 1080p hochgerechnet, so wie man sie auf einem großen Bildschirm sieht. 1080p und 4K ändern sich nicht.
+### 🐛 Fixed
+- **VMAF too lenient for small videos:** The RAM pre-analysis measured SD videos without upscaling. VMAF then sits at about 99 almost regardless of CQ, and Bitcrimp almost always chose the strongest compression. Now videos below 1728×972 are upscaled to 1080p for the measurement, the way you see them on a large screen. 1080p and 4K are unchanged.
 
-  | CQ (640×480-Clip) | vorher | jetzt |
+  | CQ (640×480 clip) | before | now |
   |---|---|---|
-  | 36 | 99,2 | 96,9 |
-  | 44 | 99,1 | 95,1 |
-  | 48 | 99,0 | 93,9 |
+  | 36 | 99.2 | 96.9 |
+  | 44 | 99.1 | 95.1 |
+  | 48 | 99.0 | 93.9 |
 
-- **VMAF auf dem SSD-Weg anders gemessen:** ab-av1 0.12 nahm das neue Modell v1.0.16. Jetzt nutzen beide Wege v0.6.1 mit derselben Hochrechnung, am echten Clip geprüft mit identischen Werten.
+- **VMAF measured differently on the SSD path:** ab-av1 0.12 used the new model v1.0.16. Now both paths use v0.6.1 with the same upscaling, verified on a real clip with identical values.
 
 ## [1.5.3] – 2026-12-19
 
-> MPEG-Videos werden wieder komplett im RAM analysiert, die Warteschlange zeigt laufende Transcodes richtig an, und Dashboard sowie Warteschlange aktualisieren sich flüssiger.
+> MPEG videos are analyzed entirely in RAM again, the queue shows running transcodes correctly, and the dashboard and queue update more smoothly.
 
-### 🐛 Behoben
-- **MPEG-Dateien (`.mpg`) landeten auf der SSD:** Der Probenschnitt für die RAM-Voranalyse brach bei MPEG-Videos mit „unknown timestamp“ ab, Bitcrimp wich dann still auf die SSD aus. Fehlende Zeitstempel werden jetzt schon beim Einlesen erzeugt. Gegentest: 36 zufällige Videos (mkv, wmv, mp4, avi, m4v, mpg) laufen alle über den RAM.
-- **„Im Transcode“ zeigte immer 0:** Die Warteschlange las den Status aus der Datenbank, in der während der Verarbeitung nur „Analysiert“ steht. Zähler und Status-Abzeichen nutzen jetzt den Live-Status der laufenden Jobs.
+### 🐛 Fixed
+- **MPEG files (`.mpg`) ended up on the SSD:** The sample cutter for the RAM pre-analysis aborted on MPEG videos with “unknown timestamp”, and Bitcrimp silently fell back to the SSD. Missing timestamps are now generated already when reading the file. Counter-test: 36 random videos (mkv, wmv, mp4, avi, m4v, mpg) all run through RAM.
+- **“Transcoding” always showed 0:** The queue read the status from the database, where only “Analyzed” is stored during processing. Counters and status badges now use the live status of the running jobs.
 
-### 🔧 Verbessert
-- **Flüssigere Live-Anzeige:** Bei laufenden Jobs aktualisieren sich Fortschritt, Restzeit und Status 4× pro Sekunde statt 1×. GPU- und CPU-Werte werden weiterhin nur 1× pro Sekunde gemessen, im Leerlauf bleibt es bei 1×, deshalb steigt die CPU-Last kaum.
-- **Logdatei `bitcrimp.log`:** Warnungen wie „weiche auf SSD aus“ landen jetzt in `bitcrimp.log` neben `bitcrimp.db` (über 5 MB wird sie beim Start nach `.old` verschoben). Vorher waren sie unsichtbar.
+### 🔧 Improved
+- **Smoother live display:** For running jobs, progress, remaining time and status update 4× per second instead of 1×. GPU and CPU values are still measured only 1× per second, and when idle it stays at 1×, so CPU load barely rises.
+- **Log file `bitcrimp.log`:** Warnings like “falling back to SSD” now end up in `bitcrimp.log` next to `bitcrimp.db` (above 5 MB it is moved to `.old` at startup). Before, they were invisible.
 
 ## [1.5.2] – 2026-12-19
 
-> Viel mehr Platzersparnis: Ein Messfehler bei der VMAF-Qualitätsprüfung ließ unzählige Videos fälschlich als „Qualitätsziel unerreichbar“ durchfallen. Außerdem repariert Bitcrimp kaputten Ton in alten AVI-Dateien jetzt selbst.
+> Much more space saved: a measurement error in the VMAF quality check made countless videos wrongly fail as “quality target unreachable”. Bitcrimp also repairs broken audio in old AVI files itself now.
 
-### 🐛 Behoben
-- **Falsches „VMAF-Ziel unerreichbar“:** Bei manchen Proben verglich die Qualitätsmessung versetzte Bilder (Encode-Bild 5 mit Original-Bild 6), weil die geschnittenen Proben unsaubere Zeitstempel hatten. Einzelne Bilder bekamen dann Werte von 0–50 statt ~99. Dadurch galten Videos selbst bei bester Qualität (CQ 14–18) als „unerreichbar“ und wurden übersprungen, oder sie wurden mit unnötig niedrigem CQ (zu groß) kodiert. Encode und Original werden jetzt bildgenau nach Reihenfolge gepaart.
+### 🐛 Fixed
+- **False “VMAF target unreachable”:** For some samples, the quality measurement compared offset frames (encode frame 5 with original frame 6) because the cut samples had unclean timestamps. Individual frames then got values of 0–50 instead of ~99. As a result, videos counted as “unreachable” even at best quality (CQ 14–18) and were skipped, or they were encoded with an unnecessarily low CQ (too large). Encode and original are now paired frame-exactly by order.
 
-  | Beispiel (1080p) | vorher | jetzt |
+  | Example (1080p) | before | now |
   |---|---|---|
-  | VMAF bei CQ 18 | 88,9 → übersprungen | 99,8 |
-  | Ziel 95,5 erreicht bei | – | ca. CQ 38 |
+  | VMAF at CQ 18 | 88.9 → skipped | 99.8 |
+  | Target 95.5 reached at | – | approx. CQ 38 |
 
-- **Kaputter Ton in alten AVI-Dateien:** Beschädigte mp3/ac3-Pakete (`Header missing`, `Invalid data found`) ließen den Encode sofort abbrechen. Bitcrimp erkennt diesen Fehler jetzt und startet automatisch einen zweiten Versuch: Der Ton wird fehlertolerant gelesen, verlustfrei zwischengespeichert und dann normal kodiert.
-- **Gelöschte oder umbenannte Dateien:** Wird eine Datei nach dem Einreihen gelöscht oder umbenannt, verschwindet der Eintrag jetzt still aus der Warteschlange, statt als „Fehlgeschlagen“ im Verlauf zu landen.
+- **Broken audio in old AVI files:** Damaged mp3/ac3 packets (`Header missing`, `Invalid data found`) made the encode abort immediately. Bitcrimp now detects this error and automatically starts a second attempt: the audio is read error-tolerantly, stored losslessly in between and then encoded normally.
+- **Deleted or renamed files:** If a file is deleted or renamed after being queued, the entry now silently disappears from the queue instead of ending up as “Failed” in the history.
 
 ## [1.5.1] – 2026-12-15
 
-> Falscher Alarm „Defekte Videodatei“ bei umbenannten MP4-Dateien behoben: Bitcrimp erkennt jetzt den echten Container statt nur der Dateiendung.
+> False alarm “Defective video file” for renamed MP4 files fixed: Bitcrimp now detects the real container instead of relying only on the file extension.
 
-### 🐛 Behoben
-- **MP4-Dateien mit `.mkv`-Endung:** Videos, die intern ein MP4-Container sind, aber `.mkv` heißen, wurden beim RAM-Encode fälschlich als Matroska eingelesen und als „Defekte Videodatei“ gemeldet. Bitcrimp liest jetzt das echte Format per `ffprobe` aus und packt solche Dateien beim Einlesen verlustfrei nach Matroska um.
-- **Zusätzliche Sicherheitsprüfung:** Das Matroska-Format wird nur noch erzwungen, wenn die Datei tatsächlich mit einem Matroska-Header beginnt.
+### 🐛 Fixed
+- **MP4 files with `.mkv` extension:** Videos that are internally an MP4 container but named `.mkv` were wrongly read as Matroska during the RAM encode and reported as “Defective video file”. Bitcrimp now reads the real format via `ffprobe` and losslessly remuxes such files to Matroska when reading them.
+- **Additional safety check:** The Matroska format is now only forced if the file actually starts with a Matroska header.
 
 ## [1.5.0] – 2026-12-15
 
-> Dauerhafte, intelligente Ordner-Überwachung direkt in der Warteschlange – findet neue, noch unverarbeitete Videos automatisch und schont NAS sowie laufende Downloads.
+> Permanent, smart folder watching right in the queue – automatically finds new, unprocessed videos and is gentle on NAS drives and running downloads.
 
-### ✨ Neu
-- **Überwachte Ordner in der Warteschlange:** Lokale Ordner und NAS-/SMB-Freigaben dauerhaft über eine kompakte, einklappbare Karte eintragen, einzeln aktivieren/pausieren, im Explorer öffnen oder jederzeit manuell prüfen.
-- **Flexibler Zeitplan:** Automatische Prüfung im wählbaren Intervall (**5 / 15 / 30 / 60 Min.**) sowie optional direkt beim Programmstart.
-- **Intelligente Erkennung:** Bereits verarbeitete Videos (inkl. Testmodus-Originale und erzeugter Ausgabedateien), Merklisten-Einträge und Einträge in der Warteschlange werden automatisch übersprungen. Ändert sich die Dateigröße, wird die Datei wieder als neu erkannt.
-- **Download- & Kopierschutz:** Frisch geänderte Dateien (< 30 Sekunden Ruhezeit) werden automatisch zurückgestellt, bis sie vollständig geschrieben sind.
-- **Optionaler Auto-Start:** Neue Funde landen standardmäßig sicher in der Warteschlange – mit dem Schalter **„Automatisch starten“** läuft die Verarbeitung auf Wunsch direkt los.
+### ✨ Added
+- **Watched folders in the queue:** Add local folders and NAS/SMB shares permanently via a compact, collapsible card, enable/pause them individually, open them in Explorer or check them manually at any time.
+- **Flexible schedule:** Automatic check at a selectable interval (**5 / 15 / 30 / 60 min**) and optionally right at program start.
+- **Smart detection:** Already processed videos (including dry-run originals and generated output files), skip list entries and queue entries are skipped automatically. If the file size changes, the file is detected as new again.
+- **Download and copy protection:** Freshly modified files (< 30 seconds of idle time) are automatically held back until they are completely written.
+- **Optional auto-start:** New finds safely land in the queue by default – with the **“Auto-start”** switch, processing starts right away if you want.
 
 ## [1.4.0] – 2026-12-13
 
-> SSD-schonender RAM-Workflow ohne manuelle RAM-Disk: Qualitätsmessungen und Quellpuffer laufen direkt im freien System-RAM.
+> SSD-friendly RAM workflow without a manual RAM disk: quality measurements and source buffers run directly in free system RAM.
 
-### ✨ Neu
-- **Sample-First-Qualitätsmessung im RAM:** Vorab werden nur 3–5 kurze Ausschnitte (8–10 s) direkt im Arbeitsspeicher analysiert (`idet` + VMAF/XPSNR über Pipes) – **0 Bytes SSD-Schreiblast** für verworfene Tests und übersprungene Videos.
-- **Dynamischer RAM-Quellpuffer:** Bei genügend freiem Arbeitsspeicher (≥ 8 GiB Reserve) wird die Quelldatei direkt im RAM gepuffert und kodiert; nur die fertige Ausgabedatei landet auf der SSD.
-- **Single-Pass-Remux im SSD-Fallback:** Container-Bereinigung und Sprachfilter schreiben im SSD-Fallback jetzt in einem Durchgang statt doppelt.
+### ✨ Added
+- **Sample-first quality measurement in RAM:** Up front, only 3–5 short excerpts (8–10 s) are analyzed directly in memory (`idet` + VMAF/XPSNR via pipes) – **0 bytes of SSD write load** for discarded tests and skipped videos.
+- **Dynamic RAM source buffer:** With enough free memory (≥ 8 GiB reserve), the source file is buffered and encoded directly in RAM; only the finished output file lands on the SSD.
+- **Single-pass remux in the SSD fallback:** Container cleanup and language filter now write in one pass instead of two in the SSD fallback.
 
-### 🔧 Verbessert
-- **Einfachere Einstellungen & Dashboard:** Manuelle RAM-Disk-Einstellungen wurden entfernt, da System-RAM nun vollautomatisch genutzt wird (bestehende Datenbanken bleiben voll kompatibel).
-- **Geringere Datenbank- & Cache-Schreiblast:** SQLite nutzt Memory-Temp-Store, 64 MiB Page-Cache und einen RAM-Cache für Einstellungen; `ab-av1` schreibt keine unnötigen Cache-Dateien mehr.
+### 🔧 Improved
+- **Simpler settings & dashboard:** Manual RAM disk settings were removed since system RAM is now used fully automatically (existing databases remain fully compatible).
+- **Lower database and cache write load:** SQLite uses a memory temp store, 64 MiB page cache and a RAM cache for settings; `ab-av1` no longer writes unnecessary cache files.
 
 ## [1.3.0] – 2026-12-12
 
-> Automatischer System-RAM-Schutz für parallele Worker und einfachere Standard-Einrichtung ohne zwingende RAM-Disk.
+> Automatic system RAM protection for parallel workers and simpler default setup without a mandatory RAM disk.
 
-### ✨ Neu
-- **System-RAM-Schutz im Scheduler:** Neben freiem GPU-VRAM wird jetzt auch der freie Arbeitsspeicher (inkl. 2 GiB Reserve) geprüft, bevor zusätzliche parallele Worker starten.
+### ✨ Added
+- **System RAM protection in the scheduler:** Besides free GPU VRAM, free memory (including a 2 GiB reserve) is now also checked before additional parallel workers start.
 
-### 🔧 Verbessert
-- **SSD-Arbeitsordner als Standard:** Laufende Jobs nutzen ab Werk direkt `C:\Temp_Encode` inklusive Windows-RAM-Cache.
-- **Optionale RAM-Disk aufgeräumt:** Die RAM-Disk-Einstellungen sitzen nun im eingeklappten Expertenbereich und erscheinen nur noch im Dashboard, wenn aktiv.
+### 🔧 Improved
+- **SSD work folder as default:** Running jobs use `C:\Temp_Encode` right out of the box, including the Windows RAM cache.
+- **Optional RAM disk tidied up:** The RAM disk settings now sit in the collapsed expert section and only appear on the dashboard when active.
 
 ## [1.2.4] – 2026-12-12
 
-### Behoben
-- **Widersprüchliche Ersparnis-Meldungen bei übersprungenen Videos (`src/media/ab_av1.rs`, `src/media/mod.rs`, `src/ui/i18n.rs`):** Nach einem Abbruch der `crf-search`-Stichprobe wertet Bitcrimp jetzt alle getesteten Stichproben statt blind dem letzten Zwischenversuch aus. Hatte ein Versuch das Qualitätsziel erreicht, wird nur dessen (tatsächlich unter dem Minimum liegende) Ersparnis gemeldet; wurde das Qualitätsziel bei keinem getesteten CQ erreicht, erscheint eine klare Meldung mit maximal erreichtem CQ/Score statt einer irreführenden Ersparnis-Zahl.
+### Fixed
+- **Contradictory savings messages for skipped videos (`src/media/ab_av1.rs`, `src/media/mod.rs`, `src/ui/i18n.rs`):** After a `crf-search` sample abort, Bitcrimp now evaluates all tested samples instead of blindly the last intermediate attempt. If an attempt reached the quality target, only its savings (actually below the minimum) are reported; if the quality target was not reached at any tested CQ, a clear message with the maximum CQ/score reached appears instead of a misleading savings figure.
 
-### Geändert
-- **Klare Farbcodierung in Verlauf & Merkliste (`src/ui/theme.rs`, `src/ui/history.rs`):** Unterschiedliche Status- und Überspring-Gründe erhalten eigene ruhige Semantik-Farben (Grün: Ersetzt, Blau: Testmodus/Namenskollision, Rot: Fehler/Prüfung fehlgeschlagen, Amber: Ersparnis unter Minimum, Rostorange: Wäre größer als Original, Violett: Qualitätsziel nicht erreichbar, Grau: Bereits Ziel-Codec/Zu klein/Manuell) über Status-Badge, Kurzbegründung, Ersparnis-Wert und Log-Button.
+### Changed
+- **Clear color coding in History & Skip List (`src/ui/theme.rs`, `src/ui/history.rs`):** Different status and skip reasons get their own calm semantic colors (green: Replaced, blue: Dry-Run/name collision, red: Failed/check failed, amber: savings below minimum, rust orange: would be larger than original, violet: quality target unreachable, gray: already target codec/too small/manual) across status badge, short reason, savings value and log button.
 
 ## [1.2.3] – 2026-12-12
 
-### Behoben
-- **FFmpeg-/FFprobe-Download & GitHub-API-Robustheit (`src/media/tools.rs`):** Der Tool-Downloader nutzt jetzt den aktuellen GitHub-Endpoint `FFmpeg-Builds/FFmpeg-Builds`, streamt große Archive speicherschonend direkt auf die Platte (statt ~205 MB im RAM zu puffern) und wiederholt Anfragen automatisch mit IPv4-Fallback, um Verbindungsabbrüche (`error sending request`) beim Download über GitHub/Azure zu vermeiden.
+### Fixed
+- **FFmpeg/FFprobe download & GitHub API robustness (`src/media/tools.rs`):** The tool downloader now uses the current GitHub endpoint `FFmpeg-Builds/FFmpeg-Builds`, streams large archives directly to disk in a memory-friendly way (instead of buffering ~205 MB in RAM) and automatically retries requests with IPv4 fallback to avoid connection drops (`error sending request`) when downloading via GitHub/Azure.
 
-### Hinzugefügt
-- **Echter Online-Versionsabgleich für `ab-av1`, `ffmpeg` & `ffprobe` (`src/media/tools.rs`, `src/service.rs`, `src/ui/settings.rs`, `src/ui/mod.rs`):** „Auf Updates prüfen“ (und beim Start mit aktiviertem Auto-Update-Check) gleicht die lokal gefundenen Versionen jetzt gegen die aktuellen GitHub-Releases ab. Die Tabelle in den Einstellungen zeigt nun getrennt die Spalten **Status** (`Aktuell`, `Update verfügbar`, `Installiert (ungeprüft)`, `Installiert (Offline)`, `Fehlt`), **Installiert**, **Neueste** und **Aktiver Pfad** statt nur pauschal „Bereit“.
+### Added
+- **Real online version comparison for `ab-av1`, `ffmpeg` & `ffprobe` (`src/media/tools.rs`, `src/service.rs`, `src/ui/settings.rs`, `src/ui/mod.rs`):** “Check for updates” (and at startup with auto-update check enabled) now compares the locally found versions against the current GitHub releases. The table in the settings now shows separate columns **Status** (`Up to date`, `Update available`, `Installed (unchecked)`, `Installed (offline)`, `Missing`), **Installed**, **Latest** and **Active path** instead of just a blanket “Ready”.
 
-### Geändert
-- **Klarer Hinweis zu HDR10/HLG vs. Dolby Vision (`src/ui/settings.rs`):** Der Tooltip der HDR-Option erklärt jetzt eindeutig, dass statische HDR10/HLG/BT.2020-Metadaten in 10-Bit-Encodes erhalten bleiben, dynamisches Dolby Vision (RPU) beim Neukodieren über FFmpeg/ab-av1 jedoch nicht übernommen wird (DV-Dateien bleiben per Standard-Skip für HEVC/AV1 ohnehin unangetastet).
+### Changed
+- **Clear note on HDR10/HLG vs. Dolby Vision (`src/ui/settings.rs`):** The tooltip of the HDR option now states clearly that static HDR10/HLG/BT.2020 metadata is preserved in 10-bit encodes, but dynamic Dolby Vision (RPU) is not carried over when re-encoding via FFmpeg/ab-av1 (DV files are left untouched by the default skip for HEVC/AV1 anyway).
 
 ## [1.2.2] – 2026-12-12
 
-### Hinzugefügt
-- **Warteschlange: Ausgewählte Videos ganz nach vorne/hinten verschieben (`src/ui/queue.rs`, `src/db/mod.rs`, `src/service.rs`, `src/ui/icons.rs`):** In der Werkzeugleiste der Warteschlange erscheinen bei ausgewählten wartenden/pausierten Videos die Buttons „Nach vorne (N)“ und „Nach hinten (N)“, um einzelne oder mehrere Einträge inklusive Prioritätsanpassung direkt an den Anfang oder ans Ende der Jobreihenfolge zu setzen.
-- **Verlauf und Langzeitstatistik getrennt zurücksetzen (`src/db/schema.sql`, `src/db/mod.rs`, `src/ui/history.rs`, `src/ui/dashboard.rs`, `src/ui/charts.rs`):** „Verlauf leeren“ löscht jetzt ausschließlich die Verlaufsliste, während der gesamte eingesparte Speicherplatz seit Installation und die Ergebnisverteilung in `app_stats` erhalten bleiben. Über den neuen Button „Statistik zurücksetzen“ lassen sich die Langzeitzähler unabhängig vom Verlauf auf 0 zurücksetzen.
+### Added
+- **Queue: move selected videos to the very front/back (`src/ui/queue.rs`, `src/db/mod.rs`, `src/service.rs`, `src/ui/icons.rs`):** In the queue toolbar, the buttons “Move to Front (N)” and “Move to Back (N)” appear for selected waiting/paused videos, to put one or several entries, including priority adjustment, directly at the start or end of the job order.
+- **Reset history and long-term statistics separately (`src/db/schema.sql`, `src/db/mod.rs`, `src/ui/history.rs`, `src/ui/dashboard.rs`, `src/ui/charts.rs`):** “Clear History” now deletes only the history list, while the total space saved since installation and the result distribution in `app_stats` are kept. With the new “Reset Statistics” button, the long-term counters can be reset to 0 independently of the history.
 
-### Geändert
-- **Verständlichere Kurz-Angaben bei aktiven Dashboard-Workern (`src/ui/dashboard.rs`):** Statt kryptischer Rohwerte zeigen aktive Worker nun knappe, selbsterklärende Angaben (`Video: 1080p`, `Stufe: CQ 37`, `Ziel: VMAF 95,5`, `Job: 42 %`) inklusive hilfreicher Tooltips für RAM/SSD-Staging und Qualitätsstufe.
+### Changed
+- **More understandable short info for active dashboard workers (`src/ui/dashboard.rs`):** Instead of cryptic raw values, active workers now show concise, self-explanatory info (`Video: 1080p`, `Step: CQ 37`, `Target: VMAF 95.5`, `Job: 42 %`) including helpful tooltips for RAM/SSD staging and quality level.
 
-### Behoben
-- **Fehlgeschlagene Verlaufseinträge bei Pfadvarianten zuverlässig aktualisiert (`src/db/mod.rs`, `src/service.rs`):** Der Abgleich fehlgeschlagener Verlaufseinträge bei erfolgreichem Wiederholungslauf normalisiert jetzt Dateipfade (Groß-/Kleinschreibung, `/` vs. `\`, `\\?\`-Präfix) und bereinigt beim App-Start automatisch eventuell noch verbliebene Alt-Fehlereinträge bereits erfolgreich verarbeiteter Videos.
+### Fixed
+- **Failed history entries reliably updated for path variants (`src/db/mod.rs`, `src/service.rs`):** When a retry succeeds, the matching of failed history entries now normalizes file paths (upper/lower case, `/` vs. `\`, `\\?\` prefix) and automatically cleans up any remaining old error entries of already successfully processed videos at app start.
 
 ## [1.2.1] – 2026-12-12
 
-### Geändert
-- **Echte Release-Notes auf GitHub & im Auto-Updater (`.github/workflows/release.yml`, `AGENTS.md`):** Der Release-Workflow extrahiert bei jedem Release-Tag automatisch den passenden Abschnitt aus `CHANGELOG.md` nach `release-notes.md` und nutzt ihn sowohl als vollständigen Release-Text auf GitHub (`body_path`) als auch für `notes` in `latest.json` (kein Platzhalter mehr).
+### Changed
+- **Real release notes on GitHub & in the auto-updater (`.github/workflows/release.yml`, `AGENTS.md`):** On every release tag, the release workflow automatically extracts the matching section from `CHANGELOG.md` into `release-notes.md` and uses it both as the full release text on GitHub (`body_path`) and for `notes` in `latest.json` (no more placeholder).
 
 ## [1.2.0] – 2026-12-12
 
-### Hinzugefügt
-- **100 % native Rust-GUI (`iced 0.14` mit `wgpu` + `tiny-skia` Fallback):** Tauri 2, TypeScript, React, Vite und WebView2 wurden vollständig entfernt. Das gesamte Projekt läuft jetzt als schlankes natives Rust-Binary direkt auf dem OS-Grafiktreiber (`DirectX 12`/`Vulkan`) mit 0 % Leerlauf-Redraws.
-- **GPU-beschleunigte Live-Graphen im Dashboard & Ablauf (`src/ui/charts.rs`, `src/ui/dashboard.rs`, `src/ui/pipeline.rs`):**
-  - 2-Minuten-Live-Verlaufsgraph (`TelemetryChart`) mit Umschalter (`FPS` vs. `GPU & CPU %` inkl. VRAM-Linie), Eased-Gradient-Fills und interaktiven Hover-Tooltips.
-  - Ersparnis- & Ergebnis-Chart (`SavingsChart`) für die letzten 24 abgeschlossenen Encodes (mit Ø-Referenzlinie und Hover-Details zu Dateiname, GB-Ersparnis & CQ) sowie Verteilungs-Ansicht.
-  - Kompakte Auslastungs-Gauges (`mini_gauge`) unter jedem Hardware-Sensor und ein Vektor-Flussdiagramm (`pipeline_flow_chart`) unter „Ablauf & Logik“.
-- **Nativer Rust-Auto-Updater & schlanker NSIS-Workflow (`src/updater.rs`, `installer/bitcrimp.nsi`, `.github/workflows/release.yml`):** GitHub-Update-Check (`latest.json` + Releases-API-Fallback), SHA-256-Prüfung, Streaming-Download mit Retry sowie native Ordnerdialoge über `rfd` und automatische Windows-Light/Dark-Theme-Erkennung über `dark-light`.
+### Added
+- **100 % native Rust GUI (`iced 0.14` with `wgpu` + `tiny-skia` fallback):** Tauri 2, TypeScript, React, Vite and WebView2 were removed entirely. The whole project now runs as a lean native Rust binary directly on the OS graphics driver (`DirectX 12`/`Vulkan`) with 0 % idle redraws.
+- **GPU-accelerated live graphs in Dashboard & Workflow (`src/ui/charts.rs`, `src/ui/dashboard.rs`, `src/ui/pipeline.rs`):**
+  - 2-minute live history graph (`TelemetryChart`) with a toggle (`FPS` vs. `GPU & CPU %` including a VRAM line), eased gradient fills and interactive hover tooltips.
+  - Savings & result chart (`SavingsChart`) for the last 24 completed encodes (with Ø reference line and hover details on file name, GB saved & CQ) plus a distribution view.
+  - Compact utilization gauges (`mini_gauge`) under every hardware sensor and a vector flow diagram (`pipeline_flow_chart`) under “Workflow & Logic”.
+- **Native Rust auto-updater & lean NSIS workflow (`src/updater.rs`, `installer/bitcrimp.nsi`, `.github/workflows/release.yml`):** GitHub update check (`latest.json` + releases API fallback), SHA-256 verification, streaming download with retry, plus native folder dialogs via `rfd` and automatic Windows light/dark theme detection via `dark-light`.
 
-### Geändert
-- **Projektstruktur in den Repository-Root verschoben (`Cargo.toml`, `build.rs`, `src/`):** Kein `src-tauri/`-Unterordner und kein `node_modules/` mehr nötig; direkte Anbindung der UI an `AppCore` (`src/service.rs`) ohne IPC-/JSON-Serialisierung.
-- **Alle 5 Views, Modals & Workflows vollständig in Rust portiert (`src/ui/*.rs`):** Inklusive Windows-11-Workstation-Palette, gestochen scharfer SVG-Icons, Sortierung, Paginierung, Shift+Klick-Mehrfachauswahl, Drag-&-Drop-Ordnerscan, `LogModal` (mit Clipboard-Copy), `ChangelogModal`, `ConfirmDialog` und DE/EN-Umschaltung.
+### Changed
+- **Project structure moved to the repository root (`Cargo.toml`, `build.rs`, `src/`):** No `src-tauri/` subfolder and no `node_modules/` needed anymore; the UI connects directly to `AppCore` (`src/service.rs`) without IPC/JSON serialization.
+- **All 5 views, modals & workflows fully ported to Rust (`src/ui/*.rs`):** Including the Windows 11 workstation palette, crisp SVG icons, sorting, pagination, Shift+click multi-select, drag-and-drop folder scan, `LogModal` (with clipboard copy), `ChangelogModal`, `ConfirmDialog` and DE/EN switching.
 
 ## [1.1.4] – 2026-12-12
 
-### Hinzugefügt
-- **Netzlaufwerk- & Laufwerks-Ausfallschutz (`media/tools.rs`, `models/mod.rs`, `scheduler/engine.rs`, `views/DashboardView.tsx`):** Ist ein Laufwerk oder UNC-Share (z. B. `Z:\` oder `\\NAS\Share`) plötzlich nicht mehr erreichbar, pausiert der Scheduler automatisch mit einem Hinweisbanner im Dashboard (inkl. „Fortsetzen“-Button) statt die Warteschlange mit Hunderten Fehlern abzuarbeiten.
+### Added
+- **Network drive & drive failure protection (`media/tools.rs`, `models/mod.rs`, `scheduler/engine.rs`, `views/DashboardView.tsx`):** If a drive or UNC share (e.g. `Z:\` or `\\NAS\Share`) suddenly becomes unreachable, the scheduler pauses automatically with a notice banner on the dashboard (including a “Resume” button) instead of working through the queue with hundreds of errors.
 
-### Behoben
-- **Vollständiger Prozessbaum-Abbruch beim Klick auf „Abbrechen“ (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/idet.rs`, `media/mod.rs`):** Unter Windows beendet Bitcrimp laufende Jobs jetzt per `taskkill /F /T /PID` inklusive aller von `ab-av1.exe` gestarteten `ffmpeg.exe`-Unterprozesse, und auch die Interlace-Prüfung (`idet`) ist direkt abbrechbar – es bleiben keine verwaisten FFmpeg-Worker mehr aktiv.
-- **Größenschutz nach Kodierung als „Übersprungen“ statt „Fehler“ (`error.rs`, `media/safe_replace.rs`, `media/mod.rs`):** Unterschreitet das fertig kodierte Video die konfigurierte Mindestersparnis oder wird größer als das Original (`AppError::InsufficientSavings`), verbucht Bitcrimp den Job nun sauber als „Übersprungen“ inkl. Merkliste statt als roten Fehler.
+### Fixed
+- **Full process tree termination when clicking “Cancel” (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/idet.rs`, `media/mod.rs`):** On Windows, Bitcrimp now ends running jobs via `taskkill /F /T /PID`, including all `ffmpeg.exe` child processes started by `ab-av1.exe`, and the interlace check (`idet`) can also be cancelled directly – no orphaned FFmpeg workers remain active.
+- **Size protection after encoding counted as “Skipped” instead of “Failed” (`error.rs`, `media/safe_replace.rs`, `media/mod.rs`):** If the finished encoded video falls below the configured minimum savings or becomes larger than the original (`AppError::InsufficientSavings`), Bitcrimp now cleanly books the job as “Skipped” including the skip list, instead of as a red error.
 
-### Geändert
-- **Kurzbegründung im Verlauf auf einen Blick (`lib/format.ts`, `views/HistoryView.tsx`):** Unter dem Status-Badge bei „Übersprungen“ und bekannten „Fehler“-Fällen zeigt der Verlauf jetzt direkt eine knappe, einzeilige Ursache (z. B. `Wäre größer`, `Unter Minimum (< 12 %)`, `Bereits AV1`, `Datei/Laufwerk nicht gefunden`).
+### Changed
+- **Short reason in history at a glance (`lib/format.ts`, `views/HistoryView.tsx`):** Under the status badge for “Skipped” and known “Failed” cases, the history now directly shows a concise single-line cause (e.g. `Would be larger`, `Below minimum (< 12 %)`, `Already AV1`, `File/drive not found`).
 
 ## [1.1.3] – 2026-12-12
 
-### Behoben
-- **Windows-Neustart-/Shutdown-Abbruch nicht mehr als Job-Fehler gewertet (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/ffprobe.rs`, `media/idet.rs`, `scheduler/engine.rs`):** Wird ein laufender Encode- oder Analyse-Prozess beim Herunterfahren bzw. Windows-Update-Neustart vom Betriebssystem beendet (z. B. Exit-Code `1073807364` / `0x40010004`), erkennt Bitcrimp dies jetzt als Unterbrechung (`Cancelled`) und setzt die betroffenen Jobs sauber zurück auf `Wartend` statt sie als fehlgeschlagen zu markieren.
-- **Panic-Crash-Log ergänzt (`src-tauri/src/lib.rs`):** Unerwartete Rust-Panics werden zusätzlich mit UTC-Zeitstempel in `crash.log` neben `bitcrimp.db` protokolliert.
+### Fixed
+- **Windows restart/shutdown abort no longer counted as a job error (`media/tools.rs`, `media/ab_av1.rs`, `media/preprocess.rs`, `media/ffprobe.rs`, `media/idet.rs`, `scheduler/engine.rs`):** If a running encode or analysis process is terminated by the operating system during shutdown or a Windows update restart (e.g. exit code `1073807364` / `0x40010004`), Bitcrimp now recognizes this as an interruption (`Cancelled`) and cleanly resets the affected jobs to `Waiting` instead of marking them as failed.
+- **Panic crash log added (`src-tauri/src/lib.rs`):** Unexpected Rust panics are additionally logged with a UTC timestamp in `crash.log` next to `bitcrimp.db`.
 
-### Geändert
-- **Fehlgeschlagene Jobs direkt in den Verlauf verschoben (`scheduler/engine.rs`, `db/mod.rs`, `views/QueueView.tsx`, `App.tsx`):** Jobs, die mit einem echten Fehler abbrechen, werden nun sofort aus der Warteschlange entfernt und nur noch im Bereich „Verlauf & Statistik“ geführt (inkl. Neustart-Möglichkeit). In der Warteschlange bleiben ausschließlich anstehende und aktuell laufende Jobs; bestehende Alt-Fehler aus der Warteschlange werden beim App-Start automatisch in den Verlauf überführt und dort bereinigt.
+### Changed
+- **Failed jobs moved straight to the history (`scheduler/engine.rs`, `db/mod.rs`, `views/QueueView.tsx`, `App.tsx`):** Jobs that abort with a real error are now removed from the queue immediately and are only kept in the “History & Stats” section (including a retry option). The queue only keeps pending and currently running jobs; existing old errors in the queue are automatically moved to the history and cleaned up at app start.
 
 ## [1.1.2] – 2026-12-11
 
-### Behoben
-- **Auto-Updater unter Windows stabilisiert (`src-tauri/Cargo.toml`, `src/App.tsx`, `src/views/DashboardView.tsx`):** Updater und HTTP-Client nutzen unter Windows jetzt natives Schannel-TLS (`native-tls`) statt `rustls`, wiederholen fehlgeschlagene Downloads automatisch einmalig und zeigen eventuelle Update-Fehler inkl. „Erneut versuchen“ direkt im Dashboard-Banner an.
+### Fixed
+- **Auto-updater stabilized on Windows (`src-tauri/Cargo.toml`, `src/App.tsx`, `src/views/DashboardView.tsx`):** On Windows, the updater and HTTP client now use native Schannel TLS (`native-tls`) instead of `rustls`, automatically retry failed downloads once and show any update errors including “Try again” directly in the dashboard banner.
 
 ## [1.1.1] – 2026-12-11
 
-### Hinzugefügt
-- **Update-Hinweis direkt im Dashboard (`App.tsx`, `views/DashboardView.tsx`):** Steht beim Start über die automatische GitHub-Prüfung ein Update bereit, erscheint direkt oben im Dashboard ein Hinweisbanner mit Buttons für „Jetzt aktualisieren“, „Was ist neu?“ und zum Ausblenden.
-- **Zweisprachige GitHub-Dokumentation (`README.md`, `README.de.md`):** Die GitHub-Hauptseite (`README.md`) ist jetzt auf Englisch verfasst, ergänzt um die deutsche Version (`README.de.md`) mit direktem Sprach-Umschalter im Header.
+### Added
+- **Update notice right on the dashboard (`App.tsx`, `views/DashboardView.tsx`):** If the automatic GitHub check finds an update at startup, a notice banner appears at the top of the dashboard with buttons for “Update Now”, “What's New” and to dismiss it.
+- **Bilingual GitHub documentation (`README.md`, `README.de.md`):** The GitHub main page (`README.md`) is now written in English, complemented by the German version (`README.de.md`) with a direct language switch in the header.
 
-### Geändert
-- **Laufwerksneutrale Bezeichnungen (`views/DashboardView.tsx`, `lib/format.ts`, `media/mod.rs`, `views/PipelineView.tsx`, `views/SettingsView.tsx`):** Begriffe wie „5. NAS“, „NAS-I/O frei“, „NAS-Kopie“ oder „Warte auf NAS-Lesezugriff“ wurden durch neutrale Bezeichnungen („5. Speichern“, „Speicher-I/O frei“, „Speichern“, „Warte auf Lese-/Schreibzugriff...“) ersetzt, sodass auch Nutzer ohne NAS direkt klarkommen.
-- **Verlauf aktualisiert bestehende Fehlereinträge (`db/mod.rs`):** Wird ein fehlgeschlagenes Video erneut angestoßen, aktualisiert Bitcrimp den bestehenden Fehlereintrag im Verlauf direkt mit dem neuen Ergebnis (Erfolg, Übersprungen oder aktualisierte Fehlermeldung) und bereinigt die Statistik-Zähler ohne Doppelzählung.
-- **Freundlichere Analyse-Statusmeldung (`media/mod.rs`):** Während der Qualitäts-Voranalyse zeigt das Dashboard nun verständlichere Hinweise wie „Ermittle optimale Qualität (Test 2 · CQ 23 · VMAF 90,3 · ca. 62 % kleiner)“ statt roher „Stichprobe #…“-Meldungen.
-- **Flüssigere Restdauer-Anzeige (`scheduler/engine.rs`, `lib/format.ts`):** Worker- und Gesamt-Restzeit werden im Scheduler per exponentiellem gleitendem Durchschnitt (EMA) geglättet, zählen im 1-Sekunden-Takt weich herunter und vermeiden Rundungsartefakte wie „60 s“.
+### Changed
+- **Drive-neutral wording (`views/DashboardView.tsx`, `lib/format.ts`, `media/mod.rs`, `views/PipelineView.tsx`, `views/SettingsView.tsx`):** Terms like “5. NAS”, “NAS I/O free”, “NAS copy” or “Waiting for NAS read access” were replaced by neutral wording (“5. Save”, “Storage I/O free”, “Saving”, “Waiting for read/write access...”), so users without a NAS also get along right away.
+- **History updates existing error entries (`db/mod.rs`):** If a failed video is started again, Bitcrimp directly updates the existing error entry in the history with the new result (success, skipped or updated error message) and cleans up the statistics counters without double counting.
+- **Friendlier analysis status message (`media/mod.rs`):** During the quality pre-analysis, the dashboard now shows more understandable hints like “Determining optimal quality (test 2 · CQ 23 · VMAF 90.3 · approx. 62 % smaller)” instead of raw “Sample #…” messages.
+- **Smoother remaining-time display (`scheduler/engine.rs`, `lib/format.ts`):** Worker and total remaining time are smoothed in the scheduler using an exponential moving average (EMA), count down smoothly at a 1-second rate and avoid rounding artifacts like “60 s”.
 
 ## [1.1.0] – 2026-12-10
 
-### Hinzugefügt
-- **Optionaler Sprachfilter für Tonspuren & Untertitel (`models/mod.rs`, `media/ffprobe.rs`, `media/preprocess.rs`, `media/mod.rs`, `views/SettingsView.tsx`, `views/PipelineView.tsx`):** Über `keepAudioLanguages` und `keepSubtitleLanguages` (mit Schnell-Buttons in den Einstellungen) lassen sich unerwünschte Tonspuren und Untertitel vorab verlustfrei herausfiltern (inkl. `none` für alle Untertitel entfernen und Stumm-Schutz, falls keine Audiosprache passt).
-- **Wählbares Ziel-Containerformat `.mkv` / `.mp4` (`models/mod.rs`, `media/ffprobe.rs`, `media/ab_av1.rs`, `media/staging.rs`, `media/safe_replace.rs`, `media/scanner.rs`, `views/SettingsView.tsx`, `views/PipelineView.tsx`):** Nutzer können jetzt zwischen `MKV (Matroska)` und `MP4` wählen. Bei `MP4` setzt Bitcrimp automatisch `movflags=+faststart`, bei HEVC `tag:v=hvc1`, wandelt Text-Untertitel in `mov_text` und lässt nicht-MP4-kompatible Bild-Untertitel (PGS/VobSub/DVB) sicher aus.
-- **In-App-Changelog-Ansicht (`lib/changelog.ts`, `components/ChangelogModal.tsx`, `Sidebar.tsx`, `SettingsView.tsx`, `App.tsx`):** Neue „Was ist neu – Changelog“-Ansicht direkt über die Seitenleiste (neben der Version) oder unter „App-Info & GitHub-Updates“, inklusive Anzeige der Release-Notes zu verfügbaren GitHub-Updates.
-- **Universelle GPU- & Codec-Unterstützung (`models/mod.rs`, `media/encoders.rs`, `media/ab_av1.rs`, `media/mod.rs`, `media/staging.rs`, `media/safe_replace.rs`, `scheduler/policy.rs`, `commands/mod.rs`, `views/SettingsView.tsx`, `views/PipelineView.tsx`):** Bitcrimp läuft jetzt auch ohne NVIDIA-AV1-Karte auf NVIDIA (`nvenc`), Intel (`qsv`), AMD (`amf`) sowie per CPU-Software (`libsvtav1`, `libx265`, `libx264`). Ziel-Codec (`AV1`, `HEVC`, `H.264`) und Backend (`Automatisch`, `NVIDIA`, `Intel`, `AMD`, `CPU`) sind frei wählbar — inklusive parallelem FFmpeg-Hardware-Check (`detect_encoders`), dynamischen CRF/CQ-Suchbereichen für VMAF/XPSNR und automatischer CPU-Worker-Begrenzung.
-- **Überarbeitete GitHub-Hauptseite (`README.md`):** Modernes Layout mit zentriertem Header, Status-Badges, Hardware-/Codec-Matrix, Mermaid-Pipeline-Diagramm, kompakter Feature-Tabelle und klappbarem Entwickler-Bereich.
-- **Fehlgeschlagene Videos aus dem Verlauf neu starten (`db/mod.rs`, `commands/mod.rs`, `lib.rs`, `lib/tauri.ts`, `App.tsx`, `views/HistoryView.tsx`):** Im Verlauf lassen sich fehlgeschlagene Videos jetzt direkt per Klick pro Zeile (`retry_history_entry`) oder gesammelt über „Fehler neu starten“ im Header (`retry_failed_history_entries`) wieder in die Warteschlange einreihen (inkl. Entfernen aus der Merkliste) und bei ruhendem Scheduler automatisch starten.
+### Added
+- **Optional language filter for audio tracks & subtitles (`models/mod.rs`, `media/ffprobe.rs`, `media/preprocess.rs`, `media/mod.rs`, `views/SettingsView.tsx`, `views/PipelineView.tsx`):** Via `keepAudioLanguages` and `keepSubtitleLanguages` (with quick buttons in the settings), unwanted audio tracks and subtitles can be filtered out losslessly beforehand (including `none` to remove all subtitles and a mute guard if no audio language matches).
+- **Selectable target container format `.mkv` / `.mp4` (`models/mod.rs`, `media/ffprobe.rs`, `media/ab_av1.rs`, `media/staging.rs`, `media/safe_replace.rs`, `media/scanner.rs`, `views/SettingsView.tsx`, `views/PipelineView.tsx`):** Users can now choose between `MKV (Matroska)` and `MP4`. With `MP4`, Bitcrimp automatically sets `movflags=+faststart`, for HEVC `tag:v=hvc1`, converts text subtitles to `mov_text` and safely omits image subtitles (PGS/VobSub/DVB) that are not MP4-compatible.
+- **In-app changelog view (`lib/changelog.ts`, `components/ChangelogModal.tsx`, `Sidebar.tsx`, `SettingsView.tsx`, `App.tsx`):** New “What's New – Changelog” view directly via the sidebar (next to the version) or under “App Info & GitHub Updates”, including display of the release notes for available GitHub updates.
+- **Universal GPU & codec support (`models/mod.rs`, `media/encoders.rs`, `media/ab_av1.rs`, `media/mod.rs`, `media/staging.rs`, `media/safe_replace.rs`, `scheduler/policy.rs`, `commands/mod.rs`, `views/SettingsView.tsx`, `views/PipelineView.tsx`):** Bitcrimp now also runs without an NVIDIA AV1 card, on NVIDIA (`nvenc`), Intel (`qsv`), AMD (`amf`) and via CPU software (`libsvtav1`, `libx265`, `libx264`). Target codec (`AV1`, `HEVC`, `H.264`) and backend (`Automatic`, `NVIDIA`, `Intel`, `AMD`, `CPU`) are freely selectable — including a parallel FFmpeg hardware check (`detect_encoders`), dynamic CRF/CQ search ranges for VMAF/XPSNR and automatic CPU worker limiting.
+- **Revised GitHub main page (`README.md`):** Modern layout with centered header, status badges, hardware/codec matrix, Mermaid pipeline diagram, compact feature table and collapsible developer section.
+- **Restart failed videos from the history (`db/mod.rs`, `commands/mod.rs`, `lib.rs`, `lib/tauri.ts`, `App.tsx`, `views/HistoryView.tsx`):** In the history, failed videos can now be put back into the queue directly with a click per row (`retry_history_entry`) or collectively via “Retry Failed” in the header (`retry_failed_history_entries`) (including removal from the skip list) and are started automatically if the scheduler is idle.
 
-### Behoben
-- **Eingebettete Vorschaubilder (`attached_pic`), Legacy-Container & `libopus` `Non-monotonic DTS` (`media/ffprobe.rs`, `media/staging.rs`, `media/preprocess.rs`, `media/ab_av1.rs`, `media/mod.rs`):** `ffprobe` erfasst nun den echten Videostream-Index (`video_stream_index`) sowie eingebettete Cover (`has_attached_pic`); betroffene Dateien und Legacy-Container (`.wmv`, `.asf`, `.avi`, `.flv`, `.mpg`, `.mpeg`, `.vob`) werden vor `ab-av1` verlustfrei mit `-fflags +genpts` nach MKV bereinigt (inkl. Untertitel-SRT-Fallback), und alle `libopus`-Encodes nutzen `af=aresample=async=1` gegen rückwärts springende Audio-Timestamps.
+### Fixed
+- **Embedded thumbnails (`attached_pic`), legacy containers & `libopus` `Non-monotonic DTS` (`media/ffprobe.rs`, `media/staging.rs`, `media/preprocess.rs`, `media/ab_av1.rs`, `media/mod.rs`):** `ffprobe` now captures the real video stream index (`video_stream_index`) and embedded covers (`has_attached_pic`); affected files and legacy containers (`.wmv`, `.asf`, `.avi`, `.flv`, `.mpg`, `.mpeg`, `.vob`) are losslessly cleaned to MKV with `-fflags +genpts` before `ab-av1` (including subtitle SRT fallback), and all `libopus` encodes use `af=aresample=async=1` against backward-jumping audio timestamps.
 
 ## [1.0.0] – 2026-12-10
 
-Erstes öffentliches Release mit Windows-NSIS-Installer (`Bitcrimp_1.0.0_x64-setup.exe`), signierten GitHub-Auto-Updates (`latest.json`) und automatischer GitHub-Release-Pipeline.
+First public release with Windows NSIS installer (`Bitcrimp_1.0.0_x64-setup.exe`), signed GitHub auto-updates (`latest.json`) and an automatic GitHub release pipeline.
 
-### Hinzugefügt
-- **Release- & Update-Infrastruktur (`src-tauri/tauri.conf.json`, `.github/workflows/release.yml`, `README.md`, `LICENSE`):** Signierter Windows-NSIS-Installer für Version `1.0.0`, hinterlegter Updater-Public-Key für GitHub Releases sowie deutsche Projektdokumentation und Apache-2.0-Lizenz & Haftungsausschluss.
-- **Intelligente Stichproben-Beschleunigung (`models/mod.rs`, `media/ab_av1.rs`, `views/SettingsView.tsx`):** Neuer Standardmodus `SearchSpeed::Balanced` (in den Einstellungen wählbar zwischen `Ausgewogen`, `Schnell` und `Gründlich`) verkürzt besonders 4K-Analysen um ca. Faktor 8×–15× über kurze 10s-Stichproben (`--samples 3–5`), gezielten NVENC-CQ-Suchbereich (`18–44`, `--score-tolerance 0.3`) und VMAF-Frame-Subsampling (`n_subsample=4` bei 4K / `2` bei HD).
-- **Schutz vor winzigen/defekten Dummy-Dateien (`media/scanner.rs`, `scheduler/engine.rs`, `views/QueueView.tsx`):** Videodateien unter 1 MiB (z. B. 575-Byte-Torrent-Werbedateien) werden beim Ordnerscan automatisch ignoriert (im Scan-Bericht als `Zu klein (< 1 MB)` gezählt) und für bereits eingereihte Jobs beim Start übersprungen statt einen Analyse-Fehler auszulösen.
-- **Skalierbarkeit für große Bibliotheken (`db/schema.sql`, `db/mod.rs`, `commands/mod.rs`, `media/scanner.rs`, `scheduler/engine.rs`, `components/PaginationBar.tsx`, `views/QueueView.tsx`, `views/HistoryView.tsx`, `App.tsx`):**
-  - Alle blockierenden SQLite- und Dateisystem-Commands auf `async` + `tokio::task::spawn_blocking` umgestellt (kein Blockieren des WebView2-UI-Threads).
-  - SMB-Ordnerscan liest Größe/Zeitstempel direkt aus dem `WalkDir`-Verzeichniseintrag (ohne Extra-Netzwerk-Roundtrips), gleicht gegen `load_skip_list_index()` im RAM ab und schreibt per 500er-Batch (`enqueue_jobs_batch` / `add_skip_entries_batch`).
-  - Warteschlange, Verlauf und Merkliste rendern per `<PaginationBar />` maximal 100 Zeilen gleichzeitig (mit `useDeferredValue` für verzögerungsfreie Suche).
-  - Telemetrie nutzt indexgestütztes `count_pending_jobs()`, und `App.tsx` lädt Daten tab-abhängig sowie gedrosselt (1,5 s Trailing-Throttle).
-- **5-Schritte-Live-Ansicht & Voranalyse-Fortschritt im Dashboard (`models/mod.rs`, `media/nas_lock.rs`, `media/safe_replace.rs`, `media/ab_av1.rs`, `media/mod.rs`, `scheduler/engine.rs`, `views/DashboardView.tsx`):** Jeder aktive Worker zeigt jetzt eine übersichtliche 5-Schritte-Prozessleiste (`1. Holen` → `2. Analyse` → `3. Kodieren` → `4. Prüfen` → `5. NAS`) mit echtem Phasen-Fortschritt: Live-Byte-Anzeige bei NAS-Kopien, Live-Streaming der `ab-av1 crf-search`-Stichproben (Stichproben-Nummer, CQ, VMAF/XPSNR, geschätzte Ersparnis) sowie Encode- und Verifizierungsstatus.
-- **Automatisch schrumpfende Warteschlange & Verlaufs-Tooltips (`db/mod.rs`, `lib.rs`, `media/mod.rs`, `scheduler/engine.rs`, `views/QueueView.tsx`, `views/HistoryView.tsx`):** Fertig transkodierte und übersprungene Videos werden automatisch aus der Warteschlange entfernt (`prune_finished_queue_jobs` auch beim App-Start), damit jederzeit klar sichtbar bleibt, wie viele Videos noch offen sind. Alle Ergebnisse bleiben dauerhaft im Verlauf (Dashboard-Zähler zählen aus `job_history`), ergänzt um ausführliche Status-, Ersparnis- und CQ/VMAF-Tooltips.
-- **Direkt zum Zielordner im Windows Explorer (`commands/mod.rs`, `lib/tauri.ts`, `views/HistoryView.tsx`, `views/QueueView.tsx`):** Klickbare Dateipfad-Links und Ordner-Symbole (`reveal_in_explorer`) bei fertigen Videos in Verlauf, Warteschlange und Merkliste öffnen direkt den Windows Explorer im Zielordner und markieren die fertige Datei.
-- **Blitz-Ordnerscan & Just-in-Time-Analyse (`db/mod.rs`, `media/scanner.rs`, `media/mod.rs`, `scheduler/engine.rs`, `views/QueueView.tsx`, `views/PipelineView.tsx`):** Große Bibliotheken werden per SQLite-Batch-Transaktion (`enqueue_jobs_batch`) ohne Massen-`ffprobe` in Sekunden eingereiht. Erst wenn ein Worker-Slot frei ist, prüft der Scheduler ausschließlich das nächste Video per `ffprobe` (inkl. Codec-Skip-Check & exaktem 4K-VRAM-Schutz) und reicht das Ergebnis direkt an die Pipeline weiter.
-- **Smart-Audio-Modus & Surround-Steuerung (`models/mod.rs`, `media/ffprobe.rs`, `media/ab_av1.rs`, `views/SettingsView.tsx`):** Neuer Standardmodus `auto` erkennt Audio-Codec, Kanäle und Bitrate automatisch (Opus/kleines AAC ≤ 128k Stereo 1:1 kopieren, Mono → Opus 64k, Stereo → Opus 112k, 5.1/7.1 wahlweise 1:1 für AVR/Heimkino oder Opus 256k/320k).
-- **Automatischer HDR-Farbraum-Erhalt (`media/ffprobe.rs`, `media/ab_av1.rs`, `views/SettingsView.tsx`):** `ffprobe` liest nun auch `color_primaries`, `color_transfer` und `color_space` aus; bei HDR10/HLG/BT.2020 werden diese Werte automatisch sauber an 10-Bit NVENC übergeben (`preserveHdrMetadata`, standardmäßig aktiv).
-- **Basis- vs. Fortgeschrittenen-Einstellungen & Zweisprachigkeit DE/EN (`lib/i18n.tsx`, `components/Sidebar.tsx`, `views/*.tsx`, `media/mod.rs`):** Einstellungen sind nun übersichtlich in alltägliche Basis-Optionen („Intelligente Automatik“) und ein zugeklapptes Experten-Panel („Für Fortgeschrittene“) unterteilt. Die gesamte Oberfläche, Tooltips, Zahlenformate und Überspring-Meldungen lassen sich per Klick auf Deutsch oder Englisch (`DE` / `EN`) umschalten.
-- **Verständliche Überspring-Hinweise & Laien-Erklärungen (`media/mod.rs`, `lib/format.ts`, `views/HistoryView.tsx`, `views/QueueView.tsx`, `views/PipelineView.tsx`):** Statt des rohen englischen `ab-av1`-Textes (`Failed to find a suitable crf`) speichert und zeigt Bitcrimp nun klare deutsche Erklärungen („Kein Fehler – Video wurde zum Schutz übersprungen…“, inkl. geschätzter Ersparnis bzw. Größenzunahme wie `+4,8 % größer`), inklusive Merklisten-Hinweisbox und SD-`.avi`-Beispiel unter „Ablauf & Logik“.
-- **Tool-Downloader (`media/tools.rs`, `commands/mod.rs`):** Ein-Klick-Download und -Entpacken der neuesten offiziellen Windows-Builds von `ab-av1` (`alexheretic/ab-av1`) und `ffmpeg`/`ffprobe` (`BtbN/FFmpeg-Builds`) in den lokalen App-Tool-Ordner (`download_tool`).
-- **Live-Dashboard (`views/DashboardView.tsx`):** Sekündliche Telemetrie über `bitcrimp://telemetry`, Start/Pause/Nach-aktuellem-Job-stoppen/Sofort-Abbrechen (mit nativem `<dialog>`-Bestätigungsfenster), 4 Kennzahlen-Karten (`tabular-nums`), Hardware-Leiste (GPU-Encode %, VRAM, Temp, CPU, RAM, RAM-Disk, NAS-I/O) und aktive Worker-Slots (`RAM`/`SSD`-Badge, CQ, Qualitätsziel, Schritt, Fortschrittsbalken, FPS, Restzeit).
-- **Warteschlange (`views/QueueView.tsx`, `media/scanner.rs`, `db/mod.rs`):** SMB-/UNC-Ordner via nativem Ordnerdialog, Pfad-Eingabe oder Drag & Drop hinzufügen, Live-Fortschrittsanzeige beim Ordnerscan (`bitcrimp://scan-progress` für Ordnersuche und `ffprobe`-Prüfung), Voranalyse- & Transcode-Statusbereich (Anzahl noch zu analysierender Videos + „Alle Fehler neu einreihen“), Scan-Bericht, Filterung, barrierefreie sortierbare Tabelle (`aria-sort`, `Intl.Collator`), Zeilen-Aktionen sowie Mehrfachauswahl (inkl. Shift-Klick) zum Entfernen oder erneuten Versuchen (`remove_queue_jobs`, `retry_queue_jobs`) und „Warteschlange leeren“ (`clear_queue`).
-- **Verlauf & Merkliste (`views/HistoryView.tsx`, `components/LogModal.tsx`, `db/mod.rs`):** Durchsuch- und sortierbare Verlaufs-Tabelle mit Status-Badges, Fehler-Log-Modal (`<dialog>`), „Verlauf leeren“ (`clear_history`) sowie Einzel-/Gesamt-Reset der Merkliste.
-- **Ablauf & Logik (`views/PipelineView.tsx`, `components/HelpTip.tsx`, `views/SettingsView.tsx`):** Neue Erklär-Ansicht zur vereinfachten Darstellung der Qualitäts-/Ersparnis-Logik (`ab-av1`-Stichproben, Interlacing, RAM-Disk, NVENC-Parameter, Safe-Replace) live gekoppelt an die aktuellen Einstellungen, sowie barrierefreie `?`-Tooltips an allen Einstellungen.
-- **Einstellungen, Tool-Manager & GitHub-Updater (`views/SettingsView.tsx`, `App.tsx`):** Sicherheitsbestätigung vor Aktivierung von „Originale ersetzen“, Ordner-Auswahl für Pfade, Temp-Bereinigung, Tool-Status-Tabelle mit Ein-Klick-Download sowie automatischer Start-Update-Check und Ein-Klick-Update über `tauri-plugin-updater` + `relaunch()`.
+### Added
+- **Release & update infrastructure (`src-tauri/tauri.conf.json`, `.github/workflows/release.yml`, `README.md`, `LICENSE`):** Signed Windows NSIS installer for version `1.0.0`, stored updater public key for GitHub Releases, plus German project documentation and Apache-2.0 license & disclaimer.
+- **Smart sample acceleration (`models/mod.rs`, `media/ab_av1.rs`, `views/SettingsView.tsx`):** New default mode `SearchSpeed::Balanced` (selectable in the settings between `Balanced`, `Fast` and `Thorough`) shortens 4K analyses in particular by about a factor of 8×–15× via short 10 s samples (`--samples 3–5`), a targeted NVENC CQ search range (`18–44`, `--score-tolerance 0.3`) and VMAF frame subsampling (`n_subsample=4` for 4K / `2` for HD).
+- **Protection against tiny/defective dummy files (`media/scanner.rs`, `scheduler/engine.rs`, `views/QueueView.tsx`):** Video files under 1 MiB (e.g. 575-byte torrent ad files) are automatically ignored during the folder scan (counted in the scan report as `Too small (< 1 MB)`) and skipped at startup for already queued jobs instead of triggering an analysis error.
+- **Scalability for large libraries (`db/schema.sql`, `db/mod.rs`, `commands/mod.rs`, `media/scanner.rs`, `scheduler/engine.rs`, `components/PaginationBar.tsx`, `views/QueueView.tsx`, `views/HistoryView.tsx`, `App.tsx`):**
+  - All blocking SQLite and file system commands converted to `async` + `tokio::task::spawn_blocking` (no blocking of the WebView2 UI thread).
+  - The SMB folder scan reads size/timestamp directly from the `WalkDir` directory entry (no extra network round trips), matches against `load_skip_list_index()` in RAM and writes in batches of 500 (`enqueue_jobs_batch` / `add_skip_entries_batch`).
+  - Queue, history and skip list render at most 100 rows at a time via `<PaginationBar />` (with `useDeferredValue` for lag-free search).
+  - Telemetry uses the index-backed `count_pending_jobs()`, and `App.tsx` loads data per tab and throttled (1.5 s trailing throttle).
+- **5-step live view & pre-analysis progress on the dashboard (`models/mod.rs`, `media/nas_lock.rs`, `media/safe_replace.rs`, `media/ab_av1.rs`, `media/mod.rs`, `scheduler/engine.rs`, `views/DashboardView.tsx`):** Each active worker now shows a clear 5-step process bar (`1. Fetch` → `2. Analyze` → `3. Encode` → `4. Verify` → `5. NAS`) with real phase progress: live byte display for NAS copies, live streaming of the `ab-av1 crf-search` samples (sample number, CQ, VMAF/XPSNR, estimated savings) and encode and verification status.
+- **Automatically shrinking queue & history tooltips (`db/mod.rs`, `lib.rs`, `media/mod.rs`, `scheduler/engine.rs`, `views/QueueView.tsx`, `views/HistoryView.tsx`):** Finished transcoded and skipped videos are automatically removed from the queue (`prune_finished_queue_jobs` also at app start), so it always stays clear how many videos are still open. All results stay permanently in the history (dashboard counters count from `job_history`), complemented by detailed status, savings and CQ/VMAF tooltips.
+- **Straight to the target folder in Windows Explorer (`commands/mod.rs`, `lib/tauri.ts`, `views/HistoryView.tsx`, `views/QueueView.tsx`):** Clickable file path links and folder icons (`reveal_in_explorer`) on finished videos in history, queue and skip list open Windows Explorer directly in the target folder and select the finished file.
+- **Lightning folder scan & just-in-time analysis (`db/mod.rs`, `media/scanner.rs`, `media/mod.rs`, `scheduler/engine.rs`, `views/QueueView.tsx`, `views/PipelineView.tsx`):** Large libraries are queued in seconds via an SQLite batch transaction (`enqueue_jobs_batch`) without mass `ffprobe`. Only when a worker slot is free does the scheduler check just the next video via `ffprobe` (including codec skip check & exact 4K VRAM protection) and hand the result straight to the pipeline.
+- **Smart audio mode & surround control (`models/mod.rs`, `media/ffprobe.rs`, `media/ab_av1.rs`, `views/SettingsView.tsx`):** New default mode `auto` detects audio codec, channels and bitrate automatically (copy Opus/small AAC ≤ 128k stereo 1:1, mono → Opus 64k, stereo → Opus 112k, 5.1/7.1 either 1:1 for AVR/home theater or Opus 256k/320k).
+- **Automatic HDR color space preservation (`media/ffprobe.rs`, `media/ab_av1.rs`, `views/SettingsView.tsx`):** `ffprobe` now also reads `color_primaries`, `color_transfer` and `color_space`; for HDR10/HLG/BT.2020 these values are automatically passed cleanly to 10-bit NVENC (`preserveHdrMetadata`, active by default).
+- **Basic vs. advanced settings & bilingual DE/EN (`lib/i18n.tsx`, `components/Sidebar.tsx`, `views/*.tsx`, `media/mod.rs`):** Settings are now clearly divided into everyday basic options (“Smart Automation”) and a collapsed expert panel (“For Advanced Users”). The entire interface, tooltips, number formats and skip messages can be switched to German or English (`DE` / `EN`) with one click.
+- **Understandable skip hints & plain-language explanations (`media/mod.rs`, `lib/format.ts`, `views/HistoryView.tsx`, `views/QueueView.tsx`, `views/PipelineView.tsx`):** Instead of the raw English `ab-av1` text (`Failed to find a suitable crf`), Bitcrimp now stores and shows clear explanations (“Not an error – video was skipped for protection…”, including estimated savings or size increase such as `+4.8 % larger`), including a skip list hint box and an SD `.avi` example under “Workflow & Logic”.
+- **Tool downloader (`media/tools.rs`, `commands/mod.rs`):** One-click download and extraction of the latest official Windows builds of `ab-av1` (`alexheretic/ab-av1`) and `ffmpeg`/`ffprobe` (`BtbN/FFmpeg-Builds`) into the local app tools folder (`download_tool`).
+- **Live dashboard (`views/DashboardView.tsx`):** Per-second telemetry via `bitcrimp://telemetry`, Start/Pause/Stop after current job/Cancel immediately (with a native `<dialog>` confirmation window), 4 metric cards (`tabular-nums`), hardware bar (GPU encode %, VRAM, temp, CPU, RAM, RAM disk, NAS I/O) and active worker slots (`RAM`/`SSD` badge, CQ, quality target, step, progress bar, FPS, remaining time).
+- **Queue (`views/QueueView.tsx`, `media/scanner.rs`, `db/mod.rs`):** Add SMB/UNC folders via native folder dialog, path input or drag & drop, live progress display during the folder scan (`bitcrimp://scan-progress` for folder search and `ffprobe` check), pre-analysis & transcode status area (number of videos still to analyze + “Requeue all failed”), scan report, filtering, accessible sortable table (`aria-sort`, `Intl.Collator`), row actions plus multi-select (including Shift+click) to remove or retry (`remove_queue_jobs`, `retry_queue_jobs`) and “Clear queue” (`clear_queue`).
+- **History & skip list (`views/HistoryView.tsx`, `components/LogModal.tsx`, `db/mod.rs`):** Searchable and sortable history table with status badges, error log modal (`<dialog>`), “Clear History” (`clear_history`) and single/full reset of the skip list.
+- **Workflow & Logic (`views/PipelineView.tsx`, `components/HelpTip.tsx`, `views/SettingsView.tsx`):** New explanation view with a simplified presentation of the quality/savings logic (`ab-av1` samples, interlacing, RAM disk, NVENC parameters, safe replace) live-linked to the current settings, plus accessible `?` tooltips on all settings.
+- **Settings, tool manager & GitHub updater (`views/SettingsView.tsx`, `App.tsx`):** Safety confirmation before enabling “Replace originals”, folder picker for paths, temp cleanup, tool status table with one-click download, as well as automatic update check at startup and one-click update via `tauri-plugin-updater` + `relaunch()`.
 
-### Behoben
-- **Zuverlässige Live-Restzeit (`Rest:` / `ETA:`) in allen Phasen (`media/ab_av1.rs`, `media/mod.rs`):** `parse_encode_progress_line` parst nun auch `ab-av1`-`eta`-Textformate (`eta 2m 15s`, `eta 45s`, `eta 01:23`, `eta 2 minutes`); `run_encode_cancellable` puffert zuletzt gemeldete FPS/%/ETA-Werte gegen Zeilenflackern, und die Pipeline berechnet per FPS-/Laufzeit-Schätzung sowie Byte-Rate durchgängig Restzeiten für Holen, Analyse, Kodieren (inkl. `predicted_encode_seconds`-Startschätzung) und NAS-Kopie.
-- **Echte `ffprobe`-Fehlermeldungen (`media/ffprobe.rs`):** `ffprobe` wird nun mit `-v error` statt `-v quiet` aufgerufen (inkl. Fallback auf Exit-Code, falls `stderr` leer bleibt), sodass Dateifehler wie `File ended prematurely` künftig vollständig angezeigt werden.
-- **Warteschlange nach Voranalyse/Abschluss wirklich leeren (`db/mod.rs`, `media/mod.rs`, `scheduler/engine.rs`, `lib.rs`):** `remove_queue_job` schützt aktiv laufende Status (`analyzing`, `copyingBack` usw.) gegen versehentliches Löschen in der UI, weshalb abgeschlossene/übersprungene Jobs nach Worker-Ende nicht aus `queue_jobs` entfernt wurden und als „Voranalyse“ stehen blieben. Neue Worker-Funktion `complete_and_remove_queue_job` löscht sauber nach Buchung in Verlauf/Merkliste, und `prune_finished_queue_jobs` bereinigt vorhandene Alt-Geistereinträge beim App-Start.
-- **`ab-av1` 10-Bit Pixelformat (`media/ab_av1.rs`):** `--pix-format yuv420p10le` statt `--enc pix_fmt=p010le` verwendet, da `ab-av1 0.12.0` `-pix_fmt` über `--enc` blockiert und `yuv420p10le` sauber in `av1_nvenc` einspeist.
-- **Start-Crash ohne Tokio-Kontext (`commands/mod.rs`, `scheduler/engine.rs`):** `start_scheduler` läuft nun als `async`-Tauri-Command, und `SchedulerEngine::start` nutzt außerhalb einer direkten Tokio-Runtime automatisch `tauri::async_runtime::spawn`.
+### Fixed
+- **Reliable live remaining time (`Rest:` / `ETA:`) in all phases (`media/ab_av1.rs`, `media/mod.rs`):** `parse_encode_progress_line` now also parses `ab-av1` `eta` text formats (`eta 2m 15s`, `eta 45s`, `eta 01:23`, `eta 2 minutes`); `run_encode_cancellable` buffers the last reported FPS/%/ETA values against line flicker, and the pipeline consistently calculates remaining times for fetch, analysis, encoding (including the `predicted_encode_seconds` start estimate) and NAS copy via FPS/runtime estimation and byte rate.
+- **Real `ffprobe` error messages (`media/ffprobe.rs`):** `ffprobe` is now called with `-v error` instead of `-v quiet` (including fallback to the exit code if `stderr` stays empty), so file errors like `File ended prematurely` are shown in full in the future.
+- **Really empty the queue after pre-analysis/completion (`db/mod.rs`, `media/mod.rs`, `scheduler/engine.rs`, `lib.rs`):** `remove_queue_job` actively protects running statuses (`analyzing`, `copyingBack`, etc.) against accidental deletion in the UI, which is why completed/skipped jobs were not removed from `queue_jobs` after the worker finished and stayed as “Pre-Analyzing”. The new worker function `complete_and_remove_queue_job` deletes cleanly after booking into history/skip list, and `prune_finished_queue_jobs` cleans up existing old ghost entries at app start.
+- **`ab-av1` 10-bit pixel format (`media/ab_av1.rs`):** Uses `--pix-format yuv420p10le` instead of `--enc pix_fmt=p010le`, since `ab-av1 0.12.0` blocks `-pix_fmt` via `--enc` and `yuv420p10le` feeds cleanly into `av1_nvenc`.
+- **Startup crash without Tokio context (`commands/mod.rs`, `scheduler/engine.rs`):** `start_scheduler` now runs as an `async` Tauri command, and `SchedulerEngine::start` automatically uses `tauri::async_runtime::spawn` outside a direct Tokio runtime.
 
-## [1.1.1] – 2026-12-11 – Phase 3 (Dynamischer Worker-Scheduler, NVML-Monitoring & Graceful Shutdown)
+## [1.1.1] – 2026-12-11 – Phase 3 (Dynamic worker scheduler, NVML monitoring & graceful shutdown)
 
-### Hinzugefügt
-- **Live-Hardware-Monitor (`scheduler/hardware.rs`):** NVML-Telemetrie (GPU-Name, Encode-Auslastung %, VRAM belegt/gesamt, GPU-Temperatur °C), `sysinfo` (CPU %, RAM) sowie RAM-Disk-Belegung mit automatischem Fallback ohne NVIDIA-GPU.
-- **VRAM-Schutz-Policy (`scheduler/policy.rs`):** Dynamische Worker-Begrenzung nach Auflösung (max. 2 parallele Worker bei 4K, bis zu 3–4 bei 1080p/kleiner) inklusive VRAM-Sicherheitsreserve.
-- **Dynamischer Worker-Scheduler (`scheduler/engine.rs`):** Asynchroner Worker-Pool mit `Start`, `Pause`, `Nach aktuellem Job stoppen`, sekündlichen Telemetrie-Events (`bitcrimp://telemetry`) und Durchsatz-/Restzeit-Berechnung.
-- **Abbrechbare Pipeline & Graceful Shutdown (`media/ab_av1.rs`, `media/mod.rs`, `lib.rs`):** Laufender Live-Fortschrittsparser (`fps`, `%`, `ETA`), sofortiges Beenden laufender `ab-av1`/`ffmpeg`-Prozesse bei Abbruch oder App-Exit, Zurücksetzen unterbrochener Jobs auf `pending` und Aufräumen von Temp-Ordnern.
-- **Erweiterte Warteschlangen-Steuerung (`db/mod.rs`, `commands/mod.rs`):** Tauri-Commands für Scheduler-Steuerung, Hardware-Schnappschuss und Warteschlangen-Aktionen (`move_queue_job`, `set_queue_job_priority`, `skip_queue_job`, `retry_queue_job`).
+### Added
+- **Live hardware monitor (`scheduler/hardware.rs`):** NVML telemetry (GPU name, encode utilization %, VRAM used/total, GPU temperature °C), `sysinfo` (CPU %, RAM) and RAM disk usage with automatic fallback without an NVIDIA GPU.
+- **VRAM protection policy (`scheduler/policy.rs`):** Dynamic worker limiting by resolution (max. 2 parallel workers at 4K, up to 3–4 at 1080p/smaller) including a VRAM safety reserve.
+- **Dynamic worker scheduler (`scheduler/engine.rs`):** Asynchronous worker pool with `Start`, `Pause`, `Stop after current job`, per-second telemetry events (`bitcrimp://telemetry`) and throughput/remaining-time calculation.
+- **Cancellable pipeline & graceful shutdown (`media/ab_av1.rs`, `media/mod.rs`, `lib.rs`):** Running live progress parser (`fps`, `%`, `ETA`), immediate termination of running `ab-av1`/`ffmpeg` processes on cancel or app exit, resetting interrupted jobs to `pending` and cleaning up temp folders.
+- **Extended queue control (`db/mod.rs`, `commands/mod.rs`):** Tauri commands for scheduler control, hardware snapshot and queue actions (`move_queue_job`, `set_queue_job_priority`, `skip_queue_job`, `retry_queue_job`).
 
-## [1.1.1] – 2026-12-11 – Phase 2 (Rust-Medienkern)
+## [1.1.1] – 2026-12-11 – Phase 2 (Rust media core)
 
-### Hinzugefügt
-- **Tool-Manager (`media/tools.rs`):** Auflösung und Versionsprüfung für `ffmpeg`, `ffprobe` und `ab-av1` (konfigurierter Pfad, App-Tool-Ordner oder `PATH`) mit `CREATE_NO_WINDOW` unter Windows.
-- **SMB-/UNC-Scanner (`media/scanner.rs`):** Rekursives Durchsuchen von lokalen und Netzwerk-Ordnern (`\\SERVER\Freigabe\...`) inkl. automatischem Überspringen von `VIDEO_TS`/`BDMV`, Namenskollisions-Erkennung, Merklisten-Cache und `ffprobe`-Schnellscan.
-- **Analyse & Interlace-Erkennung (`media/ffprobe.rs`, `media/idet.rs`):** Strukturierter JSON-Parser (Auflösung, Codec, FPS, HDR, Ton-/Untertitelspuren) und automatischer `idet`-Scan unter 4K (`bwdif` nur bei echtem Interlacing, 4K+ wird übersprungen).
-- **`ab-av1`-Integration (`media/ab_av1.rs`):** `crf-search --stdout-format json` NDJSON-Parser (`sample-encode-done`, `crf-search-done`, `crf-search-error`) mit Abbruch bei zu geringer Ersparnis sowie `encode` (`av1_nvenc`, 10-Bit `p010le`, `uhq`/`hq`, `aq-strength`, `--verify`, `--fail-fast`).
-- **NAS-Schutz & RAM-Disk-Manager (`media/nas_lock.rs`, `media/staging.rs`):** Sequenzieller NAS-I/O-Mutex, atomare Speicherplatzprüfung über `GetDiskFreeSpaceExW` mit automatischem SSD-Fallback, sofortiges Löschen der lokalen Quellkopie nach dem Encode und Start-Aufräumen verwaister Temp-Ordner.
-- **Dry-Run & Safe-Replace (`media/safe_replace.rs`):** Laufzeit-Toleranzprüfung (max. 3 % / 5 s), Größenschutz, Kopie als `*_tmp_<id>.mkv` aufs NAS mit exaktem Byte-Vergleich vor dem Ersetzen.
-- **Datenbank & Tauri-Commands (`db/mod.rs`, `commands/mod.rs`):** Persistenz für Warteschlange, Merkliste und Verlauf/Statistik sowie Commands `check_tools`, `scan_folder`, `probe_video_file`, `remove_queue_job`, `remove_skip_entry`, `clear_skip_list` und `cleanup_temp_files`.
+### Added
+- **Tool manager (`media/tools.rs`):** Resolution and version check for `ffmpeg`, `ffprobe` and `ab-av1` (configured path, app tools folder or `PATH`) with `CREATE_NO_WINDOW` on Windows.
+- **SMB/UNC scanner (`media/scanner.rs`):** Recursive search of local and network folders (`\\SERVER\Share\...`) including automatic skipping of `VIDEO_TS`/`BDMV`, name collision detection, skip list cache and `ffprobe` quick scan.
+- **Analysis & interlace detection (`media/ffprobe.rs`, `media/idet.rs`):** Structured JSON parser (resolution, codec, FPS, HDR, audio/subtitle tracks) and automatic `idet` scan below 4K (`bwdif` only for real interlacing, 4K+ is skipped).
+- **`ab-av1` integration (`media/ab_av1.rs`):** `crf-search --stdout-format json` NDJSON parser (`sample-encode-done`, `crf-search-done`, `crf-search-error`) with abort on too little savings, plus `encode` (`av1_nvenc`, 10-bit `p010le`, `uhq`/`hq`, `aq-strength`, `--verify`, `--fail-fast`).
+- **NAS protection & RAM disk manager (`media/nas_lock.rs`, `media/staging.rs`):** Sequential NAS I/O mutex, atomic free space check via `GetDiskFreeSpaceExW` with automatic SSD fallback, immediate deletion of the local source copy after the encode and startup cleanup of orphaned temp folders.
+- **Dry-run & safe replace (`media/safe_replace.rs`):** Runtime tolerance check (max. 3 % / 5 s), size protection, copy as `*_tmp_<id>.mkv` to the NAS with exact byte comparison before replacing.
+- **Database & Tauri commands (`db/mod.rs`, `commands/mod.rs`):** Persistence for queue, skip list and history/statistics plus commands `check_tools`, `scan_folder`, `probe_video_file`, `remove_queue_job`, `remove_skip_entry`, `clear_skip_list` and `cleanup_temp_files`.
 
-## [0.1.0] – Phase 1 (Projekt-Grundgerüst)
+## [0.1.0] – Phase 1 (Project skeleton)
 
-### Hinzugefügt
-- **Tauri v2 + Rust-Backend (`bitcrimp_lib`):** Grundstruktur mit `tokio`, `rusqlite` (bundled, WAL-Modus), `nvml-wrapper`, `sysinfo`, `tauri-plugin-dialog`, `tauri-plugin-updater` und `tauri-plugin-process`.
-- **SQLite-Schema (`schema.sql`):** Tabellen für `schema_migrations`, `settings`, `queue_jobs`, `job_history`, `skip_list` und `app_stats` inkl. Standardwerten (Testmodus ab Werk aktiv, 4K max. 2 Worker, HD max. 4 Worker, VMAF 95.5, Profile UHQ).
-- **Windows-NSIS-Installer & Updater:** Vorkonfiguriert in `src-tauri/tauri.conf.json` (`targets: ["nsis"]`, `createUpdaterArtifacts: true`, GitHub Releases Endpoint). Vor dem ersten signierten Release muss der öffentliche Signatur-Key (`tauri signer generate`) in `plugins.updater.pubkey` eingetragen werden.
-- **GitHub-Actions-Release-Workflow (`.github/workflows/release.yml`):** Automatischer Build und Release-Upload von NSIS-Setup (`.exe`), Signaturdatei und `latest.json` bei jedem `v*`-Tag.
-- **Frontend-Grundgerüst:** React 19 + TypeScript + Tailwind CSS v4 mit Windows-11-Workstation-Theme (Light/Dark automatisch über `color-scheme` & `light-dark()`, Stahlblau-Akzent, `tabular-nums`, schmale Seitenleiste mit Dashboard, Warteschlange, Verlauf & Merkliste sowie funktionsfähiger Einstellungs-Speicherung in SQLite).
+### Added
+- **Tauri v2 + Rust backend (`bitcrimp_lib`):** Basic structure with `tokio`, `rusqlite` (bundled, WAL mode), `nvml-wrapper`, `sysinfo`, `tauri-plugin-dialog`, `tauri-plugin-updater` and `tauri-plugin-process`.
+- **SQLite schema (`schema.sql`):** Tables for `schema_migrations`, `settings`, `queue_jobs`, `job_history`, `skip_list` and `app_stats` including defaults (dry-run mode active out of the box, 4K max. 2 workers, HD max. 4 workers, VMAF 95.5, profile UHQ).
+- **Windows NSIS installer & updater:** Preconfigured in `src-tauri/tauri.conf.json` (`targets: ["nsis"]`, `createUpdaterArtifacts: true`, GitHub Releases endpoint). Before the first signed release, the public signature key (`tauri signer generate`) must be entered in `plugins.updater.pubkey`.
+- **GitHub Actions release workflow (`.github/workflows/release.yml`):** Automatic build and release upload of the NSIS setup (`.exe`), signature file and `latest.json` on every `v*` tag.
+- **Frontend skeleton:** React 19 + TypeScript + Tailwind CSS v4 with Windows 11 workstation theme (light/dark automatic via `color-scheme` & `light-dark()`, steel-blue accent, `tabular-nums`, slim sidebar with Dashboard, Queue, History & Skip List and working settings persistence in SQLite).
