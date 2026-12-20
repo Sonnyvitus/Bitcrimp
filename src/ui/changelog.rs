@@ -43,6 +43,64 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.6.0",
+        date: "2026-12-20",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Verlauf & Statistik neu: anklickbare Zähler, ganzer Verlauf, zwei getrennte Platz-Zähler. Filmkorn genauer gemessen.",
+            "History & Stats reworked: clickable counters, full history, two separate space counters. Film grain measured more precisely.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Added,
+                items: &[
+                    LocalizedText::new(
+                        "Die Zähler „Ersetzt“, „Testmodus“, „Übersprungen“ und „Fehler“ sind anklickbar und zeigen sofort die passenden Videos.",
+                        "The counters “Replaced”, “Dry-Run”, “Skipped” and “Failed” are clickable and show the matching videos right away.",
+                    ),
+                    LocalizedText::new(
+                        "Der ganze Verlauf lässt sich durchblättern (bisher nur die letzten 300 Einträge), wahlweise nur seit Programmstart.",
+                        "The whole history can be browsed (before: only the last 300 entries), optionally only since the app started.",
+                    ),
+                    LocalizedText::new(
+                        "Zwei Platz-Zähler, getrennt leerbar: eingespart seit Programmstart und seit Installation.",
+                        "Two space counters that can be reset separately: saved since app start and since installation.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[
+                    LocalizedText::new(
+                        "Filmkorn: Messung an 2–8 Stellen statt an 2, nach Szenenlänge gewichtet, ohne Vor- und Abspann.",
+                        "Film grain: measured at 2–8 points instead of 2, weighted by scene length, skipping intro and credits.",
+                    ),
+                    LocalizedText::new(
+                        "Filmkorn: kein Korn bei sehr kleiner Auflösung oder stark komprimierten Quellen (z. B. alte Xvid-Rips), dort wäre es nur Kompressionsrauschen.",
+                        "Film grain: no grain for very small resolutions or heavily compressed sources (e.g. old Xvid rips), where it would only be compression noise.",
+                    ),
+                    LocalizedText::new(
+                        "Merkliste: Knöpfe heißen jetzt „Merkliste leeren“ und „Entfernen“.",
+                        "Skip list: buttons are now called “Clear Skip List” and “Remove”.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[
+                    LocalizedText::new(
+                        "Die Zähler im Verlauf zählten nur die letzten 300 Einträge.",
+                        "The history counters only counted the last 300 entries.",
+                    ),
+                    LocalizedText::new(
+                        "Bei leerem Filter- oder Suchergebnis stand fälschlich „Noch keine Verlaufseinträge vorhanden“.",
+                        "An empty filter or search result wrongly said “No history entries yet”.",
+                    ),
+                ],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.5.12",
         date: "2026-12-19",
         is_preview: false,

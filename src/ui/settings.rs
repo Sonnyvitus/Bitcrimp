@@ -1664,8 +1664,8 @@ fn film_grain_row<'a>(
         help_tip(
             pick(
                 lang,
-                "NVENC glättet feines Korn und Hautstruktur. Nach dem Encode misst Bitcrimp an zwei kurzen Ausschnitten, wie viel Korn im Original fehlt, und trägt es als AV1-Korn-Beschreibung ein (nur Helligkeit). Der Player fügt es beim Abspielen hinzu; die Bilddaten bleiben unverändert. Nicht bei HDR- und Halbbild-Videos. Braucht das Werkzeug grav1synth (~95 MB Download).",
-                "NVENC smooths away fine grain and skin texture. After encoding, Bitcrimp measures on two short excerpts how much grain is missing compared to the source and writes it as AV1 film grain parameters (luma only). The player adds it during playback; picture data stays unchanged. Not for HDR or interlaced videos. Needs the grav1synth tool (~95 MB download).",
+                "NVENC glättet feines Korn und Hautstruktur. Nach dem Encode misst Bitcrimp an 2–8 über das Video verteilten Stellen (je nach Länge, ohne Vor- und Abspann), wie viel Korn im Original fehlt, und trägt es als AV1-Korn-Beschreibung ein (nur Helligkeit). Der Player fügt es beim Abspielen hinzu; die Bilddaten bleiben unverändert. Nicht bei HDR- und Halbbild-Videos und nicht bei Quellen in schlechter Qualität (kleine Auflösung, stark komprimiertes SD): Dort wäre das „Korn“ nur Kompressionsrauschen. Braucht das Werkzeug grav1synth (~95 MB Download).",
+                "NVENC smooths away fine grain and skin texture. After encoding, Bitcrimp measures at 2–8 points spread across the video (depending on length, skipping intro and credits) how much grain is missing compared to the source and writes it as AV1 film grain parameters (luma only). The player adds it during playback; picture data stays unchanged. Not for HDR or interlaced videos, and not for low-quality sources (small resolution, heavily compressed SD): there the \"grain\" would just be compression noise. Needs the grav1synth tool (~95 MB download).",
             ),
             tokens,
         ),

@@ -1,6 +1,6 @@
 [package]
 name = "bitcrimp"
-version = "1.5.12"
+version = "1.6.0"
 description = "Intelligenter Video-Transcoder für Windows (NVIDIA NVENC, Intel QSV, AMD AMF & CPU)"
 authors = ["Sonnyvitus"]
 edition = "2024"

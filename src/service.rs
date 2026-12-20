@@ -160,7 +160,8 @@ impl AppCore {
     }
 
     pub async fn get_history(&self, limit: Option<u32>) -> Result<Vec<JobHistoryEntry>, AppError> {
-        let effective_limit = limit.unwrap_or(200);
+        // Ohne Grenze wird der gesamte Verlauf geladen (Blättern in der Oberfläche).
+        let effective_limit = limit.unwrap_or(u32::MAX);
         run_db(&self.db, move |db| db.list_history(effective_limit)).await
     }
 

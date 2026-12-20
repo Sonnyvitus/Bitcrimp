@@ -600,6 +600,9 @@ pub struct DashboardSummary {
     pub lifetime_skipped_count: i64,
     #[serde(default)]
     pub lifetime_failed_count: i64,
+    /// Zeitpunkt (RFC 3339), an dem die Langzeitstatistik zuletzt geleert wurde; `None` = seit Installation.
+    #[serde(default)]
+    pub stats_reset_at: Option<String>,
 }
 
 /// Live-Hardware-Metriken (NVML + sysinfo).

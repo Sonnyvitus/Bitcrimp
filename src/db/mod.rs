@@ -178,6 +178,9 @@ impl Database {
                 [],
             )?;
         }
+        if !existing_cols.contains("stats_reset_at") {
+            conn.execute("ALTER TABLE app_stats ADD COLUMN stats_reset_at TEXT", [])?;
+        }
 
         let now = Utc::now().to_rfc3339();
         conn.execute(
@@ -323,10 +326,12 @@ impl Database {
             lifetime_dry_run_count,
             lifetime_skipped_count,
             lifetime_failed_count,
-        ): (i64, i64, f64, i64, i64, i64, i64) = conn
+            stats_reset_at,
+        ): (i64, i64, f64, i64, i64, i64, i64, Option<String>) = conn
             .query_row(
                 "SELECT total_saved_bytes, total_old_bytes, total_encode_secs,
-                        total_replaced, total_dry_run_saved, total_skipped, total_failed
+                        total_replaced, total_dry_run_saved, total_skipped, total_failed,
+                        stats_reset_at
                  FROM app_stats WHERE id = 1",
                 [],
                 |row| {
@@ -338,11 +343,12 @@ impl Database {
                         row.get(4)?,
                         row.get(5)?,
                         row.get(6)?,
+                        row.get(7)?,
                     ))
                 },
             )
             .optional()?
-            .unwrap_or((0, 0, 0.0, 0, 0, 0, 0));
+            .unwrap_or((0, 0, 0.0, 0, 0, 0, 0, None));
 
         Ok(DashboardSummary {
             pending_count,
@@ -358,6 +364,7 @@ impl Database {
             lifetime_dry_run_count,
             lifetime_skipped_count,
             lifetime_failed_count,
+            stats_reset_at,
         })
     }
 
@@ -389,9 +396,10 @@ impl Database {
         rows.collect::<Result<Vec<_>, _>>().map_err(AppError::from)
     }
 
+    /// Liest den Verlauf, neueste zuerst. `limit` begrenzt die Anzahl (`u32::MAX` = alles).
     pub fn list_history(&self, limit: u32) -> Result<Vec<JobHistoryEntry>, AppError> {
         let conn = self.lock()?;
-        let capped = i64::from(limit.clamp(1, 2000));
+        let capped = i64::from(limit.max(1));
         let mut stmt = conn.prepare(
             "SELECT id, source_path, output_path, file_name, old_size_bytes,
                     new_size_bytes, savings_bytes, savings_pct, determined_cq,
@@ -1701,6 +1709,7 @@ impl Database {
                 total_saved_bytes = 0,
                 total_old_bytes = 0,
                 total_encode_secs = 0.0,
+                stats_reset_at = ?1,
                 updated_at = ?1
              WHERE id = 1",
             params![now],
@@ -2284,6 +2293,7 @@ mod tests {
         assert_eq!(summary_after_clear.total_saved_bytes, 1_200_000);
         assert_eq!(summary_after_clear.total_old_bytes, 2_000_000);
         assert_eq!(summary_after_clear.lifetime_dry_run_count, 1);
+        assert!(summary_after_clear.stats_reset_at.is_none());
 
         // Statistik zurücksetzen lässt den Verlauf unberührt
         db.record_job_history(&JobHistoryEntry {
@@ -2313,6 +2323,35 @@ mod tests {
         assert_eq!(summary_after_reset.total_old_bytes, 0);
         assert_eq!(summary_after_reset.lifetime_replaced_count, 0);
         assert_eq!(summary_after_reset.lifetime_dry_run_count, 0);
+        assert!(summary_after_reset.stats_reset_at.is_some());
+    }
+
+    #[test]
+    fn list_history_loads_more_than_old_cap() {
+        let db = Database::open_in_memory().expect("In-Memory-DB");
+        for i in 0..2105 {
+            db.record_job_history(&JobHistoryEntry {
+                id: format!("h{i}"),
+                source_path: format!(r"\\NAS\Filme\{i}.mkv"),
+                output_path: None,
+                file_name: format!("{i}.mkv"),
+                old_size_bytes: 1_000,
+                new_size_bytes: None,
+                savings_bytes: 0,
+                savings_pct: None,
+                determined_cq: None,
+                quality_metric: None,
+                quality_score: None,
+                encoder_profile: None,
+                duration_secs: 0.0,
+                status: HistoryStatus::Skipped,
+                error_log: None,
+                finished_at: format!("2026-12-20T10:{:02}:{:02}+00:00", i / 60 % 60, i % 60),
+            })
+            .unwrap();
+        }
+        assert_eq!(db.list_history(u32::MAX).unwrap().len(), 2105);
+        assert_eq!(db.list_history(10).unwrap().len(), 10);
     }
 
     #[test]

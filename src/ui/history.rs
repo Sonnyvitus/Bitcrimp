@@ -1,8 +1,7 @@
-use iced::widget::{
-    Column, Row, Space, button, column, container, pick_list, row, text, text_input,
-};
+use iced::widget::{Column, Row, Space, button, column, container, row, text, text_input};
+use chrono::{DateTime, Local, Utc};
 use iced::widget::text::Wrapping;
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Background, Border, Color, Element, Length};
 
 use crate::models::{
     AppLanguage, DashboardSummary, HistoryStatus, JobHistoryEntry, SkipListEntry, SkipReason,
@@ -16,8 +15,8 @@ use crate::ui::icons::{Icon, render_icon};
 use crate::ui::queue::SortDir;
 use crate::ui::theme::{
     MONO_FONT, PaletteTokens, Tone, banner_style, card_style, chip_button_style,
-    danger_button_style, icon_button_style, link_button_style, menu_style, pick_list_style,
-    secondary_button_style, table_header_style, table_row_style, text_input_style,
+    danger_button_style, icon_button_style, link_button_style, secondary_button_style,
+    table_header_style, table_row_style, text_input_style,
 };
 use crate::ui::widgets::{badge, help_tip, pagination_bar, tooltip_wrap};
 
@@ -44,15 +43,35 @@ pub enum HistorySortField {
     DurationSecs,
 }
 
+/// Welcher Zeitraum des Verlaufs angezeigt wird.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HistoryScope {
+    /// Nur Einträge, die seit dem Start von Bitcrimp fertig wurden.
+    SinceStart,
+    /// Der gesamte gespeicherte Verlauf.
+    All,
+}
+
 #[derive(Debug, Clone)]
 pub struct HistoryViewState {
     pub active_tab: HistoryTab,
     pub query: String,
     pub status_filter: HistoryStatusFilter,
+    pub scope: HistoryScope,
     pub sort_field: HistorySortField,
     pub sort_dir: SortDir,
     pub page: usize,
     pub page_size: usize,
+    /// Startzeit dieser Programmsitzung (Grundlage für „Seit Programmstart“).
+    pub session_started_at: DateTime<Utc>,
+    /// Eingesparter Platz seit Programmstart bzw. seit dem letzten Leeren dieses Zählers.
+    pub session_saved_bytes: i64,
+    /// Ab wann `session_saved_bytes` zählt (Programmstart oder letztes Leeren).
+    pub session_saved_since: DateTime<Local>,
+    /// `true`, sobald der Zähler seit Programmstart einmal von Hand geleert wurde.
+    pub session_saved_was_reset: bool,
+    /// Zuletzt gesehener Gesamtwert aus der Langzeitstatistik (für den Zuwachs).
+    last_seen_lifetime_saved: Option<i64>,
 }
 
 impl Default for HistoryViewState {
@@ -61,10 +80,99 @@ impl Default for HistoryViewState {
             active_tab: HistoryTab::History,
             query: String::new(),
             status_filter: HistoryStatusFilter::All,
+            scope: HistoryScope::All,
             sort_field: HistorySortField::FinishedAt,
             sort_dir: SortDir::Desc,
             page: 1,
             page_size: 100,
+            session_started_at: Utc::now(),
+            session_saved_bytes: 0,
+            session_saved_since: Local::now(),
+            session_saved_was_reset: false,
+            last_seen_lifetime_saved: None,
+        }
+    }
+}
+
+impl HistoryViewState {
+    /// Nimmt den aktuellen Gesamtwert „eingespart“ aus der Datenbank entgegen und zählt
+    /// nur den Zuwachs zum Zähler seit Programmstart. Wird die Langzeitstatistik geleert
+    /// (Wert fällt), bleibt der Sitzungszähler unverändert.
+    pub fn observe_lifetime_saved(&mut self, total_saved_bytes: i64) {
+        if let Some(prev) = self.last_seen_lifetime_saved {
+            let delta = total_saved_bytes - prev;
+            if delta > 0 {
+                self.session_saved_bytes += delta;
+            }
+        }
+        self.last_seen_lifetime_saved = Some(total_saved_bytes);
+    }
+
+    /// Leert nur den Zähler seit Programmstart.
+    pub fn reset_session_saved(&mut self) {
+        self.session_saved_bytes = 0;
+        self.session_saved_since = Local::now();
+        self.session_saved_was_reset = true;
+    }
+}
+
+/// Anzahl der Einträge am Anfang des (neueste zuerst sortierten) Verlaufs,
+/// die seit `since` fertig wurden.
+fn entries_since(history: &[JobHistoryEntry], since: DateTime<Utc>) -> usize {
+    history
+        .iter()
+        .take_while(|h| {
+            DateTime::parse_from_rfc3339(&h.finished_at)
+                .is_ok_and(|t| t.with_timezone(&Utc) >= since)
+        })
+        .count()
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct StatusCounts {
+    replaced: usize,
+    dry_run: usize,
+    skipped: usize,
+    failed: usize,
+}
+
+impl StatusCounts {
+    fn of(entries: &[JobHistoryEntry]) -> Self {
+        let mut c = Self::default();
+        for h in entries {
+            match h.status {
+                HistoryStatus::Replaced => c.replaced += 1,
+                HistoryStatus::DryRunSaved => c.dry_run += 1,
+                HistoryStatus::Skipped => c.skipped += 1,
+                HistoryStatus::Failed => c.failed += 1,
+            }
+        }
+        c
+    }
+
+    fn total(&self) -> usize {
+        self.replaced + self.dry_run + self.skipped + self.failed
+    }
+}
+
+fn matches_status(filter: HistoryStatusFilter, status: HistoryStatus) -> bool {
+    match filter {
+        HistoryStatusFilter::All => true,
+        HistoryStatusFilter::Replaced => status == HistoryStatus::Replaced,
+        HistoryStatusFilter::DryRunSaved => status == HistoryStatus::DryRunSaved,
+        HistoryStatusFilter::Skipped => status == HistoryStatus::Skipped,
+        HistoryStatusFilter::Failed => status == HistoryStatus::Failed,
+    }
+}
+
+/// Kurze Zeitangabe: nur Uhrzeit, wenn heute; sonst Datum und Uhrzeit.
+fn format_since(t: DateTime<Local>, lang: AppLanguage) -> String {
+    if t.date_naive() == Local::now().date_naive() {
+        t.format("%H:%M").to_string()
+    } else {
+        match lang {
+            AppLanguage::De => t.format("%d.%m., %H:%M").to_string(),
+            AppLanguage::En => t.format("%m/%d, %H:%M").to_string(),
         }
     }
 }
@@ -74,26 +182,19 @@ pub enum HistoryMsg {
     SetTab(HistoryTab),
     QueryChanged(String),
     StatusFilterChanged(HistoryStatusFilter),
+    ScopeChanged(HistoryScope),
     ToggleSort(HistorySortField),
     PageChanged(usize),
     PageSizeChanged(usize),
     RetryFailedHistory,
     RequestClearHistory,
     RequestResetStats,
+    ResetSessionSaved,
     RequestClearSkipList,
     RevealPath(String),
     RetryHistoryEntry(String),
     OpenLogModal(String),
     RemoveSkipEntry(String),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct HistFilterOption(HistoryStatusFilter, String);
-
-impl std::fmt::Display for HistFilterOption {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.1)
-    }
 }
 
 fn classify_low_savings_tone(details: Option<&str>, savings_pct: Option<f64>) -> Tone {
@@ -170,6 +271,90 @@ fn build_status_tooltip(entry: &JobHistoryEntry, lang: AppLanguage) -> String {
     base
 }
 
+/// Farbiger Punkt für die Filter-Knöpfe (gleiche Farbe wie das Status-Badge in der Tabelle).
+fn status_dot<'a>(color: Color) -> Element<'a, HistoryMsg> {
+    container(Space::new().width(Length::Fixed(8.0)).height(Length::Fixed(8.0)))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(color)),
+            border: Border {
+                radius: 4.0.into(),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// Anklickbarer Zähler: zeigt die Anzahl und filtert die Liste darauf.
+/// Ein zweiter Klick auf den aktiven Zähler zeigt wieder alle Einträge.
+fn status_chip<'a>(
+    state: &HistoryViewState,
+    filter: HistoryStatusFilter,
+    label: &'a str,
+    count: usize,
+    dot: Option<Color>,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, HistoryMsg> {
+    let active = state.status_filter == filter;
+    let mut content = Row::new().spacing(6).align_y(Alignment::Center);
+    if let Some(c) = dot {
+        content = content.push(status_dot(c));
+    }
+    content = content
+        .push(text(label).size(12))
+        .push(text(format_decimal(count as f64, 0, lang)).size(12).font(MONO_FONT));
+
+    let mut b = button(content)
+        .padding([5, 10])
+        .style(chip_button_style(tokens, active));
+    if active && filter != HistoryStatusFilter::All {
+        b = b.on_press(HistoryMsg::StatusFilterChanged(HistoryStatusFilter::All));
+    } else if count > 0 || filter == HistoryStatusFilter::All {
+        b = b.on_press(HistoryMsg::StatusFilterChanged(filter));
+    }
+    b.into()
+}
+
+/// Kachel für einen Platz-Zähler mit eigenem „Leeren“-Knopf.
+fn savings_tile<'a>(
+    label: String,
+    label_tip: String,
+    bytes: i64,
+    on_reset: HistoryMsg,
+    reset_tip: &'a str,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, HistoryMsg> {
+    let mut reset_btn = button(render_icon(Icon::RotateCcw, 13.0, tokens.text_muted))
+        .padding(4)
+        .style(icon_button_style(tokens));
+    if bytes != 0 {
+        reset_btn = reset_btn.on_press(on_reset);
+    }
+
+    container(
+        row![
+            column![
+                tooltip_wrap(text(label).size(12).color(tokens.text_muted), label_tip, tokens),
+                text(format_gb_precise(bytes, lang))
+                    .size(20)
+                    .font(MONO_FONT)
+                    .color(tokens.text),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            tooltip_wrap(reset_btn, reset_tip, tokens),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([10, 14])
+    .style(card_style(tokens))
+    .into()
+}
+
 pub fn view<'a>(
     state: &'a HistoryViewState,
     history: &'a [JobHistoryEntry],
@@ -178,34 +363,28 @@ pub fn view<'a>(
     lang: AppLanguage,
     tokens: PaletteTokens,
 ) -> Element<'a, HistoryMsg> {
-    let mut replaced_cnt = 0_usize;
-    let mut dry_run_cnt = 0_usize;
-    let mut skipped_cnt = 0_usize;
-    let mut failed_cnt = 0_usize;
-    let mut saved_bytes_total = 0_i64;
-    for h in history {
-        match h.status {
-            HistoryStatus::Replaced => {
-                replaced_cnt += 1;
-                saved_bytes_total += h.savings_bytes.max(0);
-            }
-            HistoryStatus::DryRunSaved => {
-                dry_run_cnt += 1;
-                saved_bytes_total += h.savings_bytes.max(0);
-            }
-            HistoryStatus::Skipped => skipped_cnt += 1,
-            HistoryStatus::Failed => failed_cnt += 1,
-        }
-    }
+    // `history` kommt neueste zuerst aus der Datenbank: die Einträge seit Programmstart
+    // stehen also am Anfang der Liste.
+    let since_start_len = entries_since(history, state.session_started_at);
+    let scoped: &[JobHistoryEntry] = match state.scope {
+        HistoryScope::SinceStart => &history[..since_start_len],
+        HistoryScope::All => history,
+    };
+    let counts = StatusCounts::of(scoped);
+    let failed_all = match state.scope {
+        HistoryScope::All => counts.failed,
+        HistoryScope::SinceStart => StatusCounts::of(history).failed,
+    };
 
     let mut header_actions = Row::new().spacing(8).align_y(Alignment::Center);
     header_actions = header_actions
         .push(
             button(
-                text(match lang {
-                    AppLanguage::De => format!("Verlauf ({})", history.len()),
-                    AppLanguage::En => format!("History ({})", history.len()),
-                })
+                text(format!(
+                    "{} ({})",
+                    pick(lang, "Verlauf", "History"),
+                    format_decimal(history.len() as f64, 0, lang)
+                ))
                 .size(12),
             )
             .padding([5, 10])
@@ -217,10 +396,11 @@ pub fn view<'a>(
         )
         .push(
             button(
-                text(match lang {
-                    AppLanguage::De => format!("Merkliste ({})", skip_list.len()),
-                    AppLanguage::En => format!("Skip List ({})", skip_list.len()),
-                })
+                text(format!(
+                    "{} ({})",
+                    pick(lang, "Merkliste", "Skip List"),
+                    format_decimal(skip_list.len() as f64, 0, lang)
+                ))
                 .size(12),
             )
             .padding([5, 10])
@@ -231,14 +411,14 @@ pub fn view<'a>(
             .on_press(HistoryMsg::SetTab(HistoryTab::SkipList)),
         );
 
-    if state.active_tab == HistoryTab::History && failed_cnt > 0 {
+    if state.active_tab == HistoryTab::History && failed_all > 0 {
         header_actions = header_actions.push(tooltip_wrap(
             button(
                 row![
                     render_icon(Icon::RotateCcw, 13.0, tokens.text),
                     text(match lang {
-                        AppLanguage::De => format!("Fehler neu starten ({failed_cnt})"),
-                        AppLanguage::En => format!("Retry Failed ({failed_cnt})"),
+                        AppLanguage::De => format!("Fehler neu starten ({failed_all})"),
+                        AppLanguage::En => format!("Retry Failed ({failed_all})"),
                     })
                     .size(12),
                 ]
@@ -257,16 +437,6 @@ pub fn view<'a>(
         ));
     }
 
-    let has_lifetime_stats = summary.is_some_and(|s| {
-        s.total_saved_bytes > 0
-            || s.total_old_bytes > 0
-            || s.total_encode_secs > 0.0
-            || s.lifetime_replaced_count > 0
-            || s.lifetime_dry_run_count > 0
-            || s.lifetime_skipped_count > 0
-            || s.lifetime_failed_count > 0
-    });
-
     if state.active_tab == HistoryTab::History && !history.is_empty() {
         header_actions = header_actions.push(tooltip_wrap(
             button(
@@ -282,41 +452,19 @@ pub fn view<'a>(
             .on_press(HistoryMsg::RequestClearHistory),
             pick(
                 lang,
-                "Nur die Verlaufsliste leeren – gesamte Platzersparnis & Langzeitstatistik bleiben erhalten",
-                "Clear history list only – total space saved & lifetime stats remain intact",
-            ),
-            tokens,
-        ));
-    }
-
-    if state.active_tab == HistoryTab::History && has_lifetime_stats {
-        header_actions = header_actions.push(tooltip_wrap(
-            button(
-                row![
-                    render_icon(Icon::RotateCcw, 13.0, tokens.status_err),
-                    text(pick(lang, "Statistik zurücksetzen", "Reset Stats")).size(12),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 10])
-            .style(danger_button_style(tokens))
-            .on_press(HistoryMsg::RequestResetStats),
-            pick(
-                lang,
-                "Nur die Langzeitstatistik seit Installation auf 0 zurücksetzen – Verlaufsliste bleibt erhalten",
-                "Reset cumulative lifetime stats since installation to 0 – history list remains intact",
+                "Löscht die Liste. Die Platz-Zähler bleiben erhalten.",
+                "Deletes the list. The space counters are kept.",
             ),
             tokens,
         ));
     }
 
     if state.active_tab == HistoryTab::SkipList && !skip_list.is_empty() {
-        header_actions = header_actions.push(
+        header_actions = header_actions.push(tooltip_wrap(
             button(
                 row![
                     render_icon(Icon::Trash, 13.0, tokens.status_err),
-                    text(pick(lang, "Alle zurücksetzen", "Reset All")).size(12),
+                    text(pick(lang, "Merkliste leeren", "Clear Skip List")).size(12),
                 ]
                 .spacing(5)
                 .align_y(Alignment::Center),
@@ -324,7 +472,13 @@ pub fn view<'a>(
             .padding([5, 10])
             .style(danger_button_style(tokens))
             .on_press(HistoryMsg::RequestClearSkipList),
-        );
+            pick(
+                lang,
+                "Alle Einträge entfernen. Beim nächsten Scan werden die Videos neu geprüft.",
+                "Remove all entries. The videos are checked again on the next scan.",
+            ),
+            tokens,
+        ));
     }
 
     let header = container(
@@ -335,8 +489,8 @@ pub fn view<'a>(
                     .color(tokens.text),
                 text(pick(
                     lang,
-                    "Abgeschlossene Jobs, Platzersparnis, Fehler-Logs und Merkliste.",
-                    "Completed jobs, space savings, error logs, and skip list.",
+                    "Fertige Videos, eingesparter Platz, Fehler-Logs und Merkliste.",
+                    "Finished videos, space saved, error logs, and skip list.",
                 ))
                 .size(12)
                 .color(tokens.text_muted),
@@ -354,130 +508,204 @@ pub fn view<'a>(
 
     let mut root = Column::new().spacing(14).push(header);
 
+    let search_input = text_input(
+        pick(lang, "Dateiname oder Pfad suchen...", "Search filename or path..."),
+        &state.query,
+    )
+    .on_input(HistoryMsg::QueryChanged)
+    .size(12)
+    .padding([6, 9])
+    .width(Length::Fixed(260.0))
+    .style(text_input_style(tokens));
+
     if state.active_tab == HistoryTab::History {
-        let lifetime_saved_bytes = summary.map(|s| s.total_saved_bytes).unwrap_or(saved_bytes_total);
-        let savings_summary_text = if !history.is_empty() && lifetime_saved_bytes != saved_bytes_total {
-            format!(
-                "{}: {} · {}: {}",
-                pick(lang, "Verlauf", "History"),
-                format_gb_precise(saved_bytes_total, lang),
-                pick(lang, "Seit Installation", "Since Install"),
-                format_gb_precise(lifetime_saved_bytes, lang)
-            )
+        // Platz-Zähler: seit Programmstart und gesamt, getrennt leerbar
+        let session_label = if state.session_saved_was_reset {
+            match lang {
+                AppLanguage::De => format!(
+                    "Eingespart seit {}",
+                    format_since(state.session_saved_since, lang)
+                ),
+                AppLanguage::En => format!(
+                    "Saved since {}",
+                    format_since(state.session_saved_since, lang)
+                ),
+            }
         } else {
-            format!(
-                "{}: {}",
-                pick(lang, "Gesamt seit Installation", "Total Since Install"),
-                format_gb_precise(lifetime_saved_bytes, lang)
-            )
+            pick(lang, "Eingespart seit Programmstart", "Saved since app start").to_string()
         };
+        let session_tip = match lang {
+            AppLanguage::De => format!(
+                "Zählt ab {}. Wird beim nächsten Programmstart wieder bei 0 begonnen.",
+                format_since(state.session_saved_since, lang)
+            ),
+            AppLanguage::En => format!(
+                "Counting since {}. Starts again at 0 the next time the app starts.",
+                format_since(state.session_saved_since, lang)
+            ),
+        };
+        let lifetime_bytes = summary.map(|s| s.total_saved_bytes).unwrap_or(0);
+        let reset_at = summary.and_then(|s| s.stats_reset_at.as_deref());
+        let lifetime_label = match reset_at {
+            Some(ts) => match lang {
+                AppLanguage::De => format!("Eingespart seit {}", format_timestamp(ts, lang)),
+                AppLanguage::En => format!("Saved since {}", format_timestamp(ts, lang)),
+            },
+            None => pick(lang, "Eingespart seit Installation", "Saved since installation")
+                .to_string(),
+        };
+        let lifetime_tip = pick(
+            lang,
+            "Bleibt auch nach Neustart und nach „Verlauf leeren“ erhalten.",
+            "Kept across restarts and when clearing the history.",
+        )
+        .to_string();
 
         root = root.push(
-            container(
-                row![
-                    text(format!(
-                        "{}: {replaced_cnt}",
-                        pick(lang, "Ersetzt", "Replaced")
-                    ))
-                    .size(12)
-                    .color(tokens.status_ok),
-                    text("·").size(12).color(tokens.text_muted),
-                    text(format!(
-                        "{}: {dry_run_cnt}",
-                        pick(lang, "Testmodus", "Dry-Run")
-                    ))
-                    .size(12)
-                    .color(tokens.accent),
-                    text("·").size(12).color(tokens.text_muted),
-                    text(format!(
-                        "{}: {skipped_cnt}",
-                        pick(lang, "Übersprungen", "Skipped")
-                    ))
-                    .size(12)
-                    .color(tokens.status_warn),
-                    text("·").size(12).color(tokens.text_muted),
-                    text(format!("{}: {failed_cnt}", pick(lang, "Fehler", "Failed")))
-                        .size(12)
-                        .color(tokens.status_err),
-                    Space::new().width(Length::Fill),
-                    text(savings_summary_text)
-                        .size(12)
-                        .font(MONO_FONT)
-                        .color(tokens.text),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
+            row![
+                savings_tile(
+                    session_label,
+                    session_tip,
+                    state.session_saved_bytes,
+                    HistoryMsg::ResetSessionSaved,
+                    pick(lang, "Diesen Zähler auf 0 setzen", "Reset this counter to 0"),
+                    lang,
+                    tokens,
+                ),
+                savings_tile(
+                    lifetime_label,
+                    lifetime_tip,
+                    lifetime_bytes,
+                    HistoryMsg::RequestResetStats,
+                    pick(
+                        lang,
+                        "Diesen Zähler auf 0 setzen (fragt vorher nach)",
+                        "Reset this counter to 0 (asks first)",
+                    ),
+                    lang,
+                    tokens,
+                ),
+            ]
+            .spacing(14),
+        );
+
+        // Zeitraum + Suche, darunter die anklickbaren Zähler
+        let scope_btn = |scope: HistoryScope, label: &'a str, count: usize, tip: String| {
+            tooltip_wrap(
+                button(
+                    row![
+                        text(label).size(12),
+                        text(format_decimal(count as f64, 0, lang))
+                            .size(12)
+                            .font(MONO_FONT),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 10])
+                .style(chip_button_style(tokens, state.scope == scope))
+                .on_press(HistoryMsg::ScopeChanged(scope)),
+                tip,
+                tokens,
             )
-            .width(Length::Fill)
-            .padding([9, 14])
-            .style(card_style(tokens)),
-        );
-    }
+        };
+        let start_local: DateTime<Local> = state.session_started_at.with_timezone(&Local);
+        let scope_row = row![
+            scope_btn(
+                HistoryScope::SinceStart,
+                pick(lang, "Seit Programmstart", "Since app start"),
+                since_start_len,
+                match lang {
+                    AppLanguage::De => format!(
+                        "Nur Videos, die seit dem Start um {} fertig wurden",
+                        format_since(start_local, lang)
+                    ),
+                    AppLanguage::En => format!(
+                        "Only videos finished since the app started at {}",
+                        format_since(start_local, lang)
+                    ),
+                },
+            ),
+            scope_btn(
+                HistoryScope::All,
+                pick(lang, "Gesamter Verlauf", "Entire history"),
+                history.len(),
+                pick(lang, "Alle gespeicherten Einträge", "All saved entries").to_string(),
+            ),
+            Space::new().width(Length::Fill),
+            search_input,
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
-    // Such- & Filterleiste
-    let mut filter_bar = row![
-        text_input(
-            pick(lang, "Dateiname oder Pfad suchen...", "Search filename or path..."),
-            &state.query,
-        )
-        .on_input(HistoryMsg::QueryChanged)
-        .size(12)
-        .padding([6, 9])
-        .width(Length::Fixed(260.0))
-        .style(text_input_style(tokens)),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
-
-    if state.active_tab == HistoryTab::History {
-        let opts = vec![
-            HistFilterOption(
+        let chips_row = row![
+            status_chip(
+                state,
                 HistoryStatusFilter::All,
-                pick(lang, "Alle", "All").to_string(),
+                pick(lang, "Alle", "All"),
+                counts.total(),
+                None,
+                lang,
+                tokens,
             ),
-            HistFilterOption(
+            status_chip(
+                state,
                 HistoryStatusFilter::Replaced,
-                pick(lang, "Ersetzt", "Replaced").to_string(),
+                pick(lang, "Ersetzt", "Replaced"),
+                counts.replaced,
+                Some(tokens.status_ok),
+                lang,
+                tokens,
             ),
-            HistFilterOption(
+            status_chip(
+                state,
                 HistoryStatusFilter::DryRunSaved,
-                pick(lang, "Testmodus", "Dry-Run").to_string(),
+                pick(lang, "Testmodus", "Dry-Run"),
+                counts.dry_run,
+                Some(tokens.accent),
+                lang,
+                tokens,
             ),
-            HistFilterOption(
+            status_chip(
+                state,
                 HistoryStatusFilter::Skipped,
-                pick(lang, "Übersprungen", "Skipped").to_string(),
+                pick(lang, "Übersprungen", "Skipped"),
+                counts.skipped,
+                Some(tokens.status_warn),
+                lang,
+                tokens,
             ),
-            HistFilterOption(
+            status_chip(
+                state,
                 HistoryStatusFilter::Failed,
-                pick(lang, "Fehler", "Failed").to_string(),
+                pick(lang, "Fehler", "Failed"),
+                counts.failed,
+                Some(tokens.status_err),
+                lang,
+                tokens,
             ),
-        ];
-        let cur = opts.iter().find(|o| o.0 == state.status_filter).cloned();
-        filter_bar = filter_bar.push(
-            pick_list(opts, cur, |opt| HistoryMsg::StatusFilterChanged(opt.0))
-                .text_size(12)
-                .padding([6, 10])
-                .style(pick_list_style(tokens))
-                .menu_style(menu_style(tokens)),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        root = root.push(
+            container(column![scope_row, chips_row].spacing(10))
+                .width(Length::Fill)
+                .padding([10, 14])
+                .style(card_style(tokens)),
         );
+    } else {
+        root = root.push(row![search_input].align_y(Alignment::Center));
     }
-    root = root.push(filter_bar);
 
     let q_lower = state.query.trim().to_lowercase();
 
     match state.active_tab {
         HistoryTab::History => {
-            let mut filtered: Vec<&JobHistoryEntry> = history
+            let mut filtered: Vec<&JobHistoryEntry> = scoped
                 .iter()
                 .filter(|h| {
-                    let status_ok = match state.status_filter {
-                        HistoryStatusFilter::All => true,
-                        HistoryStatusFilter::Replaced => h.status == HistoryStatus::Replaced,
-                        HistoryStatusFilter::DryRunSaved => h.status == HistoryStatus::DryRunSaved,
-                        HistoryStatusFilter::Skipped => h.status == HistoryStatus::Skipped,
-                        HistoryStatusFilter::Failed => h.status == HistoryStatus::Failed,
-                    };
-                    if !status_ok {
+                    if !matches_status(state.status_filter, h.status) {
                         return false;
                     }
                     if q_lower.is_empty() {
@@ -488,28 +716,36 @@ pub fn view<'a>(
                 })
                 .collect();
 
-            filtered.sort_by(|a, b| {
-                let ord = match state.sort_field {
-                    HistorySortField::FinishedAt => a.finished_at.cmp(&b.finished_at),
-                    HistorySortField::FileName => {
-                        a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())
-                    }
-                    HistorySortField::SavingsPct => a
-                        .savings_pct
-                        .unwrap_or(f64::NEG_INFINITY)
-                        .partial_cmp(&b.savings_pct.unwrap_or(f64::NEG_INFINITY))
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                    HistorySortField::DurationSecs => a
-                        .duration_secs
-                        .partial_cmp(&b.duration_secs)
-                        .unwrap_or(std::cmp::Ordering::Equal),
-                };
+            // Nach Zeit ist die Liste schon sortiert (neueste zuerst) – spart bei
+            // großen Verläufen das Sortieren bei jedem Neuzeichnen.
+            if state.sort_field == HistorySortField::FinishedAt {
                 if state.sort_dir == SortDir::Asc {
-                    ord
-                } else {
-                    ord.reverse()
+                    filtered.reverse();
                 }
-            });
+            } else {
+                filtered.sort_by(|a, b| {
+                    let ord = match state.sort_field {
+                        HistorySortField::FinishedAt => a.finished_at.cmp(&b.finished_at),
+                        HistorySortField::FileName => {
+                            a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())
+                        }
+                        HistorySortField::SavingsPct => a
+                            .savings_pct
+                            .unwrap_or(f64::NEG_INFINITY)
+                            .partial_cmp(&b.savings_pct.unwrap_or(f64::NEG_INFINITY))
+                            .unwrap_or(std::cmp::Ordering::Equal),
+                        HistorySortField::DurationSecs => a
+                            .duration_secs
+                            .partial_cmp(&b.duration_secs)
+                            .unwrap_or(std::cmp::Ordering::Equal),
+                    };
+                    if state.sort_dir == SortDir::Asc {
+                        ord
+                    } else {
+                        ord.reverse()
+                    }
+                });
+            }
 
             let total_items = filtered.len();
             let total_pages = total_items.div_ceil(state.page_size).max(1);
@@ -604,13 +840,24 @@ pub fn view<'a>(
             let mut table_col = Column::new().push(header_row);
 
             if visible.is_empty() {
+                let empty_msg = if history.is_empty() {
+                    pick(lang, "Noch keine Verlaufseinträge vorhanden.", "No history entries yet.")
+                } else if scoped.is_empty() {
+                    pick(
+                        lang,
+                        "Seit dem Programmstart ist noch kein Video fertig geworden.",
+                        "No video has finished since the app started.",
+                    )
+                } else {
+                    pick(
+                        lang,
+                        "Keine Einträge für diese Auswahl.",
+                        "No entries match this selection.",
+                    )
+                };
                 table_col = table_col.push(
                     container(
-                        text(pick(
-                            lang,
-                            "Noch keine Verlaufseinträge vorhanden.",
-                            "No history entries yet.",
-                        ))
+                        text(empty_msg)
                         .size(12)
                         .color(tokens.text_muted),
                     )
@@ -944,11 +1191,11 @@ pub fn view<'a>(
             if visible.is_empty() {
                 table_col = table_col.push(
                     container(
-                        text(pick(
-                            lang,
-                            "Keine Einträge auf der Merkliste.",
-                            "No entries on the Skip List.",
-                        ))
+                        text(if skip_list.is_empty() {
+                            pick(lang, "Keine Einträge auf der Merkliste.", "No entries on the Skip List.")
+                        } else {
+                            pick(lang, "Keine Einträge für diese Suche.", "No entries match this search.")
+                        })
                         .size(12)
                         .color(tokens.text_muted),
                     )
@@ -990,17 +1237,25 @@ pub fn view<'a>(
                             pick(lang, "Im Explorer anzeigen", "Reveal in Explorer"),
                             tokens,
                         ),
-                        button(
-                            row![
-                                render_icon(Icon::RotateCcw, 12.0, tokens.text),
-                                text(pick(lang, "Zurücksetzen", "Reset")).size(11),
-                            ]
-                            .spacing(4)
-                            .align_y(Alignment::Center),
-                        )
-                        .padding([4, 8])
-                        .style(secondary_button_style(tokens))
-                        .on_press(HistoryMsg::RemoveSkipEntry(item.source_path.clone())),
+                        tooltip_wrap(
+                            button(
+                                row![
+                                    render_icon(Icon::RotateCcw, 12.0, tokens.text),
+                                    text(pick(lang, "Entfernen", "Remove")).size(11),
+                                ]
+                                .spacing(4)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([4, 8])
+                            .style(secondary_button_style(tokens))
+                            .on_press(HistoryMsg::RemoveSkipEntry(item.source_path.clone())),
+                            pick(
+                                lang,
+                                "Von der Merkliste nehmen – wird beim nächsten Scan neu geprüft",
+                                "Take off the Skip List – checked again on the next scan",
+                            ),
+                            tokens,
+                        ),
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center);
@@ -1098,6 +1353,83 @@ mod tests {
             status,
             error_log: error_log.map(str::to_string),
             finished_at: "2026-12-12T12:00:00Z".to_string(),
+        }
+    }
+
+    fn entry_at(status: HistoryStatus, finished_at: &str) -> JobHistoryEntry {
+        let mut e = dummy_history_entry(status, None, None);
+        e.finished_at = finished_at.to_string();
+        e
+    }
+
+    #[test]
+    fn session_counter_counts_only_growth_and_survives_lifetime_reset() {
+        let mut st = HistoryViewState::default();
+        st.observe_lifetime_saved(1_000); // Stand beim Programmstart
+        assert_eq!(st.session_saved_bytes, 0);
+        st.observe_lifetime_saved(1_500);
+        st.observe_lifetime_saved(1_500);
+        assert_eq!(st.session_saved_bytes, 500);
+        // Gesamtzähler wird geleert: Sitzungszähler bleibt
+        st.observe_lifetime_saved(0);
+        assert_eq!(st.session_saved_bytes, 500);
+        st.observe_lifetime_saved(200);
+        assert_eq!(st.session_saved_bytes, 700);
+        // Sitzungszähler leeren: Gesamtzähler läuft getrennt weiter
+        st.reset_session_saved();
+        assert_eq!(st.session_saved_bytes, 0);
+        assert!(st.session_saved_was_reset);
+        st.observe_lifetime_saved(260);
+        assert_eq!(st.session_saved_bytes, 60);
+    }
+
+    #[test]
+    fn entries_since_counts_newest_prefix() {
+        let since = DateTime::parse_from_rfc3339("2026-12-20T10:00:00+00:00")
+            .unwrap()
+            .with_timezone(&Utc);
+        let history = vec![
+            entry_at(HistoryStatus::Replaced, "2026-12-20T12:00:00.5+00:00"),
+            entry_at(HistoryStatus::Skipped, "2026-12-20T11:00:00+01:00"), // = 10:00 UTC
+            entry_at(HistoryStatus::Failed, "2026-12-20T09:59:59+00:00"),
+            entry_at(HistoryStatus::Replaced, "2026-12-19T08:00:00+00:00"),
+        ];
+        assert_eq!(entries_since(&history, since), 2);
+        assert_eq!(entries_since(&[], since), 0);
+    }
+
+    #[test]
+    fn status_counts_and_filter_agree() {
+        let history = vec![
+            entry_at(HistoryStatus::Replaced, "2026-12-20T12:00:00+00:00"),
+            entry_at(HistoryStatus::Replaced, "2026-12-20T11:00:00+00:00"),
+            entry_at(HistoryStatus::DryRunSaved, "2026-12-20T10:00:00+00:00"),
+            entry_at(HistoryStatus::Skipped, "2026-12-20T09:00:00+00:00"),
+            entry_at(HistoryStatus::Failed, "2026-12-20T08:00:00+00:00"),
+        ];
+        let c = StatusCounts::of(&history);
+        assert_eq!(
+            c,
+            StatusCounts {
+                replaced: 2,
+                dry_run: 1,
+                skipped: 1,
+                failed: 1
+            }
+        );
+        assert_eq!(c.total(), 5);
+        for (filter, expected) in [
+            (HistoryStatusFilter::All, 5),
+            (HistoryStatusFilter::Replaced, 2),
+            (HistoryStatusFilter::DryRunSaved, 1),
+            (HistoryStatusFilter::Skipped, 1),
+            (HistoryStatusFilter::Failed, 1),
+        ] {
+            let n = history
+                .iter()
+                .filter(|h| matches_status(filter, h.status))
+                .count();
+            assert_eq!(n, expected);
         }
     }
 

@@ -12,7 +12,7 @@ use crate::ui::charts::{
 };
 use crate::ui::i18n::{
     format_decimal, format_duration_hms, format_eta, format_gb_precise, format_gb_u64,
-    format_resolution, format_scheduler_state, format_step_label, pick,
+    format_resolution, format_scheduler_state, format_step_label, format_timestamp, pick,
 };
 use crate::ui::icons::{Icon, render_icon};
 use crate::ui::theme::{
@@ -395,11 +395,11 @@ pub fn view<'a>(
         format_duration_hms(scheduler.session_elapsed_secs),
         match lang {
             AppLanguage::De => format!(
-                "Offen: {pending} · Aktiv: {active} · Sitzung: {}",
+                "Offen: {pending} · Aktiv: {active} · Fertig seit Start: {}",
                 scheduler.session_completed_count
             ),
             AppLanguage::En => format!(
-                "Queued: {pending} · Active: {active} · Session: {}",
+                "Queued: {pending} · Active: {active} · Done since start: {}",
                 scheduler.session_completed_count
             ),
         },
@@ -409,8 +409,16 @@ pub fn view<'a>(
     let saved_pct_str = format_decimal(overall_savings_pct, 1, lang);
     let lifetime_skipped = summary.map(|s| s.lifetime_skipped_count).unwrap_or(skipped);
     let lifetime_failed = summary.map(|s| s.lifetime_failed_count).unwrap_or(failed);
+    // Gleiche Bezeichnung wie der Gesamtzähler im Verlauf (auch nach dem Zurücksetzen).
+    let saved_label = match summary.and_then(|s| s.stats_reset_at.as_deref()) {
+        Some(ts) => match lang {
+            AppLanguage::De => format!("Eingespart seit {}", format_timestamp(ts, lang)),
+            AppLanguage::En => format!("Saved since {}", format_timestamp(ts, lang)),
+        },
+        None => pick(lang, "Eingespart seit Installation", "Saved since installation").to_string(),
+    };
     let saved_card = metric_card(
-        pick(lang, "Eingesparter Platz (gesamt)", "Total Space Saved"),
+        saved_label,
         format_gb_precise(summary.map(|s| s.total_saved_bytes).unwrap_or(0), lang),
         match lang {
             AppLanguage::De => {

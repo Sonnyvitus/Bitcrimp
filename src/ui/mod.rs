@@ -51,9 +51,9 @@ use crate::updater::{self, AvailableUpdate};
 pub enum ConfirmModal {
     AbortScheduler,
     ClearQueue(usize),
-    ClearHistory,
+    ClearHistory(usize),
     ResetStats,
-    ClearSkipList,
+    ClearSkipList(usize),
     EnableReplaceMode,
 }
 
@@ -273,7 +273,7 @@ impl BitcrimpApp {
                     .map_err(|e| e.to_string())?;
                 let scheduler = core_boot.get_scheduler_snapshot();
                 let history = core_boot
-                    .get_history(Some(300))
+                    .get_history(None)
                     .await
                     .map_err(|e| e.to_string())?;
                 let watched_folders = core_boot
@@ -417,6 +417,8 @@ impl BitcrimpApp {
                     self.settings = payload.settings.clone();
                     self.is_dark = resolve_is_dark(self.settings.theme);
                     self.settings_state.sync_from_settings(&self.settings);
+                    self.history_state
+                        .observe_lifetime_saved(payload.summary.total_saved_bytes);
                     self.summary = Some(payload.summary);
                     self.scheduler = payload.scheduler.clone();
                     self.last_completed_count = payload.scheduler.session_completed_count;
@@ -535,6 +537,8 @@ impl BitcrimpApp {
             Message::Refreshed(res) => {
                 self.refresh_in_flight = false;
                 if let Ok(payload) = res {
+                    self.history_state
+                        .observe_lifetime_saved(payload.summary.total_saved_bytes);
                     self.summary = Some(payload.summary);
                     if let Some(q) = payload.queue {
                         self.queue_jobs = q;
@@ -1059,6 +1063,13 @@ impl BitcrimpApp {
                     self.history_state.status_filter = f;
                     self.history_state.page = 1;
                 }
+                HistoryMsg::ScopeChanged(scope) => {
+                    self.history_state.scope = scope;
+                    self.history_state.page = 1;
+                }
+                HistoryMsg::ResetSessionSaved => {
+                    self.history_state.reset_session_saved();
+                }
                 HistoryMsg::ToggleSort(field) => {
                     if self.history_state.sort_field == field {
                         self.history_state.sort_dir = self.history_state.sort_dir.toggle();
@@ -1088,13 +1099,13 @@ impl BitcrimpApp {
                     );
                 }
                 HistoryMsg::RequestClearHistory => {
-                    self.confirm_modal = Some(ConfirmModal::ClearHistory);
+                    self.confirm_modal = Some(ConfirmModal::ClearHistory(self.history.len()));
                 }
                 HistoryMsg::RequestResetStats => {
                     self.confirm_modal = Some(ConfirmModal::ResetStats);
                 }
                 HistoryMsg::RequestClearSkipList => {
-                    self.confirm_modal = Some(ConfirmModal::ClearSkipList);
+                    self.confirm_modal = Some(ConfirmModal::ClearSkipList(self.skip_list.len()));
                 }
                 HistoryMsg::RevealPath(p) => return self.spawn_reveal_path(p),
                 HistoryMsg::RetryHistoryEntry(id) => {
@@ -1722,7 +1733,7 @@ impl BitcrimpApp {
                             Message::ActionRefreshed,
                         );
                     }
-                    ConfirmModal::ClearHistory => {
+                    ConfirmModal::ClearHistory(_) => {
                         let core = Arc::clone(&self.core);
                         return Task::perform(
                             async move {
@@ -1742,7 +1753,7 @@ impl BitcrimpApp {
                             Message::ActionRefreshed,
                         );
                     }
-                    ConfirmModal::ClearSkipList => {
+                    ConfirmModal::ClearSkipList(_) => {
                         let core = Arc::clone(&self.core);
                         return Task::perform(
                             async move {
@@ -2046,48 +2057,50 @@ impl BitcrimpApp {
                     pick(lang, "Warteschlange leeren", "Clear Queue").to_string(),
                     true,
                 ),
-                ConfirmModal::ClearHistory => (
-                    pick(lang, "Gesamten Verlauf leeren?", "Clear entire history?")
-                        .to_string(),
-                    pick(
-                        lang,
-                        "Alle Verlaufseinträge werden aus SQLite gelöscht. Deine Langzeitstatistik (gesamter eingesparter Speicherplatz seit Installation) und Videodateien bleiben erhalten.",
-                        "All history entries will be deleted from SQLite. Your cumulative lifetime stats (total disk space saved since installation) and video files remain untouched.",
-                    )
-                    .to_string(),
+                ConfirmModal::ClearHistory(cnt) => (
+                    pick(lang, "Verlauf leeren?", "Clear history?").to_string(),
+                    match lang {
+                        AppLanguage::De => format!(
+                            "{} Einträge werden aus der Liste gelöscht. Deine Videos, die Merkliste und beide Platz-Zähler bleiben erhalten.",
+                            i18n::format_decimal(*cnt as f64, 0, lang)
+                        ),
+                        AppLanguage::En => format!(
+                            "{} entries will be deleted from the list. Your videos, the skip list and both space counters are kept.",
+                            i18n::format_decimal(*cnt as f64, 0, lang)
+                        ),
+                    },
                     pick(lang, "Verlauf leeren", "Clear History").to_string(),
                     true,
                 ),
                 ConfirmModal::ResetStats => (
                     pick(
                         lang,
-                        "Langzeitstatistik zurücksetzen?",
-                        "Reset lifetime statistics?",
+                        "Gesamtzähler auf 0 setzen?",
+                        "Reset the total counter to 0?",
                     )
                     .to_string(),
                     pick(
                         lang,
-                        "Alle kumulierten Zähler seit Installation (eingesparter Platz, Verarbeitungszeit und Ergebnisverteilung) werden auf 0 gesetzt. Der Verlauf bleibt vollständig erhalten.",
-                        "All cumulative counters since installation (space saved, encode time, and outcome breakdown) will be reset to 0. Your history list remains intact.",
+                        "Der eingesparte Platz seit Installation, die Rechenzeit und die Ergebnis-Verteilung im Dashboard beginnen wieder bei 0. Der Verlauf, die Merkliste und der Zähler seit Programmstart bleiben erhalten.",
+                        "Space saved since installation, encode time and the outcome breakdown on the dashboard start again at 0. The history, the skip list and the counter since app start are kept.",
                     )
                     .to_string(),
-                    pick(lang, "Statistik zurücksetzen", "Reset Stats").to_string(),
+                    pick(lang, "Auf 0 setzen", "Reset to 0").to_string(),
                     true,
                 ),
-                ConfirmModal::ClearSkipList => (
-                    pick(
-                        lang,
-                        "Gesamte Merkliste zurücksetzen?",
-                        "Reset entire Skip List?",
-                    )
-                    .to_string(),
-                    pick(
-                        lang,
-                        "Alle gemerkten Dateien werden beim nächsten Ordner-Scan erneut geprüft.",
-                        "All remembered files will be re-evaluated on the next folder scan.",
-                    )
-                    .to_string(),
-                    pick(lang, "Alle zurücksetzen", "Reset All").to_string(),
+                ConfirmModal::ClearSkipList(cnt) => (
+                    pick(lang, "Merkliste leeren?", "Clear Skip List?").to_string(),
+                    match lang {
+                        AppLanguage::De => format!(
+                            "{} Einträge werden von der Merkliste entfernt. Die Videos selbst bleiben unverändert. Beim nächsten Scan werden sie neu geprüft und landen bei Bedarf wieder in der Warteschlange.",
+                            i18n::format_decimal(*cnt as f64, 0, lang)
+                        ),
+                        AppLanguage::En => format!(
+                            "{} entries will be removed from the Skip List. The videos themselves are not changed. The next scan checks them again and queues them if needed.",
+                            i18n::format_decimal(*cnt as f64, 0, lang)
+                        ),
+                    },
+                    pick(lang, "Merkliste leeren", "Clear Skip List").to_string(),
                     true,
                 ),
                 ConfirmModal::EnableReplaceMode => {
@@ -2172,7 +2185,7 @@ impl BitcrimpApp {
                 };
                 let history = if need_hist {
                     Some(
-                        core.get_history(Some(300))
+                        core.get_history(None)
                             .await
                             .map_err(|e| e.to_string())?,
                     )

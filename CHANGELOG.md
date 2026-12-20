@@ -4,6 +4,38 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.6.0] – 2026-12-20
+
+> Verlauf & Statistik neu: anklickbare Zähler, der ganze Verlauf zum Durchblättern und zwei getrennte Platz-Zähler. Die Filmkorn-Messung ist genauer und lässt schlechte SD-Quellen aus.
+
+### ✨ Neu
+- **Zähler zum Anklicken:** „Ersetzt“, „Testmodus“, „Übersprungen“ und „Fehler“ sind jetzt Knöpfe. Ein Klick zeigt nur diese Videos, ein zweiter Klick wieder alle.
+- **Ganzer Verlauf:** Bisher waren nur die letzten 300 Einträge sichtbar. Jetzt lässt sich der komplette Verlauf durchblättern.
+- **Seit Programmstart oder gesamt:** Ein Umschalter zeigt entweder nur die Videos seit dem Start von Bitcrimp oder den gesamten Verlauf.
+- **Zwei Platz-Zähler, getrennt leerbar:**
+
+  | Zähler | zählt | leeren |
+  |---|---|---|
+  | Eingespart seit Programmstart | ab jedem Start neu | ein Klick, ohne Rückfrage |
+  | Eingespart seit Installation | dauerhaft, auch nach „Verlauf leeren“ | mit Rückfrage; danach heißt er „seit *Datum*“ |
+
+### 🔧 Verbessert
+- **Filmkorn genauer gemessen:** Statt an 2 Stellen misst Bitcrimp je nach Länge an 2–8 Stellen à 2 s, gleichmäßig verteilt und ohne Vor- und Abspann. Szenen zählen nach ihrer Länge. Korn wird nur eingetragen, wenn mindestens die Hälfte der gemessenen Zeit Korn zeigt; dunkle Szenen ohne messbares Korn drücken die Stärke nicht mehr. Es müssen mindestens die Hälfte der Messstellen verwertbar sein, eine kaputte Stelle bricht die Messung nicht mehr ab. Die Messung dauert dadurch etwas länger.
+- **Kein Filmkorn bei schlechten Quellen:** Bei sehr kleiner Auflösung (unter 640×360) und bei stark komprimierten Videos würde die Messung Blockartefakte und Kompressionsrauschen für Korn halten. Bitcrimp prüft deshalb die Datenrate pro Bildpunkt, umgerechnet auf die Effizienz des Codecs:
+
+  | Quelle | Korn nur ab (H.264-Maßstab) | Beispiel ohne Korn |
+  |---|---|---|
+  | SD (unter 1280×720) | 0,15 Bit pro Bildpunkt | Xvid-Rip 640×480 mit 1 Mbit/s |
+  | HD und 4K | 0,05 Bit pro Bildpunkt | 1080p H.264 mit 1,5 Mbit/s |
+
+  SD ohne bekannte Datenrate bekommt sicherheitshalber kein Korn. Im Log steht dann „Quelle zu niedrige Qualität“.
+- **Merkliste leeren:** Der Knopf heißt jetzt so (vorher „Alle zurücksetzen“), der Knopf je Eintrag heißt „Entfernen“. Die Rückfragen nennen die Anzahl der Einträge.
+
+### 🐛 Behoben
+- **Falsche Zahlen im Verlauf:** Die Zähler oben zählten nur die zuletzt geladenen 300 Einträge, nicht den ganzen Verlauf.
+- **Irreführende Leer-Meldung:** Fand ein Filter oder die Suche nichts, stand dort „Noch keine Verlaufseinträge vorhanden“. Jetzt: „Keine Einträge für diese Auswahl“.
+- **Einheitliche Namen:** Das Dashboard nennt den Gesamtzähler wie der Verlauf („Eingespart seit Installation“), aus „Sitzung“ wurde „Fertig seit Start“.
+
 ## [1.5.12] – 2026-12-19
 
 > Neuer Schalter „Filmkorn wiederherstellen“: Haut und feine Strukturen sehen fast wie im Original aus.

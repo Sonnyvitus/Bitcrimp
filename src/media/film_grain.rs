@@ -1,9 +1,13 @@
 //! Filmkorn-Synthese (AV1 Film Grain Synthesis) nach dem Encode.
 //!
-//! NVENC glättet feines Korn und Hautstruktur weg. Bitcrimp misst an kurzen Ausschnitten mit
-//! `grav1synth diff`, wie viel Korn im Original fehlt, und schreibt eine Korn-Beschreibung
+//! NVENC glättet feines Korn und Hautstruktur weg. Bitcrimp misst an 2–8 über das Video
+//! verteilten Ausschnitten mit `grav1synth diff`, wie viel Korn im Original fehlt (gewichtet
+//! nach Szenenlänge, Ausreißer wie Abspann oder Schwarzbild fallen heraus), und schreibt eine Korn-Beschreibung
 //! (nur Helligkeit) in den fertigen AV1-Stream (`grav1synth apply`). Der Player legt das Korn
 //! beim Abspielen wieder darüber; die Bilddaten bleiben unverändert, die Datei wächst um ~1–2 %.
+//!
+//! Quellen in schlechter Qualität (kleine Auflösung, stark komprimiertes SD/HD) bekommen kein
+//! Korn: Dort wären Blockartefakte und Kompressionsrauschen gemessen und dann noch verstärkt worden.
 //!
 //! Alles hier ist „best effort“: Jeder Fehler lässt das Encode ohne Korn weiterlaufen.
 
@@ -26,7 +30,17 @@ pub const GRAIN_TOOL_DLLS: [&str; 4] = [
 ];
 
 /// Länge eines Mess-Ausschnitts in Sekunden.
-const SAMPLE_SECS: f64 = 1.5;
+const SAMPLE_SECS: f64 = 2.0;
+/// Zeitbasis der Korn-Tabellen (aomenc/grav1synth: 10 MHz).
+const TICKS_PER_SEC: f64 = 10_000_000.0;
+/// Messbereich: Vorspann und Abspann (erste/letzte 10 %) werden ausgelassen.
+const SAMPLE_RANGE: (f64, f64) = (0.10, 0.90);
+/// Unter dieser Bildgröße (640×360) ist „Korn“ praktisch immer Kompressionsrauschen.
+const MIN_GRAIN_PIXELS: i64 = 640 * 360;
+/// Mindest-Datenrate in Bit pro Bildpunkt und Bild, umgerechnet auf H.264-Effizienz.
+/// SD (unter 1280×720) braucht mehr Reserve, weil alte Encoder dort sichtbar blocken.
+const MIN_BPP_SD: f64 = 0.15;
+const MIN_BPP_HD: f64 = 0.05;
 /// Darunter passen Original und Encode im Ausschnitt nicht zusammen (versetzte Bilder).
 const MIN_ALIGNED_PSNR: f64 = 30.0;
 const DEFAULT_SEED: u32 = 7391;
@@ -67,24 +81,104 @@ pub fn grain_applicable(
     if probe.duration_secs < 6.0 {
         return Err("zu kurz");
     }
+    if let Some(why) = low_quality_source(probe) {
+        return Err(why);
+    }
     Ok(())
 }
 
-/// Startzeiten der Mess-Ausschnitte.
-pub fn sample_starts(duration_secs: f64) -> Vec<f64> {
-    if duration_secs < 6.0 {
-        return Vec::new();
+/// Wie viel Bitrate ein Codec im Vergleich zu H.264 für dieselbe Qualität braucht
+/// (Faktor > 1 = effizienter). Unbekannte Codecs gelten vorsichtig als alt.
+fn codec_efficiency(codec: &str) -> f64 {
+    match codec.to_ascii_lowercase().as_str() {
+        "av1" | "libdav1d" | "libaom-av1" => 1.8,
+        "hevc" | "h265" | "vp9" => 1.5,
+        "h264" | "avc" | "avc1" | "vc1" | "wmv3" => 1.0,
+        "mpeg4" | "msmpeg4v3" | "msmpeg4v2" | "msmpeg4" | "wmv2" | "wmv1" | "vp8" | "divx"
+        | "xvid" => 0.6,
+        _ => 0.5, // mpeg2video, mpeg1video, h263, flv1, rv*, vp6 …
     }
-    let fractions: &[f64] = if duration_secs < 30.0 { &[0.5] } else { &[0.35, 0.65] };
-    fractions
+}
+
+/// Geschätzte Video-Datenrate: Gesamtrate (oder Dateigröße / Laufzeit) minus bekannte Tonspuren.
+fn estimated_video_bitrate(probe: &ProbeResult) -> Option<f64> {
+    let total = probe.bitrate.filter(|b| *b > 0).map(|b| b as f64).or_else(|| {
+        (probe.duration_secs > 0.0 && probe.file_size_bytes > 0)
+            .then(|| probe.file_size_bytes as f64 * 8.0 / probe.duration_secs)
+    })?;
+    let audio: f64 = probe
+        .audio_streams
         .iter()
-        .map(|f| (duration_secs * f - SAMPLE_SECS / 2.0).max(0.0))
+        .filter_map(|a| a.bitrate)
+        .filter(|b| *b > 0)
+        .map(|b| b as f64)
+        .sum();
+    let video = total - audio;
+    // Unplausibel (Ton größer als alles): lieber die Gesamtrate nehmen.
+    Some(if video > total * 0.2 { video } else { total })
+}
+
+/// Datenrate in Bit pro Bildpunkt und Bild, umgerechnet auf H.264-Effizienz.
+pub fn h264_equivalent_bpp(probe: &ProbeResult) -> Option<f64> {
+    let pixels = i64::from(probe.width.max(0)) * i64::from(probe.height.max(0));
+    let fps = probe.fps.filter(|f| f.is_finite() && *f > 1.0)?;
+    if pixels == 0 {
+        return None;
+    }
+    let bitrate = estimated_video_bitrate(probe)?;
+    Some(bitrate / (pixels as f64 * fps) * codec_efficiency(&probe.video_codec))
+}
+
+/// Schutz: Quellen, deren Rauschen eher Kompressionsfehler als echtes Filmkorn ist.
+pub fn low_quality_source(probe: &ProbeResult) -> Option<&'static str> {
+    let pixels = i64::from(probe.width.max(0)) * i64::from(probe.height.max(0));
+    if pixels > 0 && pixels < MIN_GRAIN_PIXELS {
+        return Some("Quelle zu niedrige Qualität (sehr kleine Auflösung)");
+    }
+    let is_sd = probe.width < 1280 && probe.height < 720;
+    let min_bpp = if is_sd { MIN_BPP_SD } else { MIN_BPP_HD };
+    match h264_equivalent_bpp(probe) {
+        Some(bpp) if bpp < min_bpp => Some(if is_sd {
+            "Quelle zu niedrige Qualität (SD, stark komprimiert)"
+        } else {
+            "Quelle zu niedrige Qualität (stark komprimiert)"
+        }),
+        // Ohne Bitrate kein sicheres Urteil: bei SD lieber kein Korn.
+        None if is_sd => Some("Quelle zu niedrige Qualität (SD, Bitrate unbekannt)"),
+        _ => None,
+    }
+}
+
+/// Anzahl der Mess-Ausschnitte nach Laufzeit: mehr Stellen bei längeren Videos,
+/// damit einzelne Szenen (dunkel, unscharf, Überblendung) das Ergebnis nicht bestimmen.
+pub fn sample_count(duration_secs: f64) -> usize {
+    match duration_secs {
+        d if d < 6.0 => 0,
+        d if d < 30.0 => 2,
+        d if d < 300.0 => 4,
+        d if d < 1800.0 => 6,
+        _ => 8,
+    }
+}
+
+/// Startzeiten der Mess-Ausschnitte: gleichmäßig verteilt zwischen 10 % und 90 % der Laufzeit.
+pub fn sample_starts(duration_secs: f64) -> Vec<f64> {
+    let n = sample_count(duration_secs);
+    let (from, to) = SAMPLE_RANGE;
+    (0..n)
+        .map(|i| {
+            let f = from + (to - from) * (i as f64 + 0.5) / n as f64;
+            (duration_secs * f - SAMPLE_SECS / 2.0).max(0.0)
+        })
         .collect()
 }
 
 /// Ein Eintrag (`E …` plus Parameterzeilen) einer grav1synth-Korn-Tabelle.
 #[derive(Debug, Clone, PartialEq)]
 pub struct GrainEntry {
+    /// Gültigkeitsbereich im Ausschnitt (10-MHz-Ticks; Ende oft `i64::MAX` = „bis Schluss“).
+    pub start: u64,
+    pub end: u64,
     pub seed: u32,
     pub apply: bool,
     /// Parameterzeilen ohne führende Leerzeichen (`p …`, `sY …`, `sCb …`, …).
@@ -135,6 +229,8 @@ pub fn parse_grain_table(raw: &str) -> Vec<GrainEntry> {
             }
             let f: Vec<&str> = rest.split_whitespace().collect();
             current = Some(GrainEntry {
+                start: f.first().and_then(|v| v.parse().ok()).unwrap_or(0),
+                end: f.get(1).and_then(|v| v.parse().ok()).unwrap_or(u64::MAX),
                 apply: f.get(2).is_some_and(|v| *v == "1"),
                 seed: f.get(3).and_then(|v| v.parse().ok()).unwrap_or(0),
                 lines: Vec::new(),
@@ -149,18 +245,72 @@ pub fn parse_grain_table(raw: &str) -> Vec<GrainEntry> {
     entries
 }
 
-/// Wählt den Eintrag mit der mittleren Korn-Stärke (robust gegen Ausreißer einzelner Szenen).
-pub fn pick_median_entry(entries: &[GrainEntry]) -> Option<&GrainEntry> {
-    let mut usable: Vec<&GrainEntry> = entries
-        .iter()
-        .filter(|e| ["p", "sY", "cY", "cCb", "cCr"].iter().all(|t| e.line(t).is_some()))
-        .collect();
-    if usable.is_empty() {
+impl GrainEntry {
+    fn is_complete(&self) -> bool {
+        ["p", "sY", "cY", "cCb", "cCr"].iter().all(|t| self.line(t).is_some())
+    }
+
+    /// Wie viele Sekunden des Ausschnitts dieser Eintrag abdeckt (mind. ein kleiner Rest,
+    /// damit kaputte Zeitangaben einen Eintrag nicht ganz verschwinden lassen).
+    fn covered_secs(&self, clip_secs: f64) -> f64 {
+        let clip_ticks = clip_secs * TICKS_PER_SEC;
+        let start = (self.start as f64).min(clip_ticks);
+        let end = (self.end as f64).min(clip_ticks);
+        ((end - start) / TICKS_PER_SEC).max(0.04)
+    }
+}
+
+/// Ein gemessener Eintrag mit seinem Gewicht (abgedeckte Sekunden).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeightedEntry {
+    pub entry: GrainEntry,
+    pub weight: f64,
+}
+
+/// Versieht die Einträge eines Ausschnitts mit ihrer Dauer als Gewicht.
+pub fn weigh_clip_entries(entries: Vec<GrainEntry>, clip_secs: f64) -> Vec<WeightedEntry> {
+    entries
+        .into_iter()
+        .map(|entry| {
+            let weight = entry.covered_secs(clip_secs);
+            WeightedEntry { entry, weight }
+        })
+        .collect()
+}
+
+/// Wählt den Eintrag für das ganze Video:
+/// 1. Hat mindestens die Hälfte der gemessenen Zeit Korn? Sonst kein Korn.
+/// 2. Unter den körnigen Szenen den nach Dauer gewichteten Median der Stärke –
+///    dunkle oder sehr ruhige Szenen ohne messbares Korn drücken den Wert so nicht.
+pub fn pick_weighted_median(samples: &[WeightedEntry]) -> Option<&GrainEntry> {
+    let usable: Vec<&WeightedEntry> = samples.iter().filter(|w| w.entry.is_complete()).collect();
+    let total: f64 = usable.iter().map(|w| w.weight).sum();
+    if total <= 0.0 {
         return None;
     }
-    usable.sort_by(|a, b| a.luma_strength().total_cmp(&b.luma_strength()));
-    let median = usable[usable.len() / 2];
-    (median.luma_strength() > 0.0).then_some(median)
+    let mut grainy: Vec<&WeightedEntry> = usable
+        .into_iter()
+        .filter(|w| w.entry.luma_strength() > 0.0)
+        .collect();
+    let grainy_total: f64 = grainy.iter().map(|w| w.weight).sum();
+    if grainy_total < total / 2.0 {
+        return None;
+    }
+    grainy.sort_by(|a, b| a.entry.luma_strength().total_cmp(&b.entry.luma_strength()));
+    let half = grainy_total / 2.0;
+    let mut acc = 0.0;
+    for w in &grainy {
+        acc += w.weight;
+        if acc >= half {
+            return Some(&w.entry);
+        }
+    }
+    grainy.last().map(|w| &w.entry)
+}
+
+/// So viele Ausschnitte müssen verwertbar sein, damit das Ergebnis als sicher gilt.
+pub fn min_usable_samples(planned: usize) -> usize {
+    planned.div_ceil(2).max(1)
 }
 
 /// Baut eine Tabelle mit einem Eintrag für die ganze Laufzeit, Korn nur auf der Helligkeit
@@ -284,6 +434,39 @@ pub async fn restore_film_grain(
     result
 }
 
+/// Misst einen Ausschnitt. `None` = Bilder von Original und Encode passen nicht zusammen.
+async fn measure_clip(
+    ffmpeg: &Path,
+    tool: &Path,
+    source: &Path,
+    encoded: &Path,
+    start: f64,
+    i: usize,
+    work: &Path,
+) -> Result<Option<Vec<GrainEntry>>, AppError> {
+    let src_clip = work.join(format!("src_{i}.mkv"));
+    let enc_clip = work.join(format!("enc_{i}.mkv"));
+    let table = work.join(format!("t_{i}.tbl"));
+    let result = async {
+        extract_clip(ffmpeg, source, start, &src_clip).await?;
+        extract_clip(ffmpeg, encoded, start, &enc_clip).await?;
+        let psnr = clip_psnr(ffmpeg, &src_clip, &enc_clip).await?;
+        if psnr < MIN_ALIGNED_PSNR {
+            tracing::warn!("Filmkorn: Ausschnitt bei {start:.1}s versetzt (PSNR {psnr:.1}), übersprungen");
+            return Ok(None);
+        }
+        let args = vec![s("diff"), s(&src_clip), s(&enc_clip), s("-o"), s(&table), s("-y")];
+        run(tool, &args).await?;
+        Ok(Some(parse_grain_table(&std::fs::read_to_string(&table)?)))
+    }
+    .await;
+    // Ausschnitte sofort löschen: bei 4K sind das schnell einige hundert MB je Stelle.
+    for f in [&src_clip, &enc_clip, &table] {
+        let _ = std::fs::remove_file(f);
+    }
+    result
+}
+
 async fn measure_and_apply(
     ffmpeg: &Path,
     ffprobe: &Path,
@@ -293,28 +476,35 @@ async fn measure_and_apply(
     probe: &ProbeResult,
     work: &Path,
 ) -> Result<GrainOutcome, AppError> {
-    let mut entries = Vec::new();
-    for (i, start) in sample_starts(probe.duration_secs).into_iter().enumerate() {
-        let src_clip = work.join(format!("src_{i}.mkv"));
-        let enc_clip = work.join(format!("enc_{i}.mkv"));
-        extract_clip(ffmpeg, source, start, &src_clip).await?;
-        extract_clip(ffmpeg, encoded, start, &enc_clip).await?;
-        let psnr = clip_psnr(ffmpeg, &src_clip, &enc_clip).await?;
-        if psnr < MIN_ALIGNED_PSNR {
-            tracing::warn!("Filmkorn: Ausschnitt bei {start:.1}s versetzt (PSNR {psnr:.1}), übersprungen");
-            continue;
+    let starts = sample_starts(probe.duration_secs);
+    let mut samples: Vec<WeightedEntry> = Vec::new();
+    let mut usable_clips = 0_usize;
+    for (i, start) in starts.iter().copied().enumerate() {
+        // Ein einzelner kaputter Ausschnitt soll die Messung nicht abbrechen.
+        match measure_clip(ffmpeg, tool, source, encoded, start, i, work).await {
+            Ok(Some(entries)) => {
+                usable_clips += 1;
+                samples.extend(weigh_clip_entries(entries, SAMPLE_SECS));
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("Filmkorn: Ausschnitt bei {start:.1}s nicht messbar ({e})"),
         }
-        let table = work.join(format!("t_{i}.tbl"));
-        let args = vec![s("diff"), s(&src_clip), s(&enc_clip), s("-o"), s(&table), s("-y")];
-        run(tool, &args).await?;
-        entries.extend(parse_grain_table(&std::fs::read_to_string(&table)?));
     }
-    if entries.is_empty() {
-        return Ok(GrainOutcome::Skipped("keine verwertbare Messung".to_string()));
+    let needed = min_usable_samples(starts.len());
+    if usable_clips < needed {
+        return Ok(GrainOutcome::Skipped(format!(
+            "zu wenige verwertbare Messstellen ({usable_clips} von {}, nötig {needed})",
+            starts.len()
+        )));
     }
-    let Some(entry) = pick_median_entry(&entries) else {
-        return Ok(GrainOutcome::Skipped("kein Korn gemessen".to_string()));
+    let Some(entry) = pick_weighted_median(&samples) else {
+        return Ok(GrainOutcome::Skipped("kein durchgehendes Korn gemessen".to_string()));
     };
+    tracing::info!(
+        "Filmkorn: {usable_clips} von {} Messstellen verwertbar, Stärke {:.1}",
+        starts.len(),
+        entry.luma_strength()
+    );
     let luma_strength = entry.luma_strength();
     let Some(table_text) = build_luma_only_table(entry) else {
         return Ok(GrainOutcome::Skipped("Korn-Tabelle unvollständig".to_string()));
@@ -388,12 +578,16 @@ E 333666648 9223372036854775807 0 0 1
         assert_eq!(e[2].luma_strength(), 0.0);
     }
 
+    fn weighted(e: &GrainEntry, weight: f64) -> WeightedEntry {
+        WeightedEntry { entry: e.clone(), weight }
+    }
+
     #[test]
-    fn picks_median_and_builds_luma_only_table() {
+    fn picks_weighted_median_and_builds_luma_only_table() {
         let e = parse_grain_table(TABLE);
-        let mut three = e[..2].to_vec();
-        three.push(e[0].clone());
-        let median = pick_median_entry(&three).expect("Median");
+        // kurze schwache Szenen, lange starke Szene → starke gewinnt
+        let samples = vec![weighted(&e[1], 0.3), weighted(&e[0], 1.7), weighted(&e[1], 0.2)];
+        let median = pick_weighted_median(&samples).expect("Median");
         assert_eq!(median.seed, 10956);
         let table = build_luma_only_table(median).expect("Tabelle");
         assert!(table.starts_with("filmgrn1\nE 0 9223372036854775807 1 10956 1\n"));
@@ -406,18 +600,126 @@ E 333666648 9223372036854775807 0 0 1
     }
 
     #[test]
-    fn no_grain_when_median_is_empty() {
-        let e = parse_grain_table("filmgrn1\nE 0 10 0 0 1\n");
-        assert!(pick_median_entry(&e).is_none());
+    fn grainless_scenes_do_not_lower_strength_but_can_veto() {
+        let e = parse_grain_table(TABLE);
+        let mut empty = e[0].clone();
+        empty.apply = false; // z. B. Schwarzbild: kein Korn messbar
+        // 40 % ohne Korn: Stärke kommt nur aus den körnigen Szenen (35 statt 10)
+        let samples = vec![weighted(&empty, 0.8), weighted(&e[0], 0.7), weighted(&e[1], 0.5)];
+        assert_eq!(pick_weighted_median(&samples).map(|x| x.seed), Some(10956));
+        // überwiegend ohne Korn: lieber gar kein Korn
+        let mostly_clean = vec![weighted(&empty, 1.5), weighted(&e[0], 0.5)];
+        assert!(pick_weighted_median(&mostly_clean).is_none());
     }
 
     #[test]
-    fn sample_points_depend_on_length() {
+    fn entry_weight_follows_covered_time() {
+        let e = parse_grain_table(TABLE);
+        let w = weigh_clip_entries(e, 2.0);
+        // E 0 … 166833324 reicht über den 2-s-Ausschnitt hinaus → 2 s
+        assert!((w[0].weight - 2.0).abs() < 1e-9);
+        // beginnt nach dem Ausschnitt → Mindestgewicht
+        assert!((w[1].weight - 0.04).abs() < 1e-9);
+        let clip = parse_grain_table("filmgrn1\nE 0 5000000 1 1 1\nE 5000000 9223372036854775807 1 2 1\n");
+        let w = weigh_clip_entries(clip, 2.0);
+        assert!((w[0].weight - 0.5).abs() < 1e-9);
+        assert!((w[1].weight - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn needs_half_of_the_samples() {
+        assert_eq!(min_usable_samples(8), 4);
+        assert_eq!(min_usable_samples(4), 2);
+        assert_eq!(min_usable_samples(2), 1);
+        assert_eq!(min_usable_samples(0), 1);
+    }
+
+    #[test]
+    fn no_grain_when_median_is_empty() {
+        let e = parse_grain_table("filmgrn1\nE 0 10 0 0 1\n");
+        assert!(pick_weighted_median(&weigh_clip_entries(e, 2.0)).is_none());
+    }
+
+    #[test]
+    fn sample_points_spread_over_the_video() {
         assert!(sample_starts(4.0).is_empty());
-        assert_eq!(sample_starts(20.0), vec![9.25]);
-        let long = sample_starts(1000.0);
-        assert_eq!(long.len(), 2);
-        assert!((long[0] - 349.25).abs() < 1e-9);
+        assert_eq!(sample_starts(20.0).len(), 2);
+        assert_eq!(sample_starts(120.0).len(), 4);
+        assert_eq!(sample_starts(1200.0).len(), 6);
+        let long = sample_starts(6000.0);
+        assert_eq!(long.len(), 8);
+        // erste Stelle nach dem Vorspann, letzte vor dem Abspann, aufsteigend
+        assert!(long[0] > 6000.0 * 0.10);
+        assert!(long[7] + SAMPLE_SECS < 6000.0 * 0.90);
+        assert!(long.windows(2).all(|w| w[1] - w[0] > SAMPLE_SECS));
+        // kurze Videos: Ausschnitte überlappen nicht
+        let short = sample_starts(6.0);
+        assert!(short[1] - short[0] >= SAMPLE_SECS);
+    }
+
+    fn probe(w: i32, h: i32, codec: &str, bitrate: Option<i64>, fps: f64) -> ProbeResult {
+        ProbeResult {
+            path: String::new(),
+            file_size_bytes: 0,
+            duration_secs: 3600.0,
+            bitrate,
+            width: w,
+            height: h,
+            video_stream_index: 0,
+            has_attached_pic: false,
+            video_codec: codec.to_string(),
+            pix_fmt: Some("yuv420p".to_string()),
+            fps: Some(fps),
+            audio_streams: Vec::new(),
+            subtitle_count: 0,
+            subtitle_streams: Vec::new(),
+            has_bitmap_subtitles: false,
+            is_hdr: false,
+            color_primaries: None,
+            color_transfer: None,
+            color_space: None,
+            format_name: None,
+        }
+    }
+
+    #[test]
+    fn low_quality_sources_get_no_grain() {
+        // Winziges Video
+        assert!(low_quality_source(&probe(320, 240, "h264", Some(2_000_000), 25.0)).is_some());
+        // Typischer Xvid-Rip 640×480 mit 1 Mbit/s → blockig
+        assert!(low_quality_source(&probe(640, 480, "mpeg4", Some(1_000_000), 25.0)).is_some());
+        // DVD (MPEG-2, 720×576, 6 Mbit/s) ist sauber genug
+        assert!(low_quality_source(&probe(720, 576, "mpeg2video", Some(6_000_000), 25.0)).is_none());
+        // SD ohne Bitrate: lieber kein Korn
+        let mut unknown = probe(720, 576, "h264", None, 25.0);
+        unknown.file_size_bytes = 0;
+        assert!(low_quality_source(&unknown).is_some());
+        // Dateigröße ersetzt fehlende Bitrate: 2,7 GB / 1 h ≈ 6 Mbit/s
+        unknown.file_size_bytes = 2_700_000_000;
+        assert!(low_quality_source(&unknown).is_none());
+        // 1080p-Web-Download mit 8 Mbit/s H.264: in Ordnung
+        assert!(low_quality_source(&probe(1920, 1080, "h264", Some(8_000_000), 23.976)).is_none());
+        // 1080p mit 1,5 Mbit/s H.264: zu stark komprimiert
+        assert!(low_quality_source(&probe(1920, 1080, "h264", Some(1_500_000), 23.976)).is_some());
+        // dieselbe Rate in HEVC ist ~1,5× wertvoller, aber immer noch knapp darunter
+        assert!(low_quality_source(&probe(1920, 1080, "hevc", Some(1_500_000), 23.976)).is_some());
+        assert!(low_quality_source(&probe(1920, 1080, "hevc", Some(3_000_000), 23.976)).is_none());
+    }
+
+    #[test]
+    fn audio_bitrate_is_subtracted() {
+        let mut p = probe(1920, 1080, "h264", Some(3_000_000), 25.0);
+        let plain = h264_equivalent_bpp(&p).unwrap();
+        p.audio_streams.push(crate::media::ffprobe::AudioStreamInfo {
+            index: 1,
+            codec: "ac3".to_string(),
+            channels: Some(6),
+            bitrate: Some(640_000),
+            language: None,
+        });
+        let without_audio = h264_equivalent_bpp(&p).unwrap();
+        assert!(without_audio < plain);
+        assert!((without_audio - 2_360_000.0 / (1920.0 * 1080.0 * 25.0)).abs() < 1e-9);
     }
 
     /// Live-Test mit echten Dateien: `BITCRIMP_GRAIN_SRC` (Original) und `BITCRIMP_GRAIN_ENC`
