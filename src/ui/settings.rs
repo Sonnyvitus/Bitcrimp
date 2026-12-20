@@ -143,6 +143,7 @@ pub enum SettingsMsg {
     Save,
     ToggleDryRun(bool),
     ToggleReplaceOriginals(bool),
+    ToggleDeleteCorrupt(bool),
     DryRunOutputDirChanged(String),
     BrowseFolder(FolderPickerTarget),
     VideoCodecChanged(VideoCodec),
@@ -370,6 +371,28 @@ pub fn view<'a>(
                         lang,
                         "Löscht das Original erst ganz am Ende, nachdem Laufzeit (max. 3 % / 5 s Toleranz), Platzersparnis und ein exakter Byte-Vergleich bestanden wurden.",
                         "Only deletes the original at the very end after duration, space savings, and exact byte comparison succeed."
+                    ),
+                    tokens
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
+                checkbox(draft.delete_corrupt_files)
+                    .label(pick(
+                        lang,
+                        "Defekte, unlesbare Videos endgültig löschen (kein Papierkorb!)",
+                        "Permanently delete corrupt, unreadable videos (no recycle bin!)",
+                    ))
+                    .on_toggle(SettingsMsg::ToggleDeleteCorrupt)
+                    .size(15)
+                    .text_size(12)
+                    .style(checkbox_style(tokens)),
+                help_tip(
+                    pick(
+                        lang,
+                        "Nur für Dateien, die sich nicht abspielen lassen, z. B. „moov atom not found“, kaputter MKV-Kopf oder eine Datei nur aus Nullbytes (abgebrochener Download). Vor dem Löschen prüft Bitcrimp die Datei neu mit ffprobe und ffmpeg; beide müssen scheitern. Nie gelöscht wird bei Laufwerks- oder Zugriffsfehlern, bei Dateien jünger als 24 Stunden und im Testmodus. Jede Löschung steht mit Pfad und Grund im Verlauf. Achtung: Auf NAS-Freigaben gibt es keinen Papierkorb, die Datei ist danach wirklich weg.",
+                        "Only for files that cannot be played, e.g. \"moov atom not found\", a broken MKV header or a file of nothing but zero bytes (aborted download). Before deleting, Bitcrimp checks the file again with ffprobe and ffmpeg; both must fail. Never deletes on drive or access errors, files younger than 24 hours, or in Dry-Run mode. Every deletion is logged in the history with path and reason. Warning: network shares have no recycle bin, the file is really gone.",
                     ),
                     tokens
                 ),

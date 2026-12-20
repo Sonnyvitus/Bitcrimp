@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::db::Database;
 use crate::error::AppError;
-use crate::media::{self, ffprobe, scanner, tools};
+use crate::media::{self, corrupt, ffprobe, scanner, tools};
 use crate::media::nas_lock::NasIoLock;
 use crate::media::staging::{CleanupReport, StagingManager};
 use crate::models::{
@@ -659,7 +659,9 @@ impl SchedulerEngine {
                             self.emit_current_snapshot();
                             continue;
                         }
-                        self.record_job_failure(&job, &settings, &err.to_string());
+                        if !self.handle_corrupt_source(&job, &settings, &err).await {
+                            self.record_job_failure(&job, &settings, &err.to_string());
+                        }
                         if let Ok(mut rt) = self.runtime.lock() {
                             rt.session_completed_count += 1;
                         }
@@ -772,6 +774,89 @@ impl SchedulerEngine {
         let _ = self.db.complete_and_remove_queue_job(&job.id);
     }
 
+    /// Option „Defekte Videos löschen“: Ist `err` ein Defekt der Datei, wird die Quelle frisch
+    /// und doppelt geprüft (`media::corrupt`) und nur dann endgültig gelöscht.
+    /// Gibt `true` zurück, wenn der Job damit samt Verlaufseintrag erledigt ist; sonst
+    /// zeichnet der Aufrufer den normalen Fehler auf.
+    async fn handle_corrupt_source(&self, job: &QueueJob, settings: &AppSettings, err: &AppError) -> bool {
+        if !settings.delete_corrupt_files || !matches!(err, AppError::CorruptMedia(_)) {
+            return false;
+        }
+        let lang = settings.language;
+        if settings.dry_run {
+            let note = match lang {
+                AppLanguage::De => "Testmodus: nicht gelöscht",
+                AppLanguage::En => "dry-run: not deleted",
+            };
+            self.record_job_failure(job, settings, &format!("{err} – {note}"));
+            return true;
+        }
+        let (Some(ffprobe_bin), Some(ffmpeg_bin)) = (
+            tools::resolve_binary(&settings.ffprobe_path, "ffprobe"),
+            tools::resolve_binary(&settings.ffmpeg_path, "ffmpeg"),
+        ) else {
+            return false;
+        };
+        let path = Path::new(&job.source_path);
+        let verdict = {
+            let _guard = self.nas_lock.acquire().await;
+            corrupt::confirm_unplayable(&ffprobe_bin, &ffmpeg_bin, path).await
+        };
+        let reason = match verdict {
+            Ok(reason) => reason,
+            Err(why) => {
+                let label = match lang {
+                    AppLanguage::De => "nicht gelöscht",
+                    AppLanguage::En => "not deleted",
+                };
+                self.record_job_failure(job, settings, &format!("{err} – {label}: {why}"));
+                return true;
+            }
+        };
+        let removed = {
+            let _guard = self.nas_lock.acquire().await;
+            std::fs::remove_file(path)
+        };
+        if let Err(e) = removed {
+            let label = match lang {
+                AppLanguage::De => "Löschen fehlgeschlagen",
+                AppLanguage::En => "deletion failed",
+            };
+            self.record_job_failure(job, settings, &format!("{err} – {label}: {e}"));
+            return true;
+        }
+        tracing::warn!(
+            "Defekte Videodatei gelöscht: '{}' ({} Bytes) – {}",
+            job.source_path,
+            job.source_size_bytes,
+            reason
+        );
+        let msg = match lang {
+            AppLanguage::De => format!("Defekte Videodatei gelöscht: {} – {reason}", job.source_path),
+            AppLanguage::En => format!("Corrupt video file deleted: {} – {reason}", job.source_path),
+        };
+        let _ = self.db.record_job_history(&JobHistoryEntry {
+            id: Uuid::new_v4().to_string(),
+            source_path: job.source_path.clone(),
+            output_path: None,
+            file_name: job.file_name.clone(),
+            old_size_bytes: job.source_size_bytes,
+            new_size_bytes: None,
+            savings_bytes: 0,
+            savings_pct: None,
+            determined_cq: None,
+            quality_metric: Some(settings.quality_metric.as_str().to_string()),
+            quality_score: None,
+            encoder_profile: Some(settings.encoder_profile.as_str().to_string()),
+            duration_secs: 0.0,
+            status: HistoryStatus::Skipped,
+            error_log: Some(msg),
+            finished_at: Utc::now().to_rfc3339(),
+        });
+        let _ = self.db.complete_and_remove_queue_job(&job.id);
+        true
+    }
+
     async fn execute_worker(
         self: Arc<Self>,
         job: QueueJob,
@@ -863,8 +948,9 @@ impl SchedulerEngine {
                     );
                     let _ = self.db.complete_and_remove_queue_job(&job.id);
                 } else {
-                    let msg = err.to_string();
-                    self.record_job_failure(&job, &settings, &msg);
+                    if !self.handle_corrupt_source(&job, &settings, &err).await {
+                        self.record_job_failure(&job, &settings, &err.to_string());
+                    }
                     if let Ok(mut rt) = self.runtime.lock() {
                         rt.session_completed_count += 1;
                     }

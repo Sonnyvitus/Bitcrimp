@@ -323,6 +323,11 @@ pub fn format_history_short_reason(
     let normalized = raw.to_lowercase();
 
     if status == HistoryStatus::Skipped {
+        if normalized.starts_with("defekte videodatei gelöscht:")
+            || normalized.starts_with("corrupt video file deleted:")
+        {
+            return Some(pick(lang, "Defekt – gelöscht", "Corrupt – deleted").to_string());
+        }
         // Codec-Name extrahieren
         for marker in ["codec ist bereits '", "codec is already '"] {
             if let Some(pos) = normalized.find(marker) {
@@ -410,7 +415,12 @@ pub fn format_history_short_reason(
                 pick(lang, "Datei/Laufwerk nicht gefunden", "File/drive not found").to_string(),
             );
         }
-        if normalized.contains("invalid data found") || normalized.contains("moov atom not found") {
+        if normalized.contains("defekte videodatei:")
+            || normalized.contains("invalid data found")
+            || normalized.contains("moov atom not found")
+            || normalized.contains("ebml header parsing failed")
+            || normalized.contains("file ended prematurely")
+        {
             return Some(pick(lang, "Defekte Videodatei", "Corrupt video file").to_string());
         }
         if normalized.contains("exit code: 1073807364") {
@@ -520,6 +530,28 @@ mod tests {
             )
             .as_deref(),
             Some("Datei/Laufwerk nicht gefunden")
+        );
+        for log in [
+            r"Defekte Videodatei: ffprobe fehlgeschlagen für 'x.mp4': moov atom not found",
+            r"Interner Fehler: ffprobe fehlgeschlagen für 'x.mkv': EBML header parsing failed",
+            r"Interner Fehler: ffprobe fehlgeschlagen für 'x.mkv': File ended prematurely at pos. 575",
+        ] {
+            assert_eq!(
+                format_history_short_reason(HistoryStatus::Failed, Some(log), None, AppLanguage::En)
+                    .as_deref(),
+                Some("Corrupt video file"),
+                "{log}"
+            );
+        }
+        assert_eq!(
+            format_history_short_reason(
+                HistoryStatus::Skipped,
+                Some(r"Defekte Videodatei gelöscht: \\NAS\x.mp4 – moov atom not found"),
+                None,
+                AppLanguage::De
+            )
+            .as_deref(),
+            Some("Defekt – gelöscht")
         );
     }
 }

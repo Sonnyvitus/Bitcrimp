@@ -43,6 +43,41 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.6.2",
+        date: "2026-12-20",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Kaputte Videodateien werden jetzt als solche gemeldet und lassen sich auf Wunsch automatisch löschen.",
+            "Broken video files are now reported as such and can optionally be deleted automatically.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Added,
+            items: &[
+                LocalizedText::new(
+                    "Neu (standardmäßig aus): „Defekte, unlesbare Videos endgültig löschen“ unter Betriebsmodus & Datensicherheit. Gelöscht wird nur, wenn ffprobe und ffmpeg bei einer frischen Prüfung beide scheitern, nie bei Laufwerksfehlern, bei Dateien jünger als 24 Stunden oder im Testmodus.",
+                    "New (off by default): “Permanently delete corrupt, unreadable videos” under Operation Mode & Data Safety. Only deletes when ffprobe and ffmpeg both fail a fresh check, never on drive errors, files younger than 24 hours, or in Dry-Run mode.",
+                ),
+                LocalizedText::new(
+                    "Jede Löschung steht mit Pfad und Grund im Verlauf („Defekt – gelöscht“). Auf NAS-Freigaben gibt es keinen Papierkorb.",
+                    "Every deletion is logged in the history with path and reason (“Corrupt – deleted”). Network shares have no recycle bin.",
+                ),
+            ],
+        },
+        ChangelogSection {
+            section_type: ChangelogSectionType::Fixed,
+            items: &[
+                LocalizedText::new(
+                    "Unlesbare Dateien (z. B. „moov atom not found“, kaputter MKV-Kopf, abgeschnittene Datei) heißen jetzt „Defekte Videodatei“ statt „Interner Fehler“. Laufwerks- und Zugriffsfehler bleiben davon getrennt.",
+                    "Unreadable files (e.g. “moov atom not found”, broken MKV header, truncated file) are now shown as “Corrupt video file” instead of “Internal error”. Drive and access errors stay separate.",
+                ),
+                LocalizedText::new(
+                    "Besteht der Dateianfang nur aus Nullbytes, weist die Meldung auf einen abgebrochenen Download oder eine unvollständige Kopie hin.",
+                    "If the file starts with nothing but zero bytes, the message points to an aborted download or an incomplete copy.",
+                ),
+            ],
+        }],
+    },
+    ChangelogRelease {
         version: "1.6.1",
         date: "2026-12-20",
         is_preview: false,

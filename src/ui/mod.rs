@@ -55,6 +55,7 @@ pub enum ConfirmModal {
     ResetStats,
     ClearSkipList(usize),
     EnableReplaceMode,
+    EnableDeleteCorrupt,
 }
 
 #[derive(Debug, Clone)]
@@ -1210,6 +1211,13 @@ impl BitcrimpApp {
                         self.settings_state.draft.replace_originals = false;
                     }
                 }
+                SettingsMsg::ToggleDeleteCorrupt(checked) => {
+                    if checked {
+                        self.confirm_modal = Some(ConfirmModal::EnableDeleteCorrupt);
+                    } else {
+                        self.settings_state.draft.delete_corrupt_files = false;
+                    }
+                }
                 SettingsMsg::DryRunOutputDirChanged(v) => {
                     self.settings_state.draft.dry_run_output_dir = v;
                 }
@@ -1767,6 +1775,9 @@ impl BitcrimpApp {
                         self.settings_state.draft.dry_run = false;
                         self.settings_state.draft.replace_originals = true;
                     }
+                    ConfirmModal::EnableDeleteCorrupt => {
+                        self.settings_state.draft.delete_corrupt_files = true;
+                    }
                 }
             }
 
@@ -2124,6 +2135,22 @@ impl BitcrimpApp {
                         true,
                     )
                 }
+                ConfirmModal::EnableDeleteCorrupt => (
+                    pick(
+                        lang,
+                        "Defekte Videos wirklich löschen lassen?",
+                        "Really let Bitcrimp delete corrupt videos?",
+                    )
+                    .to_string(),
+                    pick(
+                        lang,
+                        "Bitcrimp löscht dann Videos endgültig, die sich nicht abspielen lassen (z. B. abgebrochene Downloads). Vorher prüft es jede Datei neu mit ffprobe und ffmpeg. Nie bei Laufwerks- oder Zugriffsfehlern, bei Dateien jünger als 24 Stunden oder im Testmodus. Auf NAS-Freigaben gibt es keinen Papierkorb: Gelöschte Dateien sind weg. Jede Löschung steht im Verlauf.",
+                        "Bitcrimp will then permanently delete videos that cannot be played (e.g. aborted downloads). It first re-checks each file with ffprobe and ffmpeg. Never on drive or access errors, files younger than 24 hours, or in Dry-Run mode. Network shares have no recycle bin: deleted files are gone. Every deletion is logged in the history.",
+                    )
+                    .to_string(),
+                    pick(lang, "Löschen erlauben", "Allow deletion").to_string(),
+                    true,
+                ),
             };
 
             base = confirm_dialog_overlay(

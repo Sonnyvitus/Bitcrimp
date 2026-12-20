@@ -4,6 +4,26 @@ All notable changes to **Bitcrimp** at a glance.
 
 ## [Unreleased]
 
+## [1.6.2] – 2026-12-20
+
+> Broken video files are now reported as what they are, and Bitcrimp can optionally clean them up.
+
+### ✨ Added
+- **Optional: delete corrupt videos** (Settings → Operation Mode & Data Safety, **off by default**, asks for confirmation). Files that cannot be played are deleted permanently, but only after a fresh double check:
+
+  | Check | Protects against |
+  |---|---|
+  | ffprobe **and** ffmpeg must both fail with a clear corruption sign | false alarms |
+  | Drive reachable, no access error | a flaky NAS being mistaken for a broken file |
+  | File older than 24 hours, unchanged during the check | downloads or copies still in progress |
+  | Not in Dry-Run mode | Dry-Run stays a promise: nothing is deleted |
+
+  Every deletion is logged in the history as **"Corrupt – deleted"** with path and reason. Network shares have no recycle bin, so deleted files are really gone.
+
+### 🐛 Fixed
+- **"Internal error" for broken files:** Files that ffprobe cannot read because the file itself is damaged (missing MP4 index "moov atom not found", broken Matroska header, file cut off) are now reported as **"Corrupt video file"**. Drive and access problems ("No such file", "Permission denied", "Input/output error") still count as errors of their own, so a flaky NAS is never mistaken for a broken file.
+- **Hint for empty files:** If the start of such a file contains only zero bytes, the message adds that it is most likely an aborted download or an incomplete copy. Re-downloading or copying the file again is the only fix.
+
 ## [1.6.1] – 2026-12-20
 
 > Fewer failures with old and damaged videos: Bitcrimp now copes with broken timestamps, broken audio and wrong duration values, regardless of codec or container.

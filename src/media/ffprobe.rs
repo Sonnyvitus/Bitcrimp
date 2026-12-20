@@ -423,6 +423,40 @@ fn format_ffprobe_failure_message(path: &Path, stderr: &str, exit_code: Option<i
     }
 }
 
+/// Erkennt an der `ffprobe`-Fehlerausgabe, dass die Datei selbst kaputt ist
+/// (fehlender MP4-Index, kaputter Matroska-Kopf, abgeschnittene Datei …).
+/// Zugriffsfehler wie „No such file“, „Permission denied“ oder „Input/output error“
+/// zählen bewusst nicht dazu: Die Datei kann dort heil sein, nur das Laufwerk hakt.
+pub(crate) fn is_corrupt_media_stderr(stderr: &str) -> bool {
+    const SIGNATURES: &[&str] = &[
+        "moov atom not found",
+        "invalid data found when processing input",
+        "ebml header parsing failed",
+        "file ended prematurely",
+        "error reading header",
+        "end of file",
+    ];
+    let lower = stderr.to_ascii_lowercase();
+    let access_problem = lower.contains("no such file")
+        || lower.contains("permission denied")
+        || lower.contains("input/output error");
+    !access_problem && SIGNATURES.iter().any(|sig| lower.contains(sig))
+}
+
+/// Prüft die ersten 64 KiB: Bestehen sie nur aus Nullbytes, wurde die Datei nie fertig
+/// geschrieben (vorab reservierter Platz eines abgebrochenen Downloads oder einer Kopie).
+pub(crate) fn starts_with_only_zero_bytes(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(64 * 1024);
+    if file.take(64 * 1024).read_to_end(&mut buf).is_err() || buf.is_empty() {
+        return false;
+    }
+    buf.iter().all(|&b| b == 0)
+}
+
 /// Führt einen schnellen `ffprobe`-Scan auf `path` aus.
 pub async fn probe_file(ffprobe_bin: &Path, path: &Path) -> Result<ProbeResult, AppError> {
     let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
@@ -445,11 +479,17 @@ pub async fn probe_file(ffprobe_bin: &Path, path: &Path) -> Result<ProbeResult, 
             return Err(AppError::Cancelled);
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::Internal(format_ffprobe_failure_message(
-            path,
-            &stderr,
-            output.status.code(),
-        )));
+        let message = format_ffprobe_failure_message(path, &stderr, output.status.code());
+        if is_corrupt_media_stderr(&stderr) {
+            let hint = if starts_with_only_zero_bytes(path) {
+                " – Hinweis: Der Dateianfang besteht nur aus Nullbytes, vermutlich ein \
+                 abgebrochener Download oder eine unvollständige Kopie."
+            } else {
+                ""
+            };
+            return Err(AppError::CorruptMedia(format!("{message}{hint}")));
+        }
+        return Err(AppError::Internal(message));
     }
 
     let json_str = String::from_utf8_lossy(&output.stdout);
@@ -585,6 +625,41 @@ mod tests {
         let err = parse_ffprobe_json(json, Path::new("audio_only.m4a"), 512)
             .expect_err("Ohne Videospur muss Fehler kommen");
         assert!(err.to_string().contains("Videospur"));
+    }
+
+    #[test]
+    fn detects_corrupt_media_but_not_access_problems() {
+        let moov = "[mov,mp4,m4a,3gp,3g2,mj2 @ 0000016f3a4cdf00] moov atom not found\n\
+                    x.mp4: Invalid data found when processing input";
+        assert!(is_corrupt_media_stderr(moov));
+        assert!(is_corrupt_media_stderr("[matroska,webm @ 0] EBML header parsing failed"));
+        assert!(is_corrupt_media_stderr("File ended prematurely at pos. 575"));
+        assert!(is_corrupt_media_stderr("x.avi: End of file"));
+
+        assert!(!is_corrupt_media_stderr("x.mkv: No such file or directory"));
+        assert!(!is_corrupt_media_stderr("x.mkv: Permission denied"));
+        assert!(!is_corrupt_media_stderr("x.mkv: Input/output error"));
+        assert!(!is_corrupt_media_stderr(""));
+    }
+
+    #[test]
+    fn detects_zero_filled_file_start() {
+        let dir = std::env::temp_dir().join(format!("bitcrimp-zero-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zeros = dir.join("zeros.mp4");
+        let real = dir.join("real.mp4");
+        let empty = dir.join("empty.mp4");
+        std::fs::write(&zeros, vec![0u8; 200 * 1024]).unwrap();
+        let mut data = vec![0u8; 100 * 1024];
+        data[4..8].copy_from_slice(b"ftyp");
+        std::fs::write(&real, data).unwrap();
+        std::fs::write(&empty, []).unwrap();
+
+        assert!(starts_with_only_zero_bytes(&zeros));
+        assert!(!starts_with_only_zero_bytes(&real));
+        assert!(!starts_with_only_zero_bytes(&empty));
+        assert!(!starts_with_only_zero_bytes(&dir.join("missing.mp4")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

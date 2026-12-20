@@ -291,6 +291,10 @@ pub struct AppSettings {
     pub watch_auto_start: bool,
     /// Mindestalter einer Datei in Sekunden (Schutz vor halb kopierten/laufenden Downloads).
     pub watch_stability_secs: u64,
+    /// Eindeutig defekte, unlesbare Quellvideos endgültig löschen (Standard: aus).
+    /// Greift nur außerhalb des Testmodus und nur nach eigener Doppelprüfung
+    /// (siehe `media::corrupt`). Auf NAS-Freigaben gibt es keinen Papierkorb.
+    pub delete_corrupt_files: bool,
     /// Nur zur Laufzeit (nie gespeichert): Zweiter Versuch nach einem Ton-Dekodierfehler.
     /// Die Tonspuren werden dann fehlertolerant dekodiert und verlustfrei als FLAC zwischengespeichert.
     #[serde(skip)]
@@ -337,6 +341,7 @@ impl Default for AppSettings {
             watch_scan_on_startup: true,
             watch_auto_start: false,
             watch_stability_secs: 30,
+            delete_corrupt_files: false,
             repair_audio: false,
         }
     }

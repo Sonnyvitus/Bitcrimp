@@ -3,6 +3,7 @@
 pub mod ab_av1;
 pub mod audio_plan;
 pub mod color_tags;
+pub mod corrupt;
 pub mod film_grain;
 pub mod encoders;
 pub mod ffprobe;

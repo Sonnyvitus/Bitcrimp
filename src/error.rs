@@ -29,6 +29,11 @@ pub enum AppError {
         output_size_bytes: u64,
     },
 
+    /// Die Videodatei selbst ist kaputt oder unlesbar (z. B. abgebrochener Download).
+    /// Kein Programmfehler, darum getrennt von `Internal`.
+    #[error("Defekte Videodatei: {0}")]
+    CorruptMedia(String),
+
     #[error("Interner Fehler: {0}")]
     Internal(String),
 }
@@ -43,6 +48,7 @@ impl AppError {
             Self::NotFound(_) => "not_found",
             Self::Cancelled => "cancelled",
             Self::InsufficientSavings { .. } => "insufficient_savings",
+            Self::CorruptMedia(_) => "corrupt_media",
             Self::Internal(_) => "internal_error",
         }
     }
