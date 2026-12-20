@@ -60,11 +60,11 @@ jobs:
           repository: ${{ github.repository }}
           tag_name: tools-grav1synth
           target_commitish: ${{ github.sha }}
-          name: "Werkzeug: grav1synth (Filmkorn)"
+          name: "Tool: grav1synth (film grain)"
           prerelease: true
           make_latest: false
           body: |
-            Windows-Build von [grav1synth](https://github.com/rust-av/grav1synth) (MIT), Commit `${{ env.GRAV1SYNTH_COMMIT }}`.
-            Wird von Bitcrimp für „Filmkorn wiederherstellen“ geladen. Braucht die ffmpeg-9.x-DLLs
-            avcodec-63, avformat-63, avutil-61 und swresample-7 im selben Ordner (lädt Bitcrimp selbst).
+            Windows build of [grav1synth](https://github.com/rust-av/grav1synth) (MIT), commit `${{ env.GRAV1SYNTH_COMMIT }}`.
+            Downloaded by Bitcrimp for “Restore film grain”. Needs the ffmpeg 9.x DLLs
+            avcodec-63, avformat-63, avutil-61 and swresample-7 in the same folder (Bitcrimp fetches them itself).
           files: grav1synth.exe
