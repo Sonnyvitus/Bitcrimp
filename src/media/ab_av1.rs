@@ -1331,6 +1331,7 @@ mod tests {
             color_transfer: is_hdr.then(|| "smpte2084".to_string()),
             color_space: is_hdr.then(|| "bt2020nc".to_string()),
             format_name: None,
+            trim_to_secs: None,
         }
     }
 

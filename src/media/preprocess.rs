@@ -178,18 +178,36 @@ pub fn needs_input_remux(path: &Path, probe: &ProbeResult, settings: &AppSetting
 
 /// Erkennt Fehler, bei denen `ffmpeg` (mit `-xerror`) an kaputten Audio-Paketen abbricht,
 /// z. B. `[mp3float] Header missing` oder `[aist#0:1/ac3] Invalid data found` in alten AVI-Dateien.
+///
+/// Bewusst allgemein: Jede Fehlerzeile eines Ton-Decoders zählt, egal welcher Codec (aac, mp3,
+/// ac3 …) und welcher Fehlercode („Invalid data“, „Operation not permitted“ …). Dazu kommt der
+/// Abbruch des Ton-Filters, wenn kaputte Pakete mitten im Film ein anderes Tonformat vortäuschen.
 pub fn is_audio_decode_failure(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    let audio_decoder_error = lower.contains("[aist#")
-        && (lower.contains("invalid data found")
-            || lower.contains("error submitting packet to decoder"));
-    audio_decoder_error || (lower.contains("[mp3float") && lower.contains("header missing"))
+    lower.lines().any(|line| {
+        let audio_decoder_error = line.contains("[aist#")
+            && (line.contains("[dec:")
+                || line.contains("invalid data found")
+                || line.contains("error submitting packet to decoder"))
+            && line.contains("error");
+        let audio_filter_error =
+            line.contains("[af#") && line.contains("error reinitializing filters");
+        let mp3_header = line.contains("[mp3float") && line.contains("header missing");
+        audio_decoder_error || audio_filter_error || mp3_header
+    })
 }
 
 /// Eingabe-Optionen für den Reparatur-Modus: kaputte Audio-Pakete überspringen statt abbrechen.
+/// `-drop_changed:a` verwirft Ton-Bilder, die nach einem kaputten Paket plötzlich ein anderes
+/// Format melden (Kanäle, Abtastrate). Sonst bricht ffmpeg beim Neuaufbau des Ton-Filters ab.
 pub fn push_repair_input_args(args: &mut Vec<String>, repair_audio: bool) {
     if repair_audio {
-        args.extend(["-err_detect".to_string(), "ignore_err".to_string()]);
+        args.extend([
+            "-err_detect".to_string(),
+            "ignore_err".to_string(),
+            "-drop_changed:a".to_string(),
+            "1".to_string(),
+        ]);
     }
 }
 
@@ -425,6 +443,12 @@ pub async fn remux_input_if_needed(
     }
 
     let _ = std::fs::remove_file(&clean_path);
+    if settings.repair_audio && !probe.audio_streams.is_empty() {
+        // Ohne die Reparatur liefe das Encode mit demselben kaputten Ton erneut in den Fehler.
+        return Err(AppError::Internal(format!(
+            "Ton-Reparatur fehlgeschlagen ({last_err})"
+        )));
+    }
     if probe.has_attached_pic {
         return Err(AppError::Internal(format!(
             "Container-Bereinigung für eingebettetes Vorschaubild fehlgeschlagen ({last_err})"
@@ -525,6 +549,7 @@ mod tests {
             color_transfer: None,
             color_space: None,
             format_name: None,
+            trim_to_secs: None,
         }
     }
 
@@ -762,5 +787,27 @@ mod tests {
         assert!(is_audio_decode_failure(ac3));
         assert!(!is_audio_decode_failure(video));
         assert!(!is_audio_decode_failure("ffprobe fehlgeschlagen: No such file or directory"));
+
+        // Anderer Fehlercode, gleiche Fehlerart: wurde früher nicht erkannt, darum keine Reparatur.
+        let eperm = "RAM-Pipe-Encode fehlgeschlagen (exit code: 0xffffffff): 0:01:08.56\n\
+                     [aist#0:1/aac @ 000001] [dec:aac @ 000002] Decoding error: Operation not permitted";
+        assert!(is_audio_decode_failure(eperm));
+        // Kaputter Ton täuscht ein neues Tonformat vor, der Ton-Filter bricht ab.
+        let reinit = "[af#0:1 @ 0000028973b56c40] Error reinitializing filters!";
+        assert!(is_audio_decode_failure(reinit));
+        // Zeitstempel-Fehler im Video ist kein Ton-Fehler.
+        let dts = "[vost#0:0/av1_nvenc @ 01] Non-monotonic DTS; previous: 1, current: 0; Error submitting a packet to the muxer: Invalid argument";
+        assert!(!is_audio_decode_failure(dts));
+    }
+
+    #[test]
+    fn repair_mode_drops_audio_frames_with_changed_format() {
+        let mut args = Vec::new();
+        push_repair_input_args(&mut args, true);
+        assert!(args.windows(2).any(|w| w == ["-err_detect", "ignore_err"]));
+        assert!(args.windows(2).any(|w| w == ["-drop_changed:a", "1"]));
+        let mut none = Vec::new();
+        push_repair_input_args(&mut none, false);
+        assert!(none.is_empty());
     }
 }

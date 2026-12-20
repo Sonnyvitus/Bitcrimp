@@ -4,6 +4,25 @@ Alle relevanten Änderungen an **Bitcrimp** im Überblick.
 
 ## [Unreleased]
 
+## [1.6.1] – 2026-12-20
+
+> Weniger Fehler bei alten und beschädigten Videos: Bitcrimp kommt jetzt mit kaputten Zeitstempeln, kaputtem Ton und falschen Laufzeitangaben zurecht, egal bei welchem Codec oder Container.
+
+### 🐛 Behoben
+- **Abbruch „Non-monotonic DTS“:** Hatte eine Datei einzelne Bilder mit doppeltem oder rückwärts laufendem Zeitstempel, brach das Encoding kurz vor dem Ende ab. Diese Bilder (meist 1–3) werden jetzt verworfen, alle anderen bleiben erhalten. Betraf alte AVI, MPG und MP4.
+- **Ton-Reparatur griff nicht:** Manche Ton-Fehler wurden nicht erkannt, weil ffmpeg sie mit einem anderen Fehlercode meldete. Jetzt zählt jede Fehlermeldung eines Ton-Decoders, egal welcher Codec.
+- **Ton-Reparatur scheiterte selbst:** Kaputter Ton, der mitten im Film ein anderes Tonformat vortäuscht, ließ auch die Reparatur abbrechen. Solche Stellen werden jetzt übersprungen. Scheitert die Reparatur trotzdem, nennt Bitcrimp den echten Grund, statt den kaputten Ton ein zweites Mal zu versuchen.
+- **Falsche Laufzeit-Abweichung:** Meldete eine Datei eine unsinnige Laufzeit (z. B. 122 Stunden bei 21 Minuten Bild), scheiterte die Prüfung. Jetzt zählt in solchen Fällen die Länge des Bildes.
+- **Überlanger Ton:** Lief eine kaputte Tonspur Stunden über das Bild hinaus, wird sie jetzt auf die Bildlänge gekürzt. Das Bild bleibt vollständig.
+
+| Vorher Fehler | Ursache | Jetzt |
+|---|---|---|
+| 13 | kaputte Zeitstempel | läuft durch |
+| 2 | Ton-Fehler nicht erkannt / Reparatur abgebrochen | wird repariert |
+| 2 | falsche oder überlange Laufzeit | läuft durch |
+
+Tipp: Mit **Verlauf & Statistik** → **Fehler neu starten** lassen sich die bisher gescheiterten Videos erneut versuchen.
+
 ## [1.6.0] – 2026-12-20
 
 > Verlauf & Statistik neu: anklickbare Zähler, der ganze Verlauf zum Durchblättern und zwei getrennte Platz-Zähler. Die Filmkorn-Messung ist genauer und lässt schlechte SD-Quellen aus.

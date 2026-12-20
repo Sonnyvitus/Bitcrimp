@@ -402,13 +402,9 @@ pub fn build_ffmpeg_pipe_encode_args(
         "yuv420p"
     };
 
+    // Jedes Bild mit seinem Zeitstempel durchreichen, kaputte Zeitstempel verwerfen (siehe dort).
+    args.extend(crate::media::tools::frame_timing_args());
     args.extend([
-        // Jedes dekodierte Bild 1:1 durchreichen. Ohne das nimmt ffmpeg für Matroska eine feste
-        // Bildrate aus `r_frame_rate` an und verwirft bzw. verdoppelt Bilder, wenn die Quelle davon
-        // abweicht (alte WMV/ASF: 29/1 gemeldet, echt 29,97). Das verschiebt die VMAF-Paarung
-        // (Werte um 15) und kostet im fertigen Encode Bilder. ab-av1 macht es genauso.
-        "-fps_mode".to_string(),
-        "passthrough".to_string(),
         "-c:v".to_string(),
         encoder.ffmpeg_name.to_string(),
         "-pix_fmt".to_string(),
@@ -736,6 +732,7 @@ mod tests {
             color_transfer: None,
             color_space: None,
             format_name: None,
+            trim_to_secs: None,
         }
     }
 
@@ -809,7 +806,8 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-f", "matroska"]));
         assert!(args.windows(2).any(|w| w == ["-i", "pipe:0"]));
         assert!(args.windows(2).any(|w| w == ["-cq", "26"]));
-        assert!(args.windows(2).any(|w| w == ["-fps_mode", "passthrough"]));
+        assert!(args.windows(2).any(|w| w == ["-fps_mode", "vfr"]));
+        assert!(args.windows(2).any(|w| w == ["-enc_time_base:v", "demux"]));
         assert_eq!(args.last().unwrap(), r"C:\Temp_Encode\out.av1.mkv");
     }
 

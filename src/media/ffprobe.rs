@@ -59,6 +59,11 @@ pub struct ProbeResult {
     pub color_space: Option<String>,
     #[serde(default)]
     pub format_name: Option<String>,
+    /// Gesetzt, wenn Ton- oder Untertitelspuren weit über das Bild hinauslaufen (kaputte
+    /// Zeitstempel oder Kopfdaten): Länge des Bildes in Sekunden, auf die gekürzt werden darf.
+    /// `duration_secs` ist dann schon die Bildlänge.
+    #[serde(default)]
+    pub trim_to_secs: Option<f64>,
 }
 
 impl ProbeResult {
@@ -106,6 +111,7 @@ struct RawFfprobeOutput {
 #[derive(Debug, Deserialize)]
 struct RawStream {
     index: Option<usize>,
+    duration: Option<String>,
     codec_type: Option<String>,
     codec_name: Option<String>,
     width: Option<i32>,
@@ -139,6 +145,55 @@ struct RawFormat {
 fn normalize_color_tag(raw: Option<&str>) -> Option<String> {
     raw.map(|v| v.trim().to_ascii_lowercase())
         .filter(|v| !v.is_empty() && v != "unknown")
+}
+
+/// Liest Matroska-Zeitangaben wie `00:39:50.760000000` (Tag `DURATION` je Spur).
+fn parse_hms(raw: &str) -> Option<f64> {
+    let mut parts = raw.trim().split(':');
+    let h: f64 = parts.next()?.parse().ok()?;
+    let m: f64 = parts.next()?.parse().ok()?;
+    let sec: f64 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(h * 3600.0 + m * 60.0 + sec)
+}
+
+/// Länge der Videospur: eigene Angabe der Spur, sonst der Matroska-Tag `DURATION`.
+fn video_stream_duration(stream: &RawStream) -> Option<f64> {
+    stream
+        .duration
+        .as_deref()
+        .and_then(|d| d.parse::<f64>().ok())
+        .or_else(|| {
+            stream
+                .tags
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("duration"))
+                .and_then(|(_, v)| parse_hms(v))
+        })
+        .filter(|d| d.is_finite() && *d > 0.0)
+}
+
+/// Wählt die verlässliche Laufzeit. Die Container-Laufzeit richtet sich nach der längsten Spur.
+/// Läuft eine Ton- oder Untertitelspur weit über das Bild hinaus (kaputte Zeitstempel oder
+/// Kopfdaten, z. B. AVI mit 122 Stunden Ton bei 21 Minuten Bild), zählt die Bildlänge, und
+/// `trim_to_secs` meldet, dass die übrigen Spuren auf sie gekürzt werden dürfen.
+/// „Weit“ heißt: mehr als die Toleranz der Laufzeitprüfung (3 %, mindestens 5 s).
+pub fn plausible_duration(container_secs: f64, video_secs: Option<f64>) -> (f64, Option<f64>) {
+    let Some(video) = video_secs else {
+        return (container_secs.max(0.0), None);
+    };
+    if !container_secs.is_finite() || container_secs <= 0.0 {
+        return (video, None);
+    }
+    let tolerance = (video * crate::media::safe_replace::MAX_DURATION_DRIFT_PCT)
+        .max(crate::media::safe_replace::MAX_DURATION_DRIFT_SECS);
+    if container_secs - video > tolerance {
+        (video, Some(video))
+    } else {
+        (container_secs, None)
+    }
 }
 
 fn parse_fraction(raw: &str) -> Option<f64> {
@@ -231,17 +286,8 @@ pub fn parse_ffprobe_json(
         .and_then(|d| d.parse::<f64>().ok())
         .unwrap_or(0.0);
 
-    let bitrate = raw
-        .format
-        .as_ref()
-        .and_then(|f| f.bit_rate.as_deref())
-        .and_then(|b| b.parse::<i64>().ok())
-        .or_else(|| {
-            video_stream
-                .bit_rate
-                .as_deref()
-                .and_then(|b| b.parse::<i64>().ok())
-        });
+    let (duration_secs, trim_to_secs) =
+        plausible_duration(format_duration, video_stream_duration(video_stream));
 
     let effective_size = if file_size_bytes > 0 {
         file_size_bytes
@@ -252,6 +298,26 @@ pub fn parse_ffprobe_json(
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0)
     };
+
+    let format_bitrate = raw
+        .format
+        .as_ref()
+        .and_then(|f| f.bit_rate.as_deref())
+        .and_then(|b| b.parse::<i64>().ok());
+    // Die Container-Bitrate ist Größe ÷ Container-Laufzeit. Stimmt die Laufzeit nicht,
+    // stimmt auch sie nicht: dann aus Größe und Bildlänge neu rechnen.
+    let format_bitrate = match trim_to_secs {
+        Some(_) if effective_size > 0 && duration_secs > 0.0 => {
+            Some((effective_size as f64 * 8.0 / duration_secs) as i64)
+        }
+        _ => format_bitrate,
+    };
+    let bitrate = format_bitrate.or_else(|| {
+        video_stream
+            .bit_rate
+            .as_deref()
+            .and_then(|b| b.parse::<i64>().ok())
+    });
 
     let color_transfer = normalize_color_tag(video_stream.color_transfer.as_deref());
     let color_primaries = normalize_color_tag(video_stream.color_primaries.as_deref());
@@ -319,7 +385,7 @@ pub fn parse_ffprobe_json(
     Ok(ProbeResult {
         path: path.to_string_lossy().into_owned(),
         file_size_bytes: effective_size,
-        duration_secs: format_duration,
+        duration_secs,
         bitrate,
         width,
         height,
@@ -337,6 +403,7 @@ pub fn parse_ffprobe_json(
         color_transfer,
         color_space,
         format_name,
+        trim_to_secs,
     })
 }
 
@@ -571,5 +638,57 @@ mod tests {
         assert!(res.is_mp4_mov_container());
         assert!(!res.is_matroska_container());
         assert!(!res.is_pipe_friendly_format());
+    }
+
+    fn probe_with_durations(video: &str, format_duration: &str, size: u64) -> ProbeResult {
+        let json = format!(
+            r#"{{
+            "streams": [
+                {{ "index": 0, "codec_type": "video", "codec_name": "mpeg4",
+                   "width": 640, "height": 480, "avg_frame_rate": "25/1", {video} }},
+                {{ "index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2 }}
+            ],
+            "format": {{ "duration": "{format_duration}", "bit_rate": "8319", "size": "{size}" }}
+        }}"#
+        );
+        parse_ffprobe_json(&json, Path::new("clip.avi"), size).expect("Probe-JSON gültig")
+    }
+
+    #[test]
+    fn bogus_container_duration_falls_back_to_video_length() {
+        // Echter Fall: AVI meldet 122 h (kaputte aac-Kopfdaten), das Bild ist 21,6 min lang.
+        let res = probe_with_durations(r#""duration": "1293.520000""#, "441374.058667", 458_987_584);
+        assert!((res.duration_secs - 1293.52).abs() < 0.01);
+        assert_eq!(res.trim_to_secs, Some(1293.52));
+        // Bitrate aus Größe und Bildlänge statt der unsinnigen 8 kbit/s des Containers
+        let bitrate = res.bitrate.unwrap();
+        assert!((2_800_000..2_900_000).contains(&bitrate), "{bitrate}");
+    }
+
+    #[test]
+    fn matroska_duration_tag_detects_overlong_audio_in_output() {
+        // Echter Fall: Ausgabe 16 917 s lang, weil der mp3-Ton weit über das Bild hinausläuft.
+        let res = probe_with_durations(
+            r#""tags": { "DURATION": "00:26:08.068000000" }"#,
+            "16917.686",
+            300_000_000,
+        );
+        assert!((res.duration_secs - 1568.068).abs() < 0.01);
+        assert!(res.trim_to_secs.is_some());
+    }
+
+    #[test]
+    fn normal_files_keep_container_duration() {
+        // Ton 2 s länger als das Bild: normal, nichts kürzen.
+        let res = probe_with_durations(r#""duration": "100.0""#, "102.0", 1_000_000);
+        assert!((res.duration_secs - 102.0).abs() < 0.001);
+        assert_eq!(res.trim_to_secs, None);
+        assert_eq!(res.bitrate, Some(8319));
+        // Ohne Angabe zur Videospur (häufig bei MKV) zählt der Container.
+        assert_eq!(plausible_duration(5420.0, None), (5420.0, None));
+        // Container ohne Laufzeit: Bildlänge nehmen, aber nichts kürzen.
+        assert_eq!(plausible_duration(0.0, Some(60.0)), (60.0, None));
+        assert_eq!(parse_hms("01:02:03.500000000"), Some(3723.5));
+        assert_eq!(parse_hms("kaputt"), None);
     }
 }

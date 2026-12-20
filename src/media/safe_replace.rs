@@ -96,15 +96,86 @@ pub fn validate_size_guard(
     Ok((savings_bytes, savings_pct))
 }
 
+/// Argumente zum verlustfreien Kürzen aller Spuren auf `cut_secs` (Bild bleibt vollständig,
+/// weil `cut_secs` die Länge der Videospur ist).
+pub fn build_trim_args(input: &Path, output: &Path, cut_secs: f64) -> Vec<String> {
+    let mut args = vec![
+        "-hide_banner".to_string(),
+        "-nostdin".to_string(),
+        "-loglevel".to_string(),
+        "error".to_string(),
+        "-y".to_string(),
+        "-i".to_string(),
+        input.to_string_lossy().into_owned(),
+        "-map".to_string(),
+        "0".to_string(),
+        "-map_chapters".to_string(),
+        "0".to_string(),
+        "-c".to_string(),
+        "copy".to_string(),
+        "-t".to_string(),
+        // Kleiner Zuschlag, damit das letzte Bild sicher drin bleibt.
+        format!("{:.3}", cut_secs + 0.5),
+    ];
+    let is_mp4 = output
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("mp4"));
+    if is_mp4 {
+        args.extend(["-movflags".to_string(), "+faststart".to_string()]);
+    }
+    args.push(output.to_string_lossy().into_owned());
+    args
+}
+
+/// Kürzt Ton- und Untertitelspuren, die weit über das Bild hinauslaufen, auf die Bildlänge.
+/// Solche Spuren entstehen aus kaputten Zeitstempeln der Quelle (z. B. alte AVI mit mp3-Ton)
+/// und würden die Laufzeitprüfung scheitern lassen oder Player eine falsche Länge zeigen.
+async fn trim_overrun_streams(
+    ffmpeg_bin: &Path,
+    path: &Path,
+    cut_secs: f64,
+) -> Result<(), AppError> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".to_string());
+    let tmp = path.with_file_name(format!("trim_{file_name}"));
+    let output = crate::media::tools::silent_command(ffmpeg_bin)
+        .args(build_trim_args(path, &tmp, cut_secs))
+        .output()
+        .await?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(AppError::Internal(format!(
+            "Kürzen der überlangen Ton-/Untertitelspur fehlgeschlagen: {}",
+            stderr.trim()
+        )));
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 /// Prüft die fertige lokale Datei per `ffprobe` (Videostream, Laufzeittoleranz, Größenschutz).
 pub async fn verify_encoded_file(
+    ffmpeg_bin: &Path,
     ffprobe_bin: &Path,
     source_probe: &ProbeResult,
     encoded_path: &Path,
     target_codec: VideoCodec,
     min_savings_pct: f64,
 ) -> Result<VerificationReport, AppError> {
-    let out_probe = probe_file(ffprobe_bin, encoded_path).await?;
+    let mut out_probe = probe_file(ffprobe_bin, encoded_path).await?;
+    if let Some(cut_secs) = out_probe.trim_to_secs {
+        tracing::warn!(
+            "'{}': Ton/Untertitel laufen weit über das Bild hinaus, kürze auf Bildlänge {:.1}s",
+            encoded_path.display(),
+            cut_secs
+        );
+        trim_overrun_streams(ffmpeg_bin, encoded_path, cut_secs).await?;
+        out_probe = probe_file(ffprobe_bin, encoded_path).await?;
+    }
     let expected_codec = target_codec.ffprobe_name();
     if out_probe.video_codec != expected_codec {
         return Err(AppError::Internal(format!(
@@ -497,5 +568,16 @@ mod tests {
         let expected_mp4 = nas_dir.path().join("clip.mp4");
         assert!(expected_mp4.exists());
         assert_eq!(std::fs::metadata(&expected_mp4).unwrap().len(), 1600);
+    }
+
+    #[test]
+    fn trim_args_cut_all_streams_at_video_length() {
+        let args = build_trim_args(Path::new(r"C:\T\out.mkv"), Path::new(r"C:\T\trim_out.mkv"), 1568.068);
+        assert!(args.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-map", "0"]));
+        assert!(args.windows(2).any(|w| w == ["-t", "1568.568"]));
+        assert!(!args.iter().any(|a| a == "-movflags"));
+        let mp4 = build_trim_args(Path::new("out.mp4"), Path::new("trim_out.mp4"), 10.0);
+        assert!(mp4.windows(2).any(|w| w == ["-movflags", "+faststart"]));
     }
 }

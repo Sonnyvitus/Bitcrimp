@@ -96,6 +96,7 @@ mod tests {
             color_transfer: None,
             color_space: space.map(str::to_string),
             format_name: None,
+            trim_to_secs: None,
         }
     }
 

@@ -1504,6 +1504,7 @@ where
     });
 
     let verify_report = match safe_replace::verify_encoded_file(
+        &tools.ffmpeg,
         &tools.ffprobe,
         &probe,
         &staged_output,

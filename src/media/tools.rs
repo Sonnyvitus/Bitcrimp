@@ -172,6 +172,24 @@ pub fn select_ffmpeg_shared_9_asset(assets: &[GitHubAsset]) -> Option<&GitHubAss
         .max_by(|a, b| a.name.cmp(&b.name))
 }
 
+/// Zeitstempel-Behandlung für jedes Video-Encode, an einer Stelle für alle Wege
+/// (RAM-Encode, CRF-Proben, Filmkorn-Proben).
+///
+/// `vfr` reicht jedes Bild mit seinem Zeitstempel durch wie `passthrough`, verwirft aber Bilder,
+/// deren Zeitstempel doppelt ist oder rückwärts läuft. Mit `passthrough` brach der Muxer daran ab
+/// („Non-monotonic DTS“), typisch bei alten AVI/MPG/MP4 mit kaputten Zeitstempeln, unabhängig
+/// vom Codec. `-enc_time_base demux` behält die Zeitbasis der Quelle: So rechnet `vfr` nicht mit
+/// einer fest angenommenen Bildrate aus `r_frame_rate` (alte WMV/ASF melden 29/1, echt 29,97) und
+/// verwirft keine gültigen Bilder. Normale Dateien behalten jedes Bild, die VMAF-Paarung stimmt.
+pub fn frame_timing_args() -> [String; 4] {
+    [
+        "-fps_mode".to_string(),
+        "vfr".to_string(),
+        "-enc_time_base:v".to_string(),
+        "demux".to_string(),
+    ]
+}
+
 pub fn silent_command(program: &Path) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]

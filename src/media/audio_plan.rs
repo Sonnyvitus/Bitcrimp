@@ -151,6 +151,7 @@ mod tests {
             color_transfer: None,
             color_space: None,
             format_name: None,
+            trim_to_secs: None,
         }
     }
 

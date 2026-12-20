@@ -43,6 +43,36 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.6.1",
+        date: "2026-12-20",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Weniger Fehler bei alten und beschädigten Videos, egal bei welchem Codec oder Container.",
+            "Fewer failures with old and damaged videos, whatever the codec or container.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Fixed,
+            items: &[
+                LocalizedText::new(
+                    "Kein Abbruch mehr mit „Non-monotonic DTS“: Einzelne Bilder mit kaputtem Zeitstempel werden verworfen, alle anderen bleiben.",
+                    "No more “Non-monotonic DTS” aborts: single frames with broken timestamps are dropped, all others are kept.",
+                ),
+                LocalizedText::new(
+                    "Ton-Reparatur erkennt jetzt jeden Ton-Decoder-Fehler und übersteht Ton, der mitten im Film ein anderes Format vortäuscht.",
+                    "Audio repair now catches every audio decoder error and copes with audio that fakes a format change mid-file.",
+                ),
+                LocalizedText::new(
+                    "Unsinnige Laufzeitangaben (z. B. 122 Stunden) lassen die Prüfung nicht mehr scheitern; überlange Tonspuren werden auf die Bildlänge gekürzt.",
+                    "Bogus durations (e.g. 122 hours) no longer fail the check; overlong audio tracks are cut to the video length.",
+                ),
+                LocalizedText::new(
+                    "Tipp: Verlauf & Statistik → „Fehler neu starten“ versucht die bisher gescheiterten Videos erneut.",
+                    "Tip: History & Stats → “Retry Failed” tries the previously failed videos again.",
+                ),
+            ],
+        }],
+    },
+    ChangelogRelease {
         version: "1.6.0",
         date: "2026-12-20",
         is_preview: false,

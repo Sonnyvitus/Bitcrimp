@@ -378,16 +378,18 @@ fn s(v: impl AsRef<std::ffi::OsStr>) -> String {
 }
 
 async fn extract_clip(ffmpeg: &Path, input: &Path, start: f64, out: &Path) -> Result<(), AppError> {
-    let args = vec![
+    let mut args = vec![
         s("-hide_banner"), s("-nostdin"), s("-loglevel"), s("error"), s("-y"),
         s("-ss"), format!("{start:.3}"),
         s("-i"), s(input),
         s("-t"), format!("{SAMPLE_SECS}"),
         s("-map"), s("0:v:0"), s("-an"), s("-sn"), s("-dn"),
-        s("-fps_mode"), s("passthrough"),
+    ];
+    args.extend(crate::media::tools::frame_timing_args());
+    args.extend([
         s("-c:v"), s("ffv1"), s("-pix_fmt"), s("yuv420p10le"),
         s(out),
-    ];
+    ]);
     run(ffmpeg, &args).await.map(|_| ())
 }
 
@@ -679,6 +681,7 @@ E 333666648 9223372036854775807 0 0 1
             color_transfer: None,
             color_space: None,
             format_name: None,
+            trim_to_secs: None,
         }
     }
 
