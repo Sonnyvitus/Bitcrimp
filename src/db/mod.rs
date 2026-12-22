@@ -350,6 +350,21 @@ impl Database {
             .optional()?
             .unwrap_or((0, 0, 0.0, 0, 0, 0, 0, None));
 
+        let pending_bytes: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(source_size_bytes), 0) FROM queue_jobs
+             WHERE status IN ('pending', 'paused')",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut stmt = conn.prepare(
+            "SELECT file_name, source_size_bytes FROM queue_jobs
+             WHERE status IN ('pending', 'paused')
+             ORDER BY priority DESC, sort_order ASC, created_at ASC LIMIT 3",
+        )?;
+        let next_files = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+
         Ok(DashboardSummary {
             pending_count,
             active_count,
@@ -365,6 +380,8 @@ impl Database {
             lifetime_skipped_count,
             lifetime_failed_count,
             stats_reset_at,
+            pending_bytes,
+            next_files,
         })
     }
 
@@ -647,7 +664,7 @@ impl Database {
     pub fn update_job_analysis(
         &self,
         job_id: &str,
-        cq: i32,
+        cq: f64,
         predicted_vmaf: Option<f64>,
         predicted_savings_pct: Option<f64>,
     ) -> Result<(), AppError> {
@@ -1271,7 +1288,7 @@ impl Database {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
 
-        let unrecorded_failed: Vec<(String, String, i64, Option<i32>, Option<String>, String)> = {
+        let unrecorded_failed: Vec<(String, String, i64, Option<f64>, Option<String>, String)> = {
             let mut stmt = tx.prepare(
                 "SELECT q.source_path, q.file_name, q.source_size_bytes,
                         q.determined_cq, q.error_message, q.updated_at
@@ -2006,7 +2023,7 @@ mod tests {
             new_size_bytes: Some(400_000),
             savings_bytes: 600_000,
             savings_pct: Some(60.0),
-            determined_cq: Some(28),
+            determined_cq: Some(28.0),
             quality_metric: Some("vmaf".to_string()),
             quality_score: Some(95.8),
             encoder_profile: Some("uhq".to_string()),
@@ -2020,6 +2037,13 @@ mod tests {
         let summary = db.get_dashboard_summary().expect("Summary");
         assert_eq!(summary.total_saved_bytes, 600_000);
         assert!((summary.total_encode_secs - 42.5).abs() < 0.001);
+        let read_cq = || db.list_history(10).expect("History lesen")[0].determined_cq;
+        assert_eq!(read_cq(), Some(28.0));
+        // Alte Datenbanken: Die Spalte ist als INTEGER angelegt. SQLite nimmt trotzdem beides.
+        db.lock().unwrap().execute("UPDATE job_history SET determined_cq = 28.25", []).unwrap();
+        assert_eq!(read_cq(), Some(28.25));
+        db.lock().unwrap().execute("UPDATE job_history SET determined_cq = 31", []).unwrap();
+        assert_eq!(read_cq(), Some(31.0));
         assert_eq!(db.list_history(10).expect("History lesen").len(), 1);
     }
 
@@ -2159,7 +2183,7 @@ mod tests {
             new_size_bytes: Some(900_000),
             savings_bytes: 1_100_000,
             savings_pct: Some(55.0),
-            determined_cq: Some(30),
+            determined_cq: Some(30.0),
             quality_metric: Some("vmaf".to_string()),
             quality_score: Some(95.6),
             encoder_profile: Some("uhq".to_string()),
@@ -2274,7 +2298,7 @@ mod tests {
             new_size_bytes: Some(800_000),
             savings_bytes: 1_200_000,
             savings_pct: Some(60.0),
-            determined_cq: Some(30),
+            determined_cq: Some(30.0),
             quality_metric: Some("vmaf".to_string()),
             quality_score: Some(95.6),
             encoder_profile: Some("uhq".to_string()),
@@ -2305,7 +2329,7 @@ mod tests {
             new_size_bytes: Some(1_000_000),
             savings_bytes: 2_000_000,
             savings_pct: Some(66.7),
-            determined_cq: Some(29),
+            determined_cq: Some(29.0),
             quality_metric: Some("vmaf".to_string()),
             quality_score: Some(96.0),
             encoder_profile: Some("uhq".to_string()),
@@ -2507,7 +2531,7 @@ mod tests {
             new_size_bytes: Some(2_000_000),
             savings_bytes: 2_000_000,
             savings_pct: Some(50.0),
-            determined_cq: Some(28),
+            determined_cq: Some(28.0),
             quality_metric: Some("vmaf".to_string()),
             quality_score: Some(96.0),
             encoder_profile: Some("uhq".to_string()),
@@ -2553,7 +2577,7 @@ mod tests {
             new_size_bytes: Some(500_000),
             savings_bytes: 500_000,
             savings_pct: Some(50.0),
-            determined_cq: Some(29),
+            determined_cq: Some(29.0),
             quality_metric: Some("vmaf".to_string()),
             quality_score: Some(95.8),
             encoder_profile: Some("uhq".to_string()),
@@ -2624,7 +2648,7 @@ mod tests {
             new_size_bytes: Some(4_000_000),
             savings_bytes: 6_000_000,
             savings_pct: Some(60.0),
-            determined_cq: Some(28),
+            determined_cq: Some(28.0),
             quality_metric: Some("vmaf".to_string()),
             quality_score: Some(95.8),
             encoder_profile: Some("uhq".to_string()),
@@ -2796,7 +2820,7 @@ mod tests {
             new_size_bytes: Some(4_500_000),
             savings_bytes: 5_500_000,
             savings_pct: Some(55.0),
-            determined_cq: Some(29),
+            determined_cq: Some(29.0),
             quality_metric: Some("vmaf".to_string()),
             quality_score: Some(95.9),
             encoder_profile: Some("uhq".to_string()),
@@ -2903,7 +2927,7 @@ mod tests {
             new_size_bytes: Some(1_100_000),
             savings_bytes: 900_000,
             savings_pct: Some(45.0),
-            determined_cq: Some(36),
+            determined_cq: Some(36.0),
             quality_metric: Some("vmaf".to_string()),
             quality_score: Some(95.8),
             encoder_profile: Some("uhq".to_string()),

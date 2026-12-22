@@ -45,7 +45,7 @@ pub struct WorkerProgressUpdate {
     pub stage_progress_pct: Option<f64>,
     pub stage_detail: Option<String>,
     pub staging_location: Option<StagingLocation>,
-    pub determined_cq: Option<i32>,
+    pub determined_cq: Option<f64>,
     pub fps: Option<f64>,
     pub eta_secs: Option<i64>,
 }
@@ -57,13 +57,23 @@ pub enum JobProcessResult {
         final_path: String,
         savings_bytes: i64,
         savings_pct: f64,
-        cq: i32,
+        cq: f64,
         quality_score: Option<f64>,
     },
     SkippedLowSavings {
         predicted_savings_pct: Option<f64>,
         reason: String,
     },
+}
+
+/// CQ-Wert ohne überflüssige Nullen: `29`, `29,5`, `29,25`.
+pub fn format_cq(cq: f64, language: AppLanguage) -> String {
+    let raw = format!("{cq:.2}");
+    let short = raw.trim_end_matches('0').trim_end_matches('.');
+    match language {
+        AppLanguage::De => short.replace('.', ","),
+        AppLanguage::En => short.to_string(),
+    }
 }
 
 fn format_decimal(value: f64, decimals: usize, language: AppLanguage) -> String {
@@ -136,7 +146,7 @@ pub fn format_insufficient_savings_reason(
 /// höchsten getesteten Qualitätsstufe im Suchbereich das Qualitätsziel nicht erreicht wurde.
 pub fn format_unreachable_quality_reason(
     settings: &AppSettings,
-    best_cq: i32,
+    best_cq: f64,
     best_score: f64,
 ) -> String {
     let (metric_label, metric_target) = match settings.quality_metric {
@@ -144,6 +154,7 @@ pub fn format_unreachable_quality_reason(
         QualityMetric::Xpsnr => ("XPSNR", format_decimal(settings.xpsnr_target, 1, settings.language)),
     };
     let achieved = format_decimal(best_score, 1, settings.language);
+    let best_cq = format_cq(best_cq, settings.language);
 
     match settings.language {
         AppLanguage::De => format!(
@@ -240,7 +251,7 @@ fn format_crf_search_detail(
     };
 
     if let Some(sample) = progress.latest_sample.as_ref() {
-        let cq = sample.crf.round() as i32;
+        let cq = format_cq(sample.crf, settings.language);
         let metric_info = match (settings.quality_metric, sample.vmaf, sample.xpsnr) {
             (QualityMetric::Vmaf, Some(v), _) => {
                 format!("VMAF {}", format_decimal(v, 1, settings.language))
@@ -324,7 +335,7 @@ async fn stage_source_to_disk_single_pass<F>(
     nas_lock: &NasIoLock,
     cancel_rx: &mut watch::Receiver<bool>,
     on_update: F,
-    determined_cq: Option<i32>,
+    determined_cq: Option<f64>,
 ) -> Result<(std::path::PathBuf, ffprobe::ProbeResult), AppError>
 where
     F: Fn(WorkerProgressUpdate) + Send + Sync + Clone + 'static,
@@ -736,7 +747,7 @@ where
                                     determined_cq: prog
                                         .latest_sample
                                         .as_ref()
-                                        .map(|s| s.crf.round() as i32),
+                                        .map(|s| s.crf),
                                     fps: prog.fps,
                                     eta_secs,
                                 });
@@ -804,7 +815,7 @@ where
                             best_attempt,
                             best_score,
                         } => {
-                            let best_cq = best_attempt.crf.round() as i32;
+                            let best_cq = best_attempt.crf;
                             (
                                 None,
                                 Some(best_cq),
@@ -1056,7 +1067,7 @@ where
                     stage_progress_pct: Some(stage_pct),
                     stage_detail: Some(format_crf_search_detail(&prog, &settings_for_analyze)),
                     staging_location: Some(staging_loc),
-                    determined_cq: prog.latest_sample.as_ref().map(|s| s.crf.round() as i32),
+                    determined_cq: prog.latest_sample.as_ref().map(|s| s.crf),
                     fps: prog.fps,
                     eta_secs,
                 });
@@ -1087,7 +1098,7 @@ where
                             best_attempt,
                             best_score,
                         } => {
-                            let best_cq = best_attempt.crf.round() as i32;
+                            let best_cq = best_attempt.crf;
                             (
                                 None,
                                 Some(best_cq),
@@ -1136,7 +1147,7 @@ where
         }
     };
 
-    let cq_rounded = best.best.crf.round() as i32;
+    let cq = best.best.crf;
     let quality_score = best.best.vmaf.or(best.best.xpsnr);
 
     // 2. Finales Encoding (erst JETZT, nachdem das Video die Qualitätsprüfung bestanden hat!)
@@ -1148,7 +1159,7 @@ where
         "8-Bit"
     };
     let backend_label = resolved_encoder.backend.display_label();
-    let encode_detail = format!("{codec_label} {bit_label} ({backend_label} · CQ {cq_rounded})");
+    let encode_detail = format!("{codec_label} {bit_label} ({backend_label} · CQ {})", format_cq(cq, lang));
     let initial_eta = (best.best.predicted_encode_seconds > 0.5)
         .then(|| best.best.predicted_encode_seconds.round() as i64);
 
@@ -1167,7 +1178,7 @@ where
             stage_progress_pct: Some(0.0),
             stage_detail: Some(encode_detail.clone()),
             staging_location: Some(staging_loc),
-            determined_cq: Some(cq_rounded),
+            determined_cq: Some(cq),
             fps: None,
             eta_secs: initial_eta,
         });
@@ -1211,7 +1222,7 @@ where
                     stage_progress_pct: stage_pct,
                     stage_detail: Some(encode_detail.clone()),
                     staging_location: Some(staging_loc),
-                    determined_cq: Some(cq_rounded),
+                    determined_cq: Some(cq),
                     fps: prog.fps,
                     eta_secs,
                 });
@@ -1244,7 +1255,7 @@ where
                     AppLanguage::En => "Loading source into system memory (RAM)...".to_string(),
                 }),
                 staging_location: Some(StagingLocation::Ram),
-                determined_cq: Some(cq_rounded),
+                determined_cq: Some(cq),
                 fps: None,
                 eta_secs: None,
             });
@@ -1275,7 +1286,7 @@ where
                         stage_progress_pct: Some(stage_pct),
                         stage_detail: Some(format_copy_detail(copied, total, lang)),
                         staging_location: Some(StagingLocation::Ram),
-                        determined_cq: Some(cq_rounded),
+                        determined_cq: Some(cq),
                         fps: None,
                         eta_secs,
                     });
@@ -1291,7 +1302,7 @@ where
                         stage_progress_pct: Some(0.0),
                         stage_detail: Some(encode_detail.clone()),
                         staging_location: Some(StagingLocation::Ram),
-                        determined_cq: Some(cq_rounded),
+                        determined_cq: Some(cq),
                         fps: None,
                         eta_secs: initial_eta,
                     });
@@ -1333,7 +1344,7 @@ where
                                 stage_progress_pct: stage_pct,
                                 stage_detail: Some(encode_detail.clone()),
                                 staging_location: Some(StagingLocation::Ram),
-                                determined_cq: Some(cq_rounded),
+                                determined_cq: Some(cq),
                                 fps: prog.fps,
                                 eta_secs,
                             });
@@ -1369,7 +1380,7 @@ where
                             nas_lock,
                             cancel_rx,
                             on_update.clone(),
-                            Some(cq_rounded),
+                            Some(cq),
                         )
                         .await?;
                     let staged_output = disk_lease.staged_output_path(
@@ -1414,7 +1425,7 @@ where
                                 stage_progress_pct: stage_pct,
                                 stage_detail: Some(encode_detail.clone()),
                                 staging_location: Some(staging_loc),
-                                determined_cq: Some(cq_rounded),
+                                determined_cq: Some(cq),
                                 fps: prog.fps,
                                 eta_secs,
                             });
@@ -1444,7 +1455,7 @@ where
                 nas_lock,
                 cancel_rx,
                 on_update.clone(),
-                Some(cq_rounded),
+                Some(cq),
             )
             .await?;
 
@@ -1454,7 +1465,7 @@ where
                 stage_progress_pct: Some(0.0),
                 stage_detail: Some(encode_detail.clone()),
                 staging_location: Some(staging_loc),
-                determined_cq: Some(cq_rounded),
+                determined_cq: Some(cq),
                 fps: None,
                 eta_secs: initial_eta,
             });
@@ -1501,7 +1512,7 @@ where
                         stage_progress_pct: stage_pct,
                         stage_detail: Some(encode_detail.clone()),
                         staging_location: Some(staging_loc),
-                        determined_cq: Some(cq_rounded),
+                        determined_cq: Some(cq),
                         fps: prog.fps,
                         eta_secs,
                     });
@@ -1527,7 +1538,7 @@ where
                     AppLanguage::En => "Measuring & restoring film grain...".to_string(),
                 }),
                 staging_location: Some(staging_loc),
-                determined_cq: Some(cq_rounded),
+                determined_cq: Some(cq),
                 fps: None,
                 eta_secs: None,
             });
@@ -1574,7 +1585,7 @@ where
             }
         }),
         staging_location: Some(staging_loc),
-        determined_cq: Some(cq_rounded),
+        determined_cq: Some(cq),
         fps: None,
         eta_secs: None,
     });
@@ -1618,7 +1629,7 @@ where
                 new_size_bytes: None,
                 savings_bytes: 0,
                 savings_pct: Some(actual_savings_pct),
-                determined_cq: Some(cq_rounded),
+                determined_cq: Some(cq),
                 quality_metric: Some(settings.quality_metric.as_str().to_string()),
                 quality_score,
                 encoder_profile: Some(settings.encoder_profile.as_str().to_string()),
@@ -1647,7 +1658,7 @@ where
             AppLanguage::En => "Waiting for storage write...".to_string(),
         }),
         staging_location: Some(staging_loc),
-        determined_cq: Some(cq_rounded),
+        determined_cq: Some(cq),
         fps: None,
         eta_secs: None,
     });
@@ -1675,7 +1686,7 @@ where
                 stage_progress_pct: Some(stage_pct),
                 stage_detail: Some(format_copy_detail(copied, total, lang)),
                 staging_location: Some(staging_loc),
-                determined_cq: Some(cq_rounded),
+                determined_cq: Some(cq),
                 fps: None,
                 eta_secs,
             });
@@ -1698,7 +1709,7 @@ where
         new_size_bytes: Some(verify_report.output_size_bytes as i64),
         savings_bytes: finalized.savings_bytes,
         savings_pct: Some(finalized.savings_pct),
-        determined_cq: Some(cq_rounded),
+        determined_cq: Some(cq),
         quality_metric: Some(settings.quality_metric.as_str().to_string()),
         quality_score,
         encoder_profile: Some(settings.encoder_profile.as_str().to_string()),
@@ -1713,7 +1724,7 @@ where
         final_path: final_path_str,
         savings_bytes: finalized.savings_bytes,
         savings_pct: finalized.savings_pct,
-        cq: cq_rounded,
+        cq,
         quality_score,
     })
 }
@@ -1880,13 +1891,13 @@ mod tests {
         settings.quality_metric = QualityMetric::Vmaf;
         settings.vmaf_target = 95.5;
 
-        let de = format_unreachable_quality_reason(&settings, 18, 94.32);
+        let de = format_unreachable_quality_reason(&settings, 18.0, 94.32);
         assert!(de.starts_with("Kein Fehler – Video wurde zum Schutz übersprungen:"));
         assert!(de.contains("VMAF 95,5"));
         assert!(de.contains("CQ 18: VMAF 94,3"));
 
         settings.language = AppLanguage::En;
-        let en = format_unreachable_quality_reason(&settings, 18, 94.32);
+        let en = format_unreachable_quality_reason(&settings, 18.0, 94.32);
         assert!(en.starts_with("Not an error – video skipped to protect the original:"));
         assert!(en.contains("VMAF 95.5"));
         assert!(en.contains("CQ 18: VMAF 94.3"));
@@ -2005,5 +2016,13 @@ mod tests {
         println!("{done:?}");
         assert!(matches!(done, JobProcessResult::Completed { .. }), "{done:?}");
         assert_eq!(names(), ["film.mkv"]);
+    }
+
+    #[test]
+    fn shows_cq_without_trailing_zeros() {
+        assert_eq!(format_cq(29.0, AppLanguage::De), "29");
+        assert_eq!(format_cq(29.5, AppLanguage::De), "29,5");
+        assert_eq!(format_cq(29.25, AppLanguage::En), "29.25");
+        assert_eq!(format_cq(30.0, AppLanguage::En), "30");
     }
 }

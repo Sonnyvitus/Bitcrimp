@@ -462,7 +462,7 @@ pub fn build_ffmpeg_sample_encode_args(
         pix_fmt.to_string(),
     ]);
 
-    let crf_int = crf.round().clamp(1.0, 63.0) as i32;
+    let crf_value = crate::media::encoders::crf_arg(crf, encoder);
 
     match encoder.backend {
         EncoderBackend::Nvenc => {
@@ -493,7 +493,7 @@ pub fn build_ffmpeg_sample_encode_args(
                 "-rc".to_string(),
                 "vbr".to_string(),
                 "-cq".to_string(),
-                crf_int.to_string(),
+                crf_value.clone(),
                 "-b:v".to_string(),
                 "0".to_string(),
             ]);
@@ -507,7 +507,7 @@ pub fn build_ffmpeg_sample_encode_args(
                 "-preset".to_string(),
                 preset.to_string(),
                 "-global_quality".to_string(),
-                crf_int.to_string(),
+                crf_value.clone(),
             ]);
             if settings.encoder_profile == EncoderProfile::Uhq {
                 if matches!(encoder.codec, VideoCodec::Av1 | VideoCodec::Hevc) {
@@ -529,9 +529,9 @@ pub fn build_ffmpeg_sample_encode_args(
                 "-rc".to_string(),
                 "cqp".to_string(),
                 "-qp_i".to_string(),
-                crf_int.to_string(),
+                crf_value.clone(),
                 "-qp_p".to_string(),
-                crf_int.to_string(),
+                crf_value.clone(),
             ]);
         }
         EncoderBackend::Cpu | EncoderBackend::Auto => {
@@ -545,7 +545,7 @@ pub fn build_ffmpeg_sample_encode_args(
                 "-preset".to_string(),
                 preset.to_string(),
                 "-crf".to_string(),
-                crf_int.to_string(),
+                crf_value.clone(),
             ]);
         }
     }
@@ -857,6 +857,53 @@ pub fn build_metric_filtergraph(
     }
 }
 
+/// Ergebnis einer Messung von Encode gegen Referenz.
+struct SampleMeasurement {
+    score: f64,
+    /// Dekodierte Bilder von Encode und Referenz.
+    frames: Option<(u64, u64)>,
+    /// Schlechtester VMAF-Mittelwert über eine Sekunde.
+    weakest_second: Option<f64>,
+}
+
+/// Ob die Werte je Bild gebraucht werden (Schutz schwacher Szenen).
+fn wants_frame_scores(settings: &AppSettings) -> bool {
+    settings.protect_weak_scenes
+        && settings.quality_metric == QualityMetric::Vmaf
+        && settings.search_speed != SearchSpeed::Fast
+}
+
+/// Schlechtester Mittelwert über eine Sekunde aus dem JSON-Protokoll von libvmaf. Einzelne Bilder
+/// zählen nicht: Ein schwaches Bild sieht niemand, eine schwache Sekunde schon.
+fn weakest_second(vmaf_json: &[u8], fps: f64) -> Option<f64> {
+    #[derive(serde::Deserialize)]
+    struct Log {
+        frames: Vec<Frame>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Frame {
+        #[serde(rename = "frameNum")]
+        number: u64,
+        metrics: Metrics,
+    }
+    #[derive(serde::Deserialize)]
+    struct Metrics {
+        vmaf: f64,
+    }
+    let log: Log = serde_json::from_slice(vmaf_json).ok()?;
+    let frames = log.frames;
+    // Bei `n_subsample` steht nur jedes n-te Bild im Protokoll.
+    let stride = match frames.as_slice() {
+        [first, second, ..] => second.number.saturating_sub(first.number).max(1),
+        _ => return None,
+    };
+    let window = ((fps.clamp(10.0, 120.0) / stride as f64).round() as usize).max(2);
+    frames
+        .windows(window)
+        .map(|w| w.iter().map(|f| f.metrics.vmaf).sum::<f64>() / window as f64)
+        .min_by(f64::total_cmp)
+}
+
 /// Misst VMAF oder XPSNR zweier im RAM liegender Sample-Puffer über Windows Named Pipes (0 Bytes SSD).
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
@@ -869,7 +916,7 @@ async fn measure_sample_in_ram(
     probe: Option<&ProbeResult>,
     pairing: FramePairing,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(f64, Option<(u64, u64)>), AppError> {
+) -> Result<SampleMeasurement, AppError> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     if *cancel_rx.borrow() {
@@ -894,7 +941,31 @@ async fn measure_sample_in_ram(
         .out_buffer_size(256 * 1024)
         .create(&ref_pipe_name)?;
 
-    let filtergraph = build_metric_filtergraph(settings, interlaced, probe, pairing);
+    let mut filtergraph = build_metric_filtergraph(settings, interlaced, probe, pairing);
+    // Werte je Bild über eine dritte Pipe holen, damit auch dafür nichts auf die SSD kommt.
+    let log_task = if wants_frame_scores(settings) && pairing == FramePairing::Index {
+        let log_pipe_name = format!(r"\\.\pipe\bitcrimp_vmaf_{token}");
+        let mut server = ServerOptions::new()
+            .first_pipe_instance(true)
+            .access_inbound(true)
+            .access_outbound(false)
+            .in_buffer_size(256 * 1024)
+            .create(&log_pipe_name)?;
+        // Schrägstriche statt Backslashes: Die wären im Filtergraphen Escape-Zeichen.
+        filtergraph.push_str(&format!(
+            ":log_fmt=json:log_path=//./pipe/bitcrimp_vmaf_{token}"
+        ));
+        Some(tokio::spawn(async move {
+            let mut json = Vec::new();
+            if server.connect().await.is_ok() {
+                // Das Schließen der Gegenseite meldet Windows als Fehler, die Daten sind dann da.
+                let _ = server.read_to_end(&mut json).await;
+            }
+            json
+        }))
+    } else {
+        None
+    };
     let mut cmd = silent_command(ffmpeg_bin);
     cmd.args([
         "-hide_banner",
@@ -975,6 +1046,9 @@ async fn measure_sample_in_ram(
             dist_task.abort();
             ref_task.abort();
             stderr_task.abort();
+            if let Some(task) = log_task {
+                task.abort();
+            }
             return Err(AppError::Cancelled);
         }
     };
@@ -982,6 +1056,18 @@ async fn measure_sample_in_ram(
     dist_task.abort();
     ref_task.abort();
     let stderr = stderr_task.await.unwrap_or_default();
+    let frame_log = match log_task {
+        Some(mut task) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut task).await {
+                Ok(json) => json.unwrap_or_default(),
+                Err(_) => {
+                    task.abort();
+                    Vec::new()
+                }
+            }
+        }
+        None => Vec::new(),
+    };
 
     if !status.success() {
         if is_os_termination_exit_status(status) {
@@ -1005,7 +1091,16 @@ async fn measure_sample_in_ram(
             stderr.trim()
         ))
     })?;
-    Ok((score, parse_decoded_frames(&stderr)))
+    let frames = parse_decoded_frames(&stderr);
+    // Verrutschte Bildpaare ergeben Unsinn für einzelne Sekunden, darum nur bei gleicher Bildzahl.
+    let weakest_second = frames
+        .filter(|(encoded, reference)| encoded == reference)
+        .and_then(|_| weakest_second(&frame_log, probe.and_then(|p| p.fps).unwrap_or(24.0)));
+    Ok(SampleMeasurement {
+        score,
+        frames,
+        weakest_second,
+    })
 }
 
 #[cfg(not(windows))]
@@ -1019,7 +1114,7 @@ async fn measure_sample_in_ram(
     _probe: Option<&ProbeResult>,
     _pairing: FramePairing,
     _cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<(f64, Option<(u64, u64)>), AppError> {
+) -> Result<SampleMeasurement, AppError> {
     Err(AppError::Internal(
         "Named-Pipe-Qualitätsmessung wird unter Windows verwendet".to_string(),
     ))
@@ -1038,8 +1133,12 @@ async fn score_sample_in_ram(
     interlaced: bool,
     probe: Option<&ProbeResult>,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<f64, AppError> {
-    let (score, frames) = measure_sample_in_ram(
+) -> Result<(f64, Option<f64>), AppError> {
+    let SampleMeasurement {
+        score,
+        frames,
+        weakest_second,
+    } = measure_sample_in_ram(
         ffmpeg_bin,
         encoded_sample,
         ref_sample,
@@ -1051,7 +1150,7 @@ async fn score_sample_in_ram(
     )
     .await?;
     let Some((encoded, reference)) = frames.filter(|(e, r)| e != r) else {
-        return Ok(score);
+        return Ok((score, weakest_second));
     };
     match measure_sample_in_ram(
         ffmpeg_bin,
@@ -1065,15 +1164,15 @@ async fn score_sample_in_ram(
     )
     .await
     {
-        Ok((by_time, _)) => {
+        Ok(SampleMeasurement { score: by_time, .. }) => {
             tracing::info!(
                 "Bildzahl ungleich ({encoded} statt {reference}): {score:.2} nach Bildnummer, \
                  {by_time:.2} nach Zeitstempel"
             );
-            Ok(score.max(by_time))
+            Ok((score.max(by_time), None))
         }
         Err(AppError::Cancelled) => Err(AppError::Cancelled),
-        Err(_) => Ok(score),
+        Err(_) => Ok((score, None)),
     }
 }
 
@@ -1233,7 +1332,178 @@ pub fn pick_next_crf(
     None
 }
 
+/// Nächster Zwischenwert zwischen der besten ganzen Stufe (Ziel erreicht) und der Stufe darüber
+/// (Ziel verfehlt). Eine ganze Stufe macht 10–13 % Dateigröße aus, dazwischen bleibt sonst Platz
+/// liegen. Der Verlauf ist dort fast gerade, darum trifft die Interpolation meist sofort.
+/// `None`, wenn kein ungetesteter Zwischenwert mehr Erfolg verspricht.
+pub fn pick_refined_crf(step: f64, target: f64, tried: &[(f64, f64)]) -> Option<f64> {
+    let (pass_crf, pass_score) = tried
+        .iter()
+        .filter(|(_, s)| *s >= target)
+        .copied()
+        .max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let (fail_crf, fail_score) = tried
+        .iter()
+        .filter(|(c, s)| *s < target && *c > pass_crf)
+        .copied()
+        .min_by(|a, b| a.0.total_cmp(&b.0))?;
+    let gap = ((fail_crf - pass_crf) / step).round();
+    if gap < 2.0 || fail_crf - pass_crf > 1.01 {
+        return None;
+    }
+    let ratio = (pass_score - target) / (pass_score - fail_score);
+    let steps = (ratio * gap).floor().min(gap - 1.0);
+    (steps >= 1.0).then(|| pass_crf + steps * step)
+}
+
+/// Wie weit die schwächste Sekunde unter dem VMAF-Ziel liegen darf. Gemessen an 12 echten Videos:
+/// Bei elf waren es 2 bis 7 Punkte, bei einem Ausreißer 16.
+pub const WEAK_SCENE_MARGIN: f64 = 10.0;
+
+/// Höchstens so viele ganze CQ-Stufen gibt der Szenen-Schutz nach (je Stufe rund 12 % mehr Größe).
+const WEAK_SCENE_MAX_STEPS: f64 = 2.0;
+
+/// So viel muss die schwächste Sekunde mindestens gewinnen, sonst lohnt die größere Datei nicht.
+const WEAK_SCENE_MIN_GAIN: f64 = 1.0;
+
+/// CQ-Wert, mit dem eine zu schwache Szene besser wird. `None`, wenn alles im Rahmen liegt.
+/// Eine CQ-Stufe hebt die schwächste Sekunde um etwa einen Punkt.
+fn weak_scene_crf(crf: f64, weakest_second: Option<f64>, target: f64, min_crf: f64) -> Option<f64> {
+    let missing = target - WEAK_SCENE_MARGIN - weakest_second?;
+    if missing <= 0.0 {
+        return None;
+    }
+    let safer = (crf - missing.ceil().clamp(1.0, WEAK_SCENE_MAX_STEPS)).max(min_crf);
+    (safer < crf).then_some(safer)
+}
+
+/// Ein getesteter CQ-Wert mit seinen Messwerten.
+struct MeasuredCrf {
+    attempt: SampleAttempt,
+    score: f64,
+    weakest_second: Option<f64>,
+}
+
+/// Kodiert und misst alle Stichproben mit einem CQ-Wert.
+#[allow(clippy::too_many_arguments)]
+async fn measure_crf<F>(
+    crf: f64,
+    completed: usize,
+    latest: Option<&SampleAttempt>,
+    ffmpeg_bin: &Path,
+    sample_set: &RamSampleSet,
+    encoder: ResolvedEncoder,
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: &ProbeResult,
+    cancel_rx: &mut watch::Receiver<bool>,
+    on_progress: &F,
+) -> Result<MeasuredCrf, AppError>
+where
+    F: Fn(CrfSearchProgress) + Send + Sync + 'static,
+{
+    let total_samples = sample_set.samples.len().max(1);
+    on_progress(CrfSearchProgress {
+        completed_samples: completed,
+        latest_sample: latest.cloned(),
+        sample_pct: Some(5.0),
+        fps: None,
+    });
+
+    let mut total_encoded_bytes: u64 = 0;
+    let mut total_encode_secs: f64 = 0.0;
+    let mut scores: Vec<f64> = Vec::with_capacity(total_samples);
+    let mut weakest_second: Option<f64> = None;
+
+    for (s_idx, ref_sample) in sample_set.samples.iter().enumerate() {
+        let (encoded_bytes, enc_secs) = encode_sample_in_ram(
+            ffmpeg_bin,
+            ref_sample,
+            crf,
+            encoder,
+            settings,
+            interlaced,
+            Some(probe),
+            cancel_rx,
+        )
+        .await?;
+
+        total_encoded_bytes = total_encoded_bytes.saturating_add(encoded_bytes.len() as u64);
+        total_encode_secs += enc_secs;
+
+        let (score, weakest) = score_sample_in_ram(
+            ffmpeg_bin,
+            &encoded_bytes,
+            ref_sample,
+            settings,
+            interlaced,
+            Some(probe),
+            cancel_rx,
+        )
+        .await?;
+        // `encoded_bytes` wird hier sofort wieder freigegeben (RAM bleibt sauber).
+        drop(encoded_bytes);
+
+        scores.push(score);
+        weakest_second = match (weakest_second, weakest) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+
+        let sub_pct = (((s_idx + 1) as f64 / total_samples as f64) * 100.0).clamp(0.0, 100.0);
+        let approx_fps = if total_encode_secs > 0.05 {
+            probe.fps.map(|src_fps| {
+                ((s_idx + 1) as f64 * sample_set.sample_duration_secs * src_fps) / total_encode_secs
+            })
+        } else {
+            None
+        };
+        on_progress(CrfSearchProgress {
+            completed_samples: completed,
+            latest_sample: latest.cloned(),
+            sample_pct: Some(sub_pct),
+            fps: approx_fps,
+        });
+    }
+
+    let score = scores.iter().sum::<f64>() / scores.len().max(1) as f64;
+    let (pred_size, pred_pct, pred_secs) = predict_full_encode_metrics(
+        total_encoded_bytes,
+        sample_set.total_bytes as u64,
+        sample_set.total_duration_secs(),
+        total_encode_secs,
+        probe,
+        settings,
+    );
+
+    let attempt = SampleAttempt {
+        crf,
+        from_cache: false,
+        predicted_encode_percent: pred_pct,
+        predicted_encode_seconds: pred_secs,
+        predicted_encode_size: pred_size,
+        vmaf: (settings.quality_metric == QualityMetric::Vmaf).then_some(score),
+        xpsnr: (settings.quality_metric == QualityMetric::Xpsnr).then_some(score),
+    };
+    on_progress(CrfSearchProgress {
+        completed_samples: completed + 1,
+        latest_sample: Some(attempt.clone()),
+        sample_pct: Some(100.0),
+        fps: None,
+    });
+
+    Ok(MeasuredCrf {
+        attempt,
+        score,
+        weakest_second,
+    })
+}
+
 /// Führt die vollständige CQ-/Qualitätssuche ausschließlich im Rust-RAM aus (0 Bytes SSD-Schreiblast).
+///
+/// 1. Ganze CQ-Stufen, bis die höchste gefunden ist, die das Ziel erreicht.
+/// 2. Viertelstufen dazwischen (nicht bei „Schnell“ und nur, wenn der Encoder sie kennt).
+/// 3. Etwas niedrigerer CQ, wenn eine Szene weit unter dem Ziel liegt.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ram_crf_search<F>(
     ffmpeg_bin: &Path,
@@ -1248,7 +1518,8 @@ pub async fn run_ram_crf_search<F>(
 where
     F: Fn(CrfSearchProgress) + Send + Sync + 'static,
 {
-    let (mut lo, mut hi, tolerance) = search_bounds(encoder, settings.search_speed);
+    let (min_crf, max_crf, tolerance) = search_bounds(encoder, settings.search_speed);
+    let (mut lo, mut hi) = (min_crf, max_crf);
     let target = match settings.quality_metric {
         QualityMetric::Vmaf => settings.vmaf_target,
         QualityMetric::Xpsnr => settings.xpsnr_target,
@@ -1257,115 +1528,49 @@ where
 
     let mut attempts: Vec<SampleAttempt> = Vec::new();
     let mut tried_scores: Vec<(i32, f64)> = Vec::new();
-    let mut best_qualifying: Option<SampleAttempt> = None;
+    let mut best_qualifying: Option<MeasuredCrf> = None;
 
     const MAX_ITERATIONS: usize = 8;
-    let total_samples = sample_set.samples.len().max(1);
-    let sample_total_dur = sample_set.total_duration_secs();
+    const MAX_REFINEMENTS: usize = 2;
 
-    for iter_idx in 0..MAX_ITERATIONS {
-        let Some(crf) = pick_next_crf(lo, hi, target, &tried_scores) else {
-            break;
-        };
-
-        on_progress(CrfSearchProgress {
-            completed_samples: iter_idx,
-            latest_sample: attempts.last().cloned(),
-            sample_pct: Some(5.0),
-            fps: None,
-        });
-
-        let mut total_encoded_bytes: u64 = 0;
-        let mut total_encode_secs: f64 = 0.0;
-        let mut scores: Vec<f64> = Vec::with_capacity(total_samples);
-
-        for (s_idx, ref_sample) in sample_set.samples.iter().enumerate() {
-            let (encoded_bytes, enc_secs) = encode_sample_in_ram(
+    macro_rules! measure {
+        ($crf:expr) => {
+            measure_crf(
+                $crf,
+                attempts.len(),
+                attempts.last(),
                 ffmpeg_bin,
-                ref_sample,
-                f64::from(crf),
+                sample_set,
                 encoder,
                 settings,
                 interlaced,
-                Some(probe),
+                probe,
                 cancel_rx,
+                &on_progress,
             )
-            .await?;
-
-            total_encoded_bytes = total_encoded_bytes.saturating_add(encoded_bytes.len() as u64);
-            total_encode_secs += enc_secs;
-
-            let score = score_sample_in_ram(
-                ffmpeg_bin,
-                &encoded_bytes,
-                ref_sample,
-                settings,
-                interlaced,
-                Some(probe),
-                cancel_rx,
-            )
-            .await?;
-            // `encoded_bytes` wird hier sofort wieder freigegeben (RAM bleibt sauber).
-            drop(encoded_bytes);
-
-            scores.push(score);
-
-            let sub_pct = (((s_idx + 1) as f64 / total_samples as f64) * 100.0).clamp(0.0, 100.0);
-            let approx_fps = if total_encode_secs > 0.05 {
-                probe
-                    .fps
-                    .map(|src_fps| ((s_idx + 1) as f64 * sample_set.sample_duration_secs * src_fps) / total_encode_secs)
-            } else {
-                None
-            };
-            on_progress(CrfSearchProgress {
-                completed_samples: iter_idx,
-                latest_sample: attempts.last().cloned(),
-                sample_pct: Some(sub_pct),
-                fps: approx_fps,
-            });
-        }
-
-        let mean_score = scores.iter().sum::<f64>() / scores.len().max(1) as f64;
-        let (pred_size, pred_pct, pred_secs) = predict_full_encode_metrics(
-            total_encoded_bytes,
-            sample_set.total_bytes as u64,
-            sample_total_dur,
-            total_encode_secs,
-            probe,
-            settings,
-        );
-
-        let attempt = SampleAttempt {
-            crf: f64::from(crf),
-            from_cache: false,
-            predicted_encode_percent: pred_pct,
-            predicted_encode_seconds: pred_secs,
-            predicted_encode_size: pred_size,
-            vmaf: (settings.quality_metric == QualityMetric::Vmaf).then_some(mean_score),
-            xpsnr: (settings.quality_metric == QualityMetric::Xpsnr).then_some(mean_score),
+            .await
         };
+    }
 
-        attempts.push(attempt.clone());
-        tried_scores.push((crf, mean_score));
+    for _ in 0..MAX_ITERATIONS {
+        let Some(crf) = pick_next_crf(lo, hi, target, &tried_scores) else {
+            break;
+        };
+        let measured = measure!(f64::from(crf))?;
+        attempts.push(measured.attempt.clone());
+        tried_scores.push((crf, measured.score));
 
-        on_progress(CrfSearchProgress {
-            completed_samples: iter_idx + 1,
-            latest_sample: Some(attempt.clone()),
-            sample_pct: Some(100.0),
-            fps: None,
-        });
-
-        if mean_score >= target {
+        if measured.score >= target {
             // Qualität erreicht -> wir versuchen, noch kleiner zu werden (höherer CRF).
-            let is_better = best_qualifying
+            let close_enough = measured.score <= target + tolerance
+                && measured.attempt.predicted_encode_percent <= max_encoded_pct;
+            if best_qualifying
                 .as_ref()
-                .is_none_or(|prev| attempt.crf > prev.crf);
-            if is_better {
-                best_qualifying = Some(attempt.clone());
+                .is_none_or(|prev| measured.attempt.crf > prev.attempt.crf)
+            {
+                best_qualifying = Some(measured);
             }
-
-            if mean_score <= target + tolerance && pred_pct <= max_encoded_pct {
+            if close_enough {
                 // Ziel innerhalb Toleranz & Ersparnis erfüllt -> fertig!
                 break;
             }
@@ -1376,7 +1581,59 @@ where
         }
     }
 
-    if let Some(best) = best_qualifying
+    // Ab hier steht ein brauchbares Ergebnis fest. Scheitert ein Zusatzversuch, gilt es weiter.
+    let step = crate::media::encoders::crf_step(encoder);
+    if step < 1.0 && settings.search_speed != SearchSpeed::Fast {
+        let mut tried: Vec<(f64, f64)> =
+            tried_scores.iter().map(|(c, s)| (f64::from(*c), *s)).collect();
+        for _ in 0..MAX_REFINEMENTS {
+            let Some(crf) = pick_refined_crf(step, target, &tried) else {
+                break;
+            };
+            let measured = match measure!(crf) {
+                Ok(measured) => measured,
+                Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+                Err(err) => {
+                    tracing::warn!("Zwischenstufe CQ {crf} nicht messbar: {err}");
+                    break;
+                }
+            };
+            attempts.push(measured.attempt.clone());
+            tried.push((crf, measured.score));
+            if measured.score >= target {
+                best_qualifying = Some(measured);
+            }
+        }
+    }
+
+    if let Some(best) = best_qualifying.as_ref()
+        && let Some(crf) =
+            weak_scene_crf(best.attempt.crf, best.weakest_second, target, f64::from(min_crf))
+    {
+        let before = best.weakest_second.unwrap_or_default();
+        match measure!(crf) {
+            Ok(measured) => {
+                attempts.push(measured.attempt.clone());
+                let after = measured.weakest_second.unwrap_or_default();
+                // Der Schutz darf ein Video nie unter die Mindestersparnis drücken.
+                let saves_enough = measured.attempt.predicted_encode_percent
+                    <= 100.0 - settings.min_savings_percent - PREDICTION_SAVINGS_MARGIN_PCT;
+                let accepted = after - before >= WEAK_SCENE_MIN_GAIN && saves_enough;
+                tracing::info!(
+                    "Schwache Szene: VMAF {before:.1} bei CQ {}, {after:.1} bei CQ {crf} ({})",
+                    best.attempt.crf,
+                    if accepted { "übernommen" } else { "verworfen" }
+                );
+                if accepted {
+                    best_qualifying = Some(measured);
+                }
+            }
+            Err(AppError::Cancelled) => return Err(AppError::Cancelled),
+            Err(err) => tracing::warn!("Schwache Szene nicht nachmessbar: {err}"),
+        }
+    }
+
+    if let Some(best) = best_qualifying.map(|m| m.attempt)
         && best.predicted_encode_percent <= max_encoded_pct
     {
         let predicted_savings_pct = (100.0 - best.predicted_encode_percent).clamp(-100.0, 100.0);
@@ -1437,6 +1694,41 @@ mod tests {
             has_attachments: false,
             dolby_vision_profile: None,
         }
+    }
+
+    #[test]
+    fn finds_the_weakest_second() {
+        let log = |stride: u64, values: &[f64]| {
+            let frames: Vec<_> = values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| serde_json::json!({"frameNum": i as u64 * stride, "metrics": {"vmaf": v, "integer_motion": 1.0}}))
+                .collect();
+            serde_json::to_vec(&serde_json::json!({"frames": frames, "pooled_metrics": {"vmaf": {"mean": 95.0}}})).unwrap()
+        };
+        // ein einzelnes schlechtes Bild zählt nur zu 1/24, eine schlechte Sekunde ganz
+        let mut one = vec![96.0; 240];
+        one[100] = 0.0;
+        assert!((weakest_second(&log(1, &one), 24.0).unwrap() - 92.0).abs() < 0.01);
+        let mut second = vec![96.0; 240];
+        second[100..124].fill(80.0);
+        assert!((weakest_second(&log(1, &second), 24.0).unwrap() - 80.0).abs() < 0.01);
+        // nur jedes 3. Bild gemessen: Das Fenster bleibt eine Sekunde lang
+        let mut sub = vec![96.0; 80];
+        sub[30..38].fill(80.0);
+        assert!((weakest_second(&log(3, &sub), 24.0).unwrap() - 80.0).abs() < 0.01);
+        assert_eq!(weakest_second(b"", 24.0), None);
+        assert_eq!(weakest_second(&log(1, &[95.0; 5]), 24.0), None);
+    }
+
+    #[test]
+    fn protects_only_scenes_that_really_drop() {
+        assert_eq!(weak_scene_crf(31.5, Some(88.0), 95.0, 14.0), None);
+        assert_eq!(weak_scene_crf(31.5, None, 95.0, 14.0), None);
+        assert_eq!(weak_scene_crf(31.5, Some(84.5), 95.0, 14.0), Some(30.5));
+        assert_eq!(weak_scene_crf(32.25, Some(79.0), 95.0, 14.0), Some(30.25));
+        assert_eq!(weak_scene_crf(15.0, Some(60.0), 95.0, 14.0), Some(14.0));
+        assert_eq!(weak_scene_crf(14.0, Some(60.0), 95.0, 14.0), None);
     }
 
     #[test]
@@ -1597,12 +1889,92 @@ mod tests {
         let gap = encode("gap.mkv", "select=not(eq(n\\,60))");
         let settings = AppSettings::default();
         let (_tx, mut rx) = watch::channel(false);
-        let good = score_sample_in_ram(&ffmpeg, &reference, &reference, &settings, false, None, &mut rx)
+        let (good, weakest) = score_sample_in_ram(&ffmpeg, &reference, &reference, &settings, false, None, &mut rx)
             .await
             .unwrap();
-        let fixed = score_sample_in_ram(&ffmpeg, &gap, &reference, &settings, false, None, &mut rx)
+        let (fixed, unknown) = score_sample_in_ram(&ffmpeg, &gap, &reference, &settings, false, None, &mut rx)
             .await
             .unwrap();
         assert!(good - fixed < 2.0, "ohne Lücke {good}, mit Lücke {fixed}");
+        // Werte je Bild kommen über die dritte Pipe an, bei verrutschten Bildern zählen sie nicht.
+        let weakest = weakest.expect("Bildwerte über die Pipe");
+        assert!(weakest > 90.0 && weakest <= good + 0.5, "Schnitt {good}, schwächste {weakest}");
+        assert_eq!(unknown, None);
+    }
+
+    /// Ganze Suche mit echten Ausschnitten: `BITCRIMP_TEST_SAMPLES` = Dateien, getrennt durch `;`.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "braucht ffmpeg, NVENC und echte Ausschnitte"]
+    async fn live_search_with_real_samples() {
+        let Ok(list) = std::env::var("BITCRIMP_TEST_SAMPLES") else {
+            return;
+        };
+        let ffmpeg = crate::media::tools::resolve_binary("", "ffmpeg").expect("ffmpeg");
+        let ffprobe = crate::media::tools::resolve_binary("", "ffprobe").expect("ffprobe");
+        let files: Vec<&str> = list.split(';').collect();
+        let probe = crate::media::ffprobe::probe_file(&ffprobe, Path::new(files[0])).await.unwrap();
+        let samples: Vec<Vec<u8>> = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
+        let set = RamSampleSet {
+            total_bytes: samples.iter().map(Vec::len).sum(),
+            samples,
+            sample_duration_secs: 10.0,
+        };
+        let encoder = ResolvedEncoder {
+            codec: VideoCodec::Av1,
+            backend: EncoderBackend::Nvenc,
+            ffmpeg_name: "av1_nvenc",
+        };
+        for (speed, protect) in [
+            (SearchSpeed::Fast, true),
+            (SearchSpeed::Balanced, true),
+            (SearchSpeed::Thorough, false),
+            (SearchSpeed::Thorough, true),
+        ] {
+            let settings = AppSettings {
+                search_speed: speed,
+                protect_weak_scenes: protect,
+                ..AppSettings::default()
+            };
+            let (_tx, mut rx) = watch::channel(false);
+            let started = Instant::now();
+            let outcome =
+                run_ram_crf_search(&ffmpeg, &set, encoder, &settings, false, &probe, &mut rx, |_| {})
+                    .await
+                    .unwrap();
+            let CrfSearchOutcome::Found(found) = outcome else {
+                panic!("kein CQ gefunden");
+            };
+            let tried: Vec<_> = found
+                .attempts
+                .iter()
+                .map(|a| format!("{}={:.2}", a.crf, a.vmaf.unwrap_or_default()))
+                .collect();
+            println!(
+                "{speed:?} Schutz={protect}: CQ {} VMAF {:.2} Größe {} in {:.0?} | {}",
+                found.best.crf,
+                found.best.vmaf.unwrap_or_default(),
+                found.best.predicted_encode_size,
+                started.elapsed(),
+                tried.join(" ")
+            );
+            assert!(found.best.vmaf.unwrap() >= settings.vmaf_target);
+        }
+    }
+
+    #[test]
+    fn refines_between_whole_steps() {
+        let next = |tried: &[(f64, f64)]| pick_refined_crf(0.25, 95.0, tried);
+        // Genau in der Mitte: 0,5 dazu.
+        assert_eq!(next(&[(30.0, 95.4), (31.0, 94.6)]), Some(30.5));
+        // Schon knapp am Ziel: kein Gewinn mehr möglich.
+        assert_eq!(next(&[(30.0, 95.1), (31.0, 94.3)]), None);
+        // Zwischenwert verfehlt: mit den engeren Grenzen weiter.
+        assert_eq!(next(&[(30.0, 95.6), (31.0, 94.9), (30.75, 94.95)]), Some(30.5));
+        // Nachbar darüber nie getestet oder Ziel nie erreicht: nichts zu verfeinern.
+        assert_eq!(next(&[(30.0, 95.4), (34.0, 93.0)]), None);
+        assert_eq!(next(&[(30.0, 94.0)]), None);
+        // Encoder mit ganzen Stufen
+        assert_eq!(pick_refined_crf(1.0, 95.0, &[(30.0, 95.4), (31.0, 94.6)]), None);
     }
 }

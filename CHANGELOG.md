@@ -4,6 +4,33 @@ All notable changes to **Bitcrimp** at a glance.
 
 ## [Unreleased]
 
+## [1.7.0] – 2026-12-22
+
+> A completely new look, slightly smaller files at the same quality target, and protection for single weak scenes.
+
+### ✨ Added
+- **New design:** Black with bright green, plus a matching light mode. Every page was rebuilt: slim navigation, larger numbers, calmer tables.
+- **New overview:** Shows what is running, what comes next, what was finished last, and how much space you save per day, week or month.
+- **Finer quality steps:** With the "Balanced" and "Thorough" sample search, Bitcrimp now also tries quarter steps (for example CQ 31.5). In a test with 12 real videos, files were 3 to 4% smaller on average and still met the quality target.
+- **Protect weak scenes:** The quality target is an average, so a single scene can look much worse. If one drops far below the target, Bitcrimp encodes the video at a slightly higher quality. On by default, can be turned off in the settings.
+
+### 🔧 Improved
+- **Settings:** One line per option with a short explanation. A bar at the bottom shows unsaved changes, with "Save" and "Discard".
+- **Workflow page:** Explains in six short steps what happens to a video, using your current settings.
+- **Narrow windows:** Cards and tables adapt to the window width.
+- **Simpler wording:** Dialogs, buttons and hints are shorter and avoid technical terms.
+- **Stereo note:** The small audio mode now says that 5.1 and 7.1 are turned into stereo.
+
+### 🐛 Fixed
+- **Dropping a single file:** Dragging one video into the window queued its whole folder. Now only that video is added.
+- **Replace mode looked harmless:** It was shown in green although it deletes originals. It is now marked in orange.
+- **Retrying a failed video:** Started the whole queue as well. If other videos are waiting, it is now only added to the queue.
+- **Unsaved settings:** Switching the language discarded them. They are now kept.
+- **DVD and Blu-ray folders:** Files deep inside such a folder were not recognized as part of a disc. They are now always left alone.
+- **Invalid numbers:** A wrong entry in the settings was silently ignored. It is now pointed out.
+- **Scroll position:** A new page now always starts at the top.
+- **Wrong sample count:** The settings promised 6 to 8 samples, but it is 3 to 8.
+
 ## [1.6.3] – 2026-12-22
 
 > A safety release: replacing originals is now much stricter, and quality is measured more accurately.

@@ -236,6 +236,22 @@ pub async fn resolve_active_encoder(
     Err(AppError::InvalidConfig(msg))
 }
 
+/// Kleinster Schritt, in dem der Encoder seinen Qualitätswert annimmt. NVENC, x264 und x265 können
+/// Kommastellen, SVT-AV1, Quick Sync und AMF nur ganze Zahlen.
+pub fn crf_step(encoder: ResolvedEncoder) -> f64 {
+    match (encoder.backend, encoder.codec) {
+        (EncoderBackend::Nvenc, _) => 0.25,
+        (EncoderBackend::Cpu | EncoderBackend::Auto, VideoCodec::Hevc | VideoCodec::H264) => 0.25,
+        _ => 1.0,
+    }
+}
+
+/// Qualitätswert als Encoder-Argument, auf die erlaubte Schrittweite gerundet.
+pub fn crf_arg(crf: f64, encoder: ResolvedEncoder) -> String {
+    let step = crf_step(encoder);
+    format!("{}", ((crf / step).round() * step).clamp(1.0, 63.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,5 +346,25 @@ mod tests {
             resolve_encoder_from_probes(VideoCodec::Av1, EncoderBackend::Nvenc, &amd);
         assert!(!missing_ok);
         assert_eq!(missing_res.ffmpeg_name, "av1_nvenc");
+    }
+
+    #[test]
+    fn decimal_quality_values_only_where_supported() {
+        let encoder = |codec, backend| ResolvedEncoder {
+            ffmpeg_name: ffmpeg_encoder_name(codec, backend),
+            codec,
+            backend,
+        };
+        let nvenc = encoder(VideoCodec::Av1, EncoderBackend::Nvenc);
+        assert_eq!(crf_arg(29.25, nvenc), "29.25");
+        assert_eq!(crf_arg(29.0, nvenc), "29");
+        assert_eq!(crf_arg(23.5, encoder(VideoCodec::Hevc, EncoderBackend::Cpu)), "23.5");
+        for ganz in [
+            encoder(VideoCodec::Av1, EncoderBackend::Cpu),
+            encoder(VideoCodec::Av1, EncoderBackend::Qsv),
+            encoder(VideoCodec::Hevc, EncoderBackend::Amf),
+        ] {
+            assert_eq!(crf_arg(29.25, ganz), "29");
+        }
     }
 }

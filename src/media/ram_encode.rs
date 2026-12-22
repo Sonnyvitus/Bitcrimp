@@ -428,7 +428,7 @@ pub fn build_ffmpeg_pipe_encode_args(
         pix_fmt.to_string(),
     ]);
 
-    let crf_int = crf.round().clamp(1.0, 63.0) as i32;
+    let crf_value = crate::media::encoders::crf_arg(crf, encoder);
     match encoder.backend {
         EncoderBackend::Nvenc => {
             let preset = match settings.encoder_profile {
@@ -458,7 +458,7 @@ pub fn build_ffmpeg_pipe_encode_args(
                 "-rc".to_string(),
                 "vbr".to_string(),
                 "-cq".to_string(),
-                crf_int.to_string(),
+                crf_value.clone(),
                 "-b:v".to_string(),
                 "0".to_string(),
             ]);
@@ -472,7 +472,7 @@ pub fn build_ffmpeg_pipe_encode_args(
                 "-preset".to_string(),
                 preset.to_string(),
                 "-global_quality".to_string(),
-                crf_int.to_string(),
+                crf_value.clone(),
             ]);
             if settings.encoder_profile == EncoderProfile::Uhq {
                 if matches!(encoder.codec, VideoCodec::Av1 | VideoCodec::Hevc) {
@@ -494,9 +494,9 @@ pub fn build_ffmpeg_pipe_encode_args(
                 "-rc".to_string(),
                 "cqp".to_string(),
                 "-qp_i".to_string(),
-                crf_int.to_string(),
+                crf_value.clone(),
                 "-qp_p".to_string(),
-                crf_int.to_string(),
+                crf_value.clone(),
             ]);
         }
         EncoderBackend::Cpu | EncoderBackend::Auto => {
@@ -510,7 +510,7 @@ pub fn build_ffmpeg_pipe_encode_args(
                 "-preset".to_string(),
                 preset.to_string(),
                 "-crf".to_string(),
-                crf_int.to_string(),
+                crf_value.clone(),
             ]);
         }
     }

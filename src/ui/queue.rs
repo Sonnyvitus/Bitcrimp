@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Local};
 use iced::widget::{
     Column, Row, Space, button, checkbox, column, container, pick_list, row, text, text_input,
+    toggler,
 };
 use iced::widget::text::Wrapping;
 use iced::{Alignment, Element, Length};
@@ -13,16 +14,19 @@ use crate::models::{
     WatchedFolder,
 };
 use crate::ui::i18n::{
-    format_mb, format_resolution, format_status_note, format_step_label, pick,
+    format_decimal, format_size_short, format_status_note, format_step_label, pick,
 };
 use crate::ui::icons::{Icon, render_icon};
 use crate::ui::theme::{
-    MONO_FONT, PaletteTokens, Tone, card_style, checkbox_style, danger_button_style,
+    CARD_GAP, PaletteTokens, TEXT_BODY, TEXT_HEAD, TEXT_SMALL, Tone, card_style, checkbox_style,
     dropzone_card_style, icon_button_style, link_button_style, menu_style, pick_list_style,
-    primary_button_style, secondary_button_style, subtle_card_style, table_header_style,
-    table_row_style, text_input_style,
+    primary_button_style, secondary_button_style, subtle_card_style, table_row_style,
+    text_input_style, toggler_style,
 };
-use crate::ui::widgets::{badge, pagination_bar, progress_bar, tooltip_wrap};
+use crate::ui::widgets::{
+    action_button, badge, divider, heading, icon_action, muted, page_header, pagination_bar,
+    progress_bar, segments, sort_header, tooltip_wrap,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueueStatusFilter {
@@ -32,19 +36,13 @@ pub enum QueueStatusFilter {
 }
 
 impl QueueStatusFilter {
-    pub fn label(self, lang: AppLanguage, total: usize) -> String {
+    pub fn label(self, lang: AppLanguage) -> &'static str {
         match self {
-            Self::All => format!("{} ({total})", pick(lang, "Alle", "All")),
-            Self::Pending => pick(lang, "Wartend", "Queued").to_string(),
-            Self::Active => pick(lang, "Aktiv", "Active").to_string(),
+            Self::All => pick(lang, "Alle", "All"),
+            Self::Pending => pick(lang, "Wartend", "Waiting"),
+            Self::Active => pick(lang, "In Arbeit", "In progress"),
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FilterChoice {
-    pub filter: QueueStatusFilter,
-    pub label_str: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -124,7 +122,6 @@ pub enum QueueMsg {
     WatchToggleOnStartup(bool),
     WatchToggleAutoStart(bool),
     DismissWatchReport,
-    OpenHistory,
     QueryChanged(String),
     StatusFilterChanged(QueueStatusFilter),
     ToggleSort(QueueSortField),
@@ -167,15 +164,6 @@ pub fn status_tone(status: QueueStatus) -> Tone {
         | QueueStatus::Verifying
         | QueueStatus::CopyingBack => Tone::Accent,
         QueueStatus::Pending => Tone::Neutral,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FilterOption(QueueStatusFilter, String);
-
-impl std::fmt::Display for FilterOption {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.1)
     }
 }
 
@@ -246,42 +234,24 @@ fn watched_folders_card<'a>(
     let toggle_header_btn = button(
         row![
             render_icon(chevron, 14.0, tokens.text_muted),
-            text(pick(lang, "Überwachte Ordner", "Watched Folders"))
-                .size(13)
-                .color(tokens.text),
+            heading(pick(lang, "Überwachte Ordner", "Watched folders"), tokens),
             badge(status_label, status_tone, tokens),
         ]
         .spacing(8)
         .align_y(Alignment::Center),
     )
-    .padding([4, 6])
+    .padding([4, 0])
     .style(link_button_style(tokens))
     .on_press(QueueMsg::ToggleWatchExpanded);
 
-    let mut check_now_btn = button(
-        row![
-            render_icon(Icon::Refresh, 12.0, tokens.text),
-            text(pick(lang, "Jetzt prüfen", "Check now")).size(12),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-    )
-    .padding([5, 10])
-    .style(secondary_button_style(tokens));
+    let mut check_now_btn = action_button(Icon::Refresh, pick(lang, "Jetzt prüfen", "Check now"), tokens.text)
+        .style(secondary_button_style(tokens));
     if !busy && enabled_count > 0 {
         check_now_btn = check_now_btn.on_press(QueueMsg::WatchScanAllNow);
     }
 
-    let mut add_folder_btn = button(
-        row![
-            render_icon(Icon::FolderPlus, 12.0, tokens.text),
-            text(pick(lang, "Ordner hinzufügen", "Add folder")).size(12),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-    )
-    .padding([5, 10])
-    .style(secondary_button_style(tokens));
+    let mut add_folder_btn = action_button(Icon::FolderPlus, pick(lang, "Ordner hinzufügen", "Add folder"), tokens.text)
+        .style(secondary_button_style(tokens));
     if !busy {
         add_folder_btn = add_folder_btn.on_press(QueueMsg::WatchChooseFolders);
     }
@@ -348,8 +318,8 @@ fn watched_folders_card<'a>(
         card_col = card_col.push(
             container(
                 row![
-                    text(msg).size(11).color(tone_color).width(Length::Fill),
-                    button(render_icon(Icon::X, 12.0, tokens.text_muted))
+                    text(msg).size(TEXT_SMALL).color(tone_color).width(Length::Fill),
+                    button(render_icon(Icon::X, 15.0, tokens.text_muted))
                         .padding(3)
                         .style(icon_button_style(tokens))
                         .on_press(QueueMsg::DismissWatchReport),
@@ -358,7 +328,7 @@ fn watched_folders_card<'a>(
                 .align_y(Alignment::Center),
             )
             .width(Length::Fill)
-            .padding([6, 10])
+            .padding([8, 12])
             .style(subtle_card_style(tokens)),
         );
     }
@@ -394,10 +364,10 @@ fn watched_folders_card<'a>(
             });
 
         let auto_start_help = tooltip_wrap(
-            render_icon(Icon::HelpCircle, 13.0, tokens.text_muted),
+            render_icon(Icon::HelpCircle, 15.0, tokens.text_muted),
             pick(
                 lang,
-                "Startet die Verarbeitung automatisch, sobald die Überwachung neue Videos in die Warteschlange einreiht.",
+                "Startet die Verarbeitung automatisch, sobald die Überwachung neue Videos in die Liste setzt.",
                 "Automatically starts processing whenever folder watching queues new videos.",
             ),
             tokens,
@@ -405,33 +375,36 @@ fn watched_folders_card<'a>(
 
         let controls_bar = container(
             row![
-                checkbox(settings.watch_enabled)
+                toggler(settings.watch_enabled)
                     .label(pick(lang, "Automatisch überwachen", "Auto-watch"))
-                    .size(15)
-                    .text_size(12)
-                    .style(checkbox_style(tokens))
+                    .size(20)
+                    .spacing(8)
+                    .text_size(TEXT_BODY)
+                    .style(toggler_style(tokens))
                     .on_toggle(QueueMsg::WatchToggleEnabled),
                 pick_list(
                     interval_choices,
                     Some(selected_interval),
                     |opt: WatchIntervalOption| QueueMsg::WatchIntervalChanged(opt.0),
                 )
-                .text_size(12)
+                .text_size(TEXT_BODY)
                 .padding([4, 8])
                 .style(pick_list_style(tokens))
                 .menu_style(menu_style(tokens)),
-                checkbox(settings.watch_scan_on_startup)
+                toggler(settings.watch_scan_on_startup)
                     .label(pick(lang, "Beim Start prüfen", "Check on startup"))
-                    .size(15)
-                    .text_size(12)
-                    .style(checkbox_style(tokens))
+                    .size(20)
+                    .spacing(8)
+                    .text_size(TEXT_BODY)
+                    .style(toggler_style(tokens))
                     .on_toggle(QueueMsg::WatchToggleOnStartup),
                 row![
-                    checkbox(settings.watch_auto_start)
-                        .label(pick(lang, "Automatisch starten", "Auto-start"))
-                        .size(15)
-                        .text_size(12)
-                        .style(checkbox_style(tokens))
+                    toggler(settings.watch_auto_start)
+                    .label(pick(lang, "Automatisch starten", "Auto-start"))
+                    .size(20)
+                    .spacing(8)
+                    .text_size(TEXT_BODY)
+                    .style(toggler_style(tokens))
                         .on_toggle(QueueMsg::WatchToggleAutoStart),
                     auto_start_help,
                 ]
@@ -458,16 +431,16 @@ fn watched_folders_card<'a>(
             &state.watch_input,
         )
         .on_input(QueueMsg::WatchInputChanged)
-        .size(12)
-        .padding([6, 9])
+        .size(TEXT_BODY)
+        .padding([8, 12])
         .width(Length::Fill)
         .style(text_input_style(tokens));
         if can_add_input {
             watch_input = watch_input.on_submit(QueueMsg::WatchAddInputSubmit);
         }
 
-        let mut add_input_btn = button(text(pick(lang, "Eintragen", "Add")).size(12))
-            .padding([6, 12])
+        let mut add_input_btn = button(text(pick(lang, "Eintragen", "Add")).size(TEXT_BODY))
+            .padding([8, 12])
             .style(secondary_button_style(tokens));
         if can_add_input {
             add_input_btn = add_input_btn.on_press(QueueMsg::WatchAddInputSubmit);
@@ -487,14 +460,14 @@ fn watched_folders_card<'a>(
                     "Noch keine überwachten Ordner eingetragen. Bereits verarbeitete Videos, erzeugte Ausgaben, Einträge auf der Merkliste sowie gerade noch kopierte Dateien werden automatisch übersprungen.",
                     "No watched folders added yet. Already processed videos, generated outputs, skip-list entries, and files still being written are skipped automatically.",
                 ))
-                .size(11)
+                .size(TEXT_SMALL)
                 .color(tokens.text_muted),
             );
         } else {
             let mut list_col = Column::new().spacing(6);
             for folder in watched_folders {
                 let status_text: Element<'a, QueueMsg> = if let Some(err) = &folder.last_error {
-                    text(err.as_str()).size(11).color(tokens.status_err).into()
+                    text(err.as_str()).size(TEXT_SMALL).color(tokens.status_err).into()
                 } else if let Some(ts) = &folder.last_scanned_at {
                     let time_str = format_local_time_short(ts);
                     let summary = if folder.last_new_count > 0 {
@@ -515,10 +488,10 @@ fn watched_folders_card<'a>(
                             pick(lang, "Videos", "videos"),
                         )
                     };
-                    text(summary).size(11).color(tokens.text_muted).into()
+                    text(summary).size(TEXT_SMALL).color(tokens.text_muted).into()
                 } else {
                     text(pick(lang, "Noch nicht geprüft", "Not checked yet"))
-                        .size(11)
+                        .size(TEXT_SMALL)
                         .color(tokens.text_muted)
                         .into()
                 };
@@ -528,35 +501,34 @@ fn watched_folders_card<'a>(
                 let folder_id_remove = folder.id.clone();
                 let folder_path_open = folder.path.clone();
 
-                let mut scan_one_btn = button(render_icon(Icon::Refresh, 13.0, tokens.text_muted))
+                let mut scan_one_btn = button(render_icon(Icon::Refresh, 15.0, tokens.text_muted))
                     .padding(4)
                     .style(icon_button_style(tokens));
                 if !busy {
                     scan_one_btn = scan_one_btn.on_press(QueueMsg::WatchScanFolderNow(folder_id_scan));
                 }
 
-                let open_btn = button(render_icon(Icon::FolderOpen, 13.0, tokens.text_muted))
+                let open_btn = button(render_icon(Icon::FolderOpen, 15.0, tokens.text_muted))
                     .padding(4)
                     .style(icon_button_style(tokens))
                     .on_press(QueueMsg::RevealPath(folder_path_open));
 
-                let remove_btn = button(render_icon(Icon::Trash, 13.0, tokens.status_err))
+                let remove_btn = button(render_icon(Icon::Trash, 15.0, tokens.text_muted))
                     .padding(4)
                     .style(icon_button_style(tokens))
                     .on_press(QueueMsg::WatchRemoveFolder(folder_id_remove));
 
                 let row_content = row![
-                    checkbox(folder.enabled)
-                        .size(15)
-                        .style(checkbox_style(tokens))
+                    toggler(folder.enabled)
+                        .size(20)
+                        .style(toggler_style(tokens))
                         .on_toggle(move |val| QueueMsg::WatchToggleFolder(
                             folder_id_toggle.clone(),
                             val
                         )),
                     column![
                         text(&folder.path)
-                            .size(12)
-                            .font(MONO_FONT)
+                            .size(TEXT_BODY)
                             .color(if folder.enabled {
                                 tokens.text
                             } else {
@@ -592,7 +564,7 @@ fn watched_folders_card<'a>(
                 list_col = list_col.push(
                     container(row_content)
                         .width(Length::Fill)
-                        .padding([7, 10])
+                        .padding([10, 12])
                         .style(subtle_card_style(tokens)),
                 );
             }
@@ -602,10 +574,13 @@ fn watched_folders_card<'a>(
 
     container(card_col)
         .width(Length::Fill)
-        .padding([10, 14])
+        .padding([12, 16])
         .style(card_style(tokens))
         .into()
 }
+
+/// Platz für alle Symbol-Knöpfe einer Zeile.
+const ACTIONS_WIDTH: f32 = 164.0;
 
 #[allow(clippy::too_many_arguments)]
 pub fn view<'a>(
@@ -621,100 +596,105 @@ pub fn view<'a>(
     output_path_by_source: &'a HashMap<String, String>,
     active_workers: &'a [ActiveWorkerSnapshot],
     anim_phase: f32,
+    width: f32,
     lang: AppLanguage,
     tokens: PaletteTokens,
 ) -> Element<'a, QueueMsg> {
     // Die DB kennt während der Verarbeitung nur „Analysiert“ (SSD-schonend wird nur der Start
     // gespeichert). Der echte Schritt kommt live aus dem Scheduler.
-    let live_step: HashMap<&str, (QueueStatus, Option<i32>)> = active_workers
+    let live_step: HashMap<&str, QueueStatus> = active_workers
         .iter()
-        .map(|w| (w.job_id.as_str(), (w.step, w.determined_cq)))
+        .map(|w| (w.job_id.as_str(), w.step))
         .collect();
     let status_of = |j: &QueueJob| -> QueueStatus {
-        live_step.get(j.id.as_str()).map(|(s, _)| *s).unwrap_or(j.status)
+        live_step.get(j.id.as_str()).copied().unwrap_or(j.status)
     };
-    let pick_btn_label = if scanning {
-        pick(lang, "Scanne Ordner...", "Scanning folders...")
-    } else {
-        pick(lang, "Ordner wählen", "Choose Folder")
-    };
-
-    let mut choose_btn = button(
-        row![
-            render_icon(Icon::FolderPlus, 13.0, tokens.accent_fg),
-            text(pick_btn_label).size(12),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
+    let choose_btn = action_button(
+        Icon::FolderPlus,
+        if scanning {
+            pick(lang, "Suche läuft...", "Searching...")
+        } else {
+            pick(lang, "Ordner wählen", "Choose folder")
+        },
+        tokens.accent_fg,
     )
-    .padding([6, 12])
-    .style(primary_button_style(tokens));
-    if !scanning {
-        choose_btn = choose_btn.on_press(QueueMsg::ChooseFolders);
-    }
+    .style(primary_button_style(tokens))
+    .on_press_maybe((!scanning).then_some(QueueMsg::ChooseFolders));
 
     let can_scan_unc = !scanning && !state.unc_input.trim().is_empty();
-    let mut unc_scan_btn = button(text(pick(lang, "Scannen", "Scan")).size(12))
-        .padding([6, 12])
-        .style(secondary_button_style(tokens));
-    if can_scan_unc {
-        unc_scan_btn = unc_scan_btn.on_press(QueueMsg::ScanUncSubmit);
-    }
-
-    let mut unc_input = text_input(r"\\NAS\Filme\4K", &state.unc_input)
-        .on_input(QueueMsg::UncInputChanged)
-        .size(12)
-        .padding([6, 9])
-        .width(Length::Fixed(240.0))
-        .style(text_input_style(tokens));
-    if can_scan_unc {
-        unc_input = unc_input.on_submit(QueueMsg::ScanUncSubmit);
-    }
-
-    let header = container(
-        column![
-            row![
-                column![
-                    text(pick(lang, "Warteschlange", "Queue"))
-                        .size(16)
-                        .color(tokens.text),
-                    text(pick(
-                        lang,
-                        "Ordner per Dialog, Pfad-Eingabe oder Drag & Drop (auch mehrere Ordner) hinzufügen.",
-                        "Add folders via dialog, path input, or drag & drop (multiple folders supported)."
-                    ))
-                    .size(12)
-                    .color(tokens.text_muted),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                row![choose_btn, unc_input, unc_scan_btn]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-            if state.is_drag_over {
-                Element::from(
-                    text(pick(
-                        lang,
-                        "Ordner loslassen, um sie sofort zu scannen...",
-                        "Drop folders here to scan immediately...",
-                    ))
-                    .size(12)
-                    .color(tokens.accent),
-                )
-            } else {
-                Element::from(Space::new().height(0))
-            },
-        ]
-        .spacing(6),
+    let unc_input = text_input(
+        pick(lang, r"oder Pfad: \\NAS\Filme", r"or path: \\NAS\Movies"),
+        &state.unc_input,
     )
-    .width(Length::Fill)
-    .padding([12, 16])
-    .style(dropzone_card_style(tokens, state.is_drag_over));
+    .on_input(QueueMsg::UncInputChanged)
+    .on_submit_maybe(can_scan_unc.then_some(QueueMsg::ScanUncSubmit))
+    .size(TEXT_BODY)
+    .padding([9, 12])
+    .width(Length::Fixed(220.0))
+    .style(text_input_style(tokens));
 
-    let mut root = Column::new().spacing(14).push(header).push(
+    let mut header_actions = row![unc_input].spacing(8).align_y(Alignment::Center);
+    if can_scan_unc {
+        header_actions = header_actions.push(
+            button(text(pick(lang, "Hinzufügen", "Add")).size(TEXT_BODY))
+                .padding([9, 14])
+                .style(secondary_button_style(tokens))
+                .on_press(QueueMsg::ScanUncSubmit),
+        );
+    }
+
+    let active_count = jobs.iter().filter(|j| is_active_status(status_of(j))).count();
+    let number = |n: usize| format_decimal(n as f64, 0, lang);
+    let subtitle = if jobs.is_empty() {
+        pick(
+            lang,
+            "Ziehe Ordner oder Videos einfach ins Fenster.",
+            "Just drag folders or videos into the window.",
+        )
+        .to_string()
+    } else {
+        match lang {
+            AppLanguage::De => format!(
+                "{} warten, {} in Arbeit. Fertige Videos stehen im Verlauf.",
+                number(jobs.len() - active_count),
+                number(active_count)
+            ),
+            AppLanguage::En => format!(
+                "{} waiting, {} in progress. Finished videos move to History.",
+                number(jobs.len() - active_count),
+                number(active_count)
+            ),
+        }
+    };
+    let mut header = Column::new().spacing(12).push(page_header(
+        pick(lang, "Liste", "Queue"),
+        muted(subtitle, tokens),
+        header_actions.push(choose_btn),
+        tokens,
+    ));
+    if state.is_drag_over {
+        header = header.push(
+            container(
+                row![
+                    render_icon(Icon::FolderPlus, 20.0, tokens.accent),
+                    text(pick(
+                        lang,
+                        "Loslassen, um alles in die Liste aufzunehmen",
+                        "Drop to add everything to the queue",
+                    ))
+                    .size(TEXT_HEAD)
+                    .color(tokens.accent),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
+            )
+            .center_x(Length::Fill)
+            .padding(28)
+            .style(dropzone_card_style(tokens, true)),
+        );
+    }
+
+    let mut root = Column::new().spacing(CARD_GAP).push(header).push(
         watched_folders_card(
             state,
             watched_folders,
@@ -789,11 +769,10 @@ pub fn view<'a>(
             container(
                 column![
                     row![
-                        text(title_text).size(12).color(tokens.text),
+                        text(title_text).size(TEXT_BODY).color(tokens.text),
                         Space::new().width(Length::Fill),
                         text(right_text)
-                            .size(12)
-                            .font(MONO_FONT)
+                            .size(TEXT_BODY)
                             .color(tokens.text_muted),
                     ]
                     .align_y(Alignment::Center),
@@ -806,19 +785,17 @@ pub fn view<'a>(
                     ),
                     row![
                         text(format!("{} {cur_file}", pick(lang, "Aktuell:", "Current:")))
-                            .size(11)
+                            .size(TEXT_SMALL)
                             .color(tokens.text_muted)
                             .width(Length::Fill),
                         text(counts)
-                            .size(11)
-                            .font(MONO_FONT)
+                            .size(TEXT_SMALL)
                             .color(tokens.text_muted),
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),
                     text(&prog.folder_path)
-                        .size(11)
-                        .font(MONO_FONT)
+                        .size(TEXT_SMALL)
                         .color(tokens.text_muted),
                 ]
                 .spacing(6),
@@ -880,10 +857,9 @@ pub fn view<'a>(
                 row![
                     column![
                         text(format!("Scan: {}", rep.folder_path))
-                            .size(12)
-                            .font(MONO_FONT)
+                            .size(TEXT_BODY)
                             .color(tokens.text),
-                        text(details).size(11).color(tokens.text_muted),
+                        text(details).size(TEXT_SMALL).color(tokens.text_muted),
                     ]
                     .spacing(3)
                     .width(Length::Fill),
@@ -901,106 +877,12 @@ pub fn view<'a>(
         );
     }
 
-    // Status-Übersicht, wenn Jobs offen sind
-    if !jobs.is_empty() {
-        let mut waiting = 0_usize;
-        let mut analyzing = 0_usize;
-        let mut transcoding = 0_usize;
-        for j in jobs {
-            let cq_known = live_step
-                .get(j.id.as_str())
-                .and_then(|(_, cq)| *cq)
-                .or(j.determined_cq)
-                .is_some();
-            match status_of(j) {
-                QueueStatus::Pending | QueueStatus::Paused => waiting += 1,
-                QueueStatus::Analyzing => analyzing += 1,
-                QueueStatus::Staging if !cq_known => analyzing += 1,
-                QueueStatus::Staging
-                | QueueStatus::Encoding
-                | QueueStatus::Verifying
-                | QueueStatus::CopyingBack => transcoding += 1,
-                _ => {}
-            }
-        }
-
-        let stat_box = |label: &str, count: usize, color: iced::Color| {
-            container(
-                column![
-                    text(label.to_string()).size(11).color(tokens.text_muted),
-                    text(count.to_string())
-                        .size(17)
-                        .font(MONO_FONT)
-                        .color(color),
-                ]
-                .spacing(2),
-            )
-            .width(Length::Fill)
-            .padding([8, 12])
-            .style(card_style(tokens))
-        };
-
-        root = root.push(
-            container(
-                column![
-                    row![
-                        column![
-                            text(match lang {
-                                AppLanguage::De => format!("Noch offen: {} Videos", jobs.len()),
-                                AppLanguage::En => format!("Remaining: {} videos", jobs.len()),
-                            })
-                            .size(13)
-                            .color(tokens.text),
-                            text(pick(
-                                lang,
-                                "Fertige, übersprungene und fehlgeschlagene Videos wandern automatisch in den Verlauf. Auflösung & Codec werden per Just-in-Time-Analyse vor dem Transcode geprüft.",
-                                "Finished, skipped, and failed videos move to History automatically. Resolution & codec are checked just-in-time right before transcoding."
-                            ))
-                            .size(11)
-                            .color(tokens.text_muted),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill),
-                        button(text(pick(lang, "Zum Verlauf", "Open History")).size(12))
-                            .padding([5, 10])
-                            .style(secondary_button_style(tokens))
-                            .on_press(QueueMsg::OpenHistory),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                    row![
-                        stat_box(
-                            pick(lang, "Verbleibend (Wartend)", "Remaining (Queued)"),
-                            waiting,
-                            tokens.text,
-                        ),
-                        stat_box(
-                            pick(lang, "In Voranalyse", "Pre-Analyzing"),
-                            analyzing,
-                            tokens.accent,
-                        ),
-                        stat_box(
-                            pick(lang, "Im Transcode", "Transcoding"),
-                            transcoding,
-                            tokens.status_ok,
-                        ),
-                    ]
-                    .spacing(10)
-                    .width(Length::Fill),
-                ]
-                .spacing(8),
-            )
-            .width(Length::Fill)
-            .padding(12)
-            .style(card_style(tokens)),
-        );
-    }
-
     // Filtern & Sortieren
     let q_lower = state.query.trim().to_lowercase();
-    let mut filtered: Vec<&QueueJob> = jobs
+    let mut filtered: Vec<(usize, &QueueJob)> = jobs
         .iter()
-        .filter(|j| {
+        .enumerate()
+        .filter(|(_, j)| {
             let status_ok = match state.status_filter {
                 QueueStatusFilter::All => true,
                 QueueStatusFilter::Pending => j.status == QueueStatus::Pending,
@@ -1022,12 +904,10 @@ pub fn view<'a>(
         })
         .collect();
 
-    filtered.sort_by(|a, b| {
+    filtered.sort_by(|(pos_a, a), (pos_b, b)| {
         let ord = match state.sort_field {
-            QueueSortField::Order => b
-                .priority
-                .cmp(&a.priority)
-                .then_with(|| a.sort_order.cmp(&b.sort_order)),
+            // Die Datenbank liefert die Liste schon in der Reihenfolge der Bearbeitung.
+            QueueSortField::Order => pos_a.cmp(pos_b),
             QueueSortField::Name => a
                 .file_name
                 .to_lowercase()
@@ -1050,7 +930,7 @@ pub fn view<'a>(
     let total_pages = total_filtered.div_ceil(state.page_size).max(1);
     let safe_page = state.page.clamp(1, total_pages);
     let start_idx = (safe_page - 1) * state.page_size;
-    let visible_slice: Vec<&QueueJob> = filtered
+    let visible_slice: Vec<(usize, &QueueJob)> = filtered
         .into_iter()
         .skip(start_idx)
         .take(state.page_size)
@@ -1058,6 +938,7 @@ pub fn view<'a>(
 
     let selectable_visible_ids: Vec<String> = visible_slice
         .iter()
+        .map(|(_, j)| j)
         .filter(|j| !is_active_status(j.status))
         .map(|j| j.id.clone())
         .collect();
@@ -1088,42 +969,25 @@ pub fn view<'a>(
 
     let deletable_total_count = jobs.iter().filter(|j| !is_active_status(j.status)).count();
 
-    let filter_options = vec![
-        FilterOption(
-            QueueStatusFilter::All,
-            QueueStatusFilter::All.label(lang, jobs.len()),
-        ),
-        FilterOption(
-            QueueStatusFilter::Pending,
-            QueueStatusFilter::Pending.label(lang, jobs.len()),
-        ),
-        FilterOption(
-            QueueStatusFilter::Active,
-            QueueStatusFilter::Active.label(lang, jobs.len()),
-        ),
-    ];
-    let current_filter_opt = filter_options
-        .iter()
-        .find(|o| o.0 == state.status_filter)
-        .cloned();
-
     let mut toolbar = row![
         text_input(
-            pick(lang, "Dateiname oder Pfad suchen...", "Search filename or path..."),
+            pick(lang, "Name oder Ordner suchen", "Search name or folder"),
             &state.query,
         )
         .on_input(QueueMsg::QueryChanged)
-        .size(12)
-        .padding([6, 9])
+        .size(TEXT_BODY)
+        .padding([9, 12])
         .width(Length::Fixed(240.0))
         .style(text_input_style(tokens)),
-        pick_list(filter_options, current_filter_opt, |opt| {
-            QueueMsg::StatusFilterChanged(opt.0)
-        })
-        .text_size(12)
-        .padding([6, 10])
-        .style(pick_list_style(tokens))
-        .menu_style(menu_style(tokens)),
+        segments(
+            [QueueStatusFilter::All, QueueStatusFilter::Pending, QueueStatusFilter::Active]
+                .into_iter()
+                .map(|f| (f, f.label(lang).to_string()))
+                .collect(),
+            state.status_filter,
+            QueueMsg::StatusFilterChanged,
+            tokens,
+        ),
         Space::new().width(Length::Fill),
     ]
     .spacing(8)
@@ -1133,47 +997,29 @@ pub fn view<'a>(
         let n = movable_selected_ids.len();
         toolbar = toolbar
             .push(tooltip_wrap(
-                button(
-                    row![
-                        render_icon(Icon::ArrowUpToLine, 13.0, tokens.text),
-                        text(match lang {
+                action_button(Icon::ArrowUpToLine, match lang {
                             AppLanguage::De => format!("Nach vorne ({n})"),
-                            AppLanguage::En => format!("Move to Front ({n})"),
-                        })
-                        .size(12),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 10])
+                            AppLanguage::En => format!("To front ({n})"),
+                        }, tokens.text)
                 .style(secondary_button_style(tokens))
                 .on_press(QueueMsg::MoveSelectedToFront(movable_selected_ids.clone())),
                 pick(
                     lang,
-                    "Ausgewählte Videos ganz an den Anfang der Warteschlange verschieben",
+                    "Ausgewählte Videos ganz an den Anfang der Liste setzen",
                     "Move selected videos to the front of the queue",
                 ),
                 tokens,
             ))
             .push(tooltip_wrap(
-                button(
-                    row![
-                        render_icon(Icon::ArrowDownToLine, 13.0, tokens.text),
-                        text(match lang {
+                action_button(Icon::ArrowDownToLine, match lang {
                             AppLanguage::De => format!("Nach hinten ({n})"),
-                            AppLanguage::En => format!("Move to Back ({n})"),
-                        })
-                        .size(12),
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center),
-                )
-                .padding([5, 10])
+                            AppLanguage::En => format!("To back ({n})"),
+                        }, tokens.text)
                 .style(secondary_button_style(tokens))
                 .on_press(QueueMsg::MoveSelectedToBack(movable_selected_ids)),
                 pick(
                     lang,
-                    "Ausgewählte Videos ganz ans Ende der Warteschlange verschieben",
+                    "Ausgewählte Videos ganz ans Ende der Liste setzen",
                     "Move selected videos to the back of the queue",
                 ),
                 tokens,
@@ -1183,57 +1029,32 @@ pub fn view<'a>(
     if !retryable_selected_ids.is_empty() {
         let n = retryable_selected_ids.len();
         toolbar = toolbar.push(
-            button(
-                row![
-                    render_icon(Icon::RotateCcw, 13.0, tokens.text),
-                    text(match lang {
+            action_button(Icon::RotateCcw, match lang {
                         AppLanguage::De => format!("Auswahl erneut versuchen ({n})"),
                         AppLanguage::En => format!("Retry Selected ({n})"),
-                    })
-                    .size(12),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 10])
-            .style(secondary_button_style(tokens))
+                    }, tokens.text)
+                .style(secondary_button_style(tokens))
             .on_press(QueueMsg::RetrySelected(retryable_selected_ids)),
         );
     }
 
+    let removable_count = removable_selected_ids.len();
     if !removable_selected_ids.is_empty() {
         let n = removable_selected_ids.len();
         toolbar = toolbar.push(
-            button(
-                row![
-                    render_icon(Icon::Trash, 13.0, tokens.status_err),
-                    text(match lang {
-                        AppLanguage::De => format!("Auswahl entfernen ({n})"),
-                        AppLanguage::En => format!("Remove Selected ({n})"),
-                    })
-                    .size(12),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 10])
-            .style(danger_button_style(tokens))
+            action_button(Icon::Trash, match lang {
+                        AppLanguage::De => format!("Entfernen ({n})"),
+                        AppLanguage::En => format!("Remove ({n})"),
+                    }, tokens.text)
+                .style(secondary_button_style(tokens))
             .on_press(QueueMsg::RemoveSelected(removable_selected_ids)),
         );
     }
 
-    if deletable_total_count > 0 {
+    if deletable_total_count > 0 && removable_count == 0 {
         toolbar = toolbar.push(
-            button(
-                row![
-                    render_icon(Icon::Trash, 13.0, tokens.status_err),
-                    text(pick(lang, "Warteschlange leeren", "Clear Queue")).size(12),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 10])
-            .style(danger_button_style(tokens))
+            action_button(Icon::Trash, pick(lang, "Liste leeren", "Clear queue"), tokens.text)
+                .style(secondary_button_style(tokens))
             .on_press(QueueMsg::RequestClearQueue(deletable_total_count)),
         );
     }
@@ -1247,56 +1068,42 @@ pub fn view<'a>(
             .all(|id| state.selected_ids.contains(id));
 
     let sort_btn = |label: &'static str, field: QueueSortField| {
-        let suffix = if state.sort_field == field {
-            match state.sort_dir {
-                SortDir::Asc => " ▲",
-                SortDir::Desc => " ▼",
-            }
-        } else {
-            ""
-        };
-        button(text(format!("{label}{suffix}")).size(12))
-            .padding([2, 4])
-            .style(link_button_style(tokens))
-            .on_press(QueueMsg::ToggleSort(field))
+        sort_header(
+            label,
+            (state.sort_field == field).then_some(state.sort_dir == SortDir::Asc),
+            QueueMsg::ToggleSort(field),
+            tokens,
+        )
     };
+    let show_codec = width >= 960.0;
+    let col = |content: Element<'a, QueueMsg>, w: f32| container(content).width(Length::Fixed(w));
 
+    let mut table_header = row![
+        col(
+            checkbox(all_visible_selected)
+                .on_toggle(move |_| QueueMsg::ToggleSelectAll(selectable_visible_ids.clone()))
+                .size(16)
+                .style(checkbox_style(tokens))
+                .into(),
+            24.0
+        ),
+        col(sort_btn(pick(lang, "Nr.", "No."), QueueSortField::Order), 52.0),
+        container(sort_btn(pick(lang, "Datei", "File"), QueueSortField::Name)).width(Length::Fill),
+        col(sort_btn(pick(lang, "Bild", "Picture"), QueueSortField::Resolution), 72.0),
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    if show_codec {
+        table_header = table_header.push(col(muted("Codec", tokens), 64.0));
+    }
     let table_header = container(
-        row![
-            container(
-                checkbox(all_visible_selected)
-                    .on_toggle(move |_| QueueMsg::ToggleSelectAll(selectable_visible_ids.clone()))
-                    .size(14)
-                    .style(crate::ui::theme::checkbox_style(tokens)),
-            )
-            .width(Length::Fixed(28.0)),
-            container(sort_btn(pick(lang, "Datei", "File"), QueueSortField::Name))
-                .width(Length::FillPortion(4)),
-            container(sort_btn(
-                pick(lang, "Auflösung", "Resolution"),
-                QueueSortField::Resolution
-            ))
-            .width(Length::FillPortion(2)),
-            container(text("Codec").size(12).color(tokens.text_muted))
-                .width(Length::Fixed(70.0)),
-            container(sort_btn(pick(lang, "Größe", "Size"), QueueSortField::Size))
-                .width(Length::Fixed(86.0)),
-            container(sort_btn(
-                pick(lang, "Reihenfolge", "Order"),
-                QueueSortField::Order
-            ))
-            .width(Length::Fixed(96.0)),
-            container(text("Status").size(12).color(tokens.text_muted))
-                .width(Length::Fixed(116.0)),
-            container(text(pick(lang, "Aktionen", "Actions")).size(12).color(tokens.text_muted))
-                .width(Length::Fixed(185.0)),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        table_header
+            .push(col(sort_btn(pick(lang, "Größe", "Size"), QueueSortField::Size), 72.0))
+            .push(col(muted("Status", tokens), 116.0))
+            .push(Space::new().width(ACTIONS_WIDTH)),
     )
     .width(Length::Fill)
-    .padding([8, 12])
-    .style(table_header_style(tokens));
+    .padding([10, 16]);
 
     let mut table_col = Column::new().push(table_header);
 
@@ -1304,18 +1111,18 @@ pub fn view<'a>(
         let empty_msg = if jobs.is_empty() {
             pick(
                 lang,
-                "Warteschlange ist leer. Wähle oben einen Medienordner aus oder ziehe Ordner ins Fenster.",
-                "Queue is empty. Choose a media folder above or drag & drop folders onto the window.",
+                "Die Liste ist leer. Wähle oben einen Ordner oder ziehe Ordner und Videos ins Fenster.",
+                "The queue is empty. Choose a folder above or drag folders and videos into the window.",
             )
         } else {
             pick(
                 lang,
-                "Keine Einträge für den aktuellen Filter gefunden.",
-                "No entries match the current filter.",
+                "Nichts gefunden.",
+                "Nothing found.",
             )
         };
         table_col = table_col.push(
-            container(text(empty_msg).size(12).color(tokens.text_muted))
+            container(text(empty_msg).size(TEXT_BODY).color(tokens.text_muted))
                 .width(Length::Fill)
                 .padding([32, 16])
                 .center_x(Length::Fill),
@@ -1323,36 +1130,37 @@ pub fn view<'a>(
     } else {
         let selectable_page_ids: Vec<String> = visible_slice
             .iter()
+            .map(|(_, j)| j)
             .filter(|j| !is_active_status(j.status))
             .map(|j| j.id.clone())
             .collect();
 
-        for (idx, job) in visible_slice.iter().enumerate() {
+        for (position, job) in &visible_slice {
             let active = is_active_status(job.status);
             let is_selected = state.selected_ids.contains(&job.id);
             let output_path = output_path_by_source.get(&job.source_path).cloned();
             let reveal_target = output_path.clone().unwrap_or_else(|| job.source_path.clone());
 
             let row_cb = if active {
-                Element::from(Space::new().width(14))
+                Element::from(Space::new().width(16))
             } else {
                 let job_id = job.id.clone();
                 let page_ids = selectable_page_ids.clone();
                 Element::from(
                     checkbox(is_selected)
                         .on_toggle(move |_| QueueMsg::ToggleSelectRow(job_id.clone(), page_ids.clone()))
-                        .size(14)
-                        .style(crate::ui::theme::checkbox_style(tokens)),
+                        .size(16)
+                        .style(checkbox_style(tokens)),
                 )
             };
 
             let mut file_title = Row::new().spacing(5).align_y(Alignment::Center);
             if job.priority > 0 {
-                file_title = file_title.push(render_icon(Icon::Star, 12.0, tokens.status_warn));
+                file_title = file_title.push(render_icon(Icon::Star, 15.0, tokens.status_warn));
             }
             file_title = file_title.push(
                 text(&job.file_name)
-                    .size(12)
+                    .size(TEXT_BODY)
                     .color(tokens.text)
                     .width(Length::Fill)
                     .wrapping(Wrapping::WordOrGlyph),
@@ -1364,7 +1172,7 @@ pub fn view<'a>(
                 tooltip_wrap(
                     button(
                         text(crate::ui::widgets::parent_folder(&out_p))
-                            .size(11)
+                            .size(TEXT_SMALL)
                             .wrapping(Wrapping::None),
                     )
                         .padding(0)
@@ -1377,7 +1185,7 @@ pub fn view<'a>(
                 )
             } else {
                 text(&job.folder_group)
-                    .size(11)
+                    .size(TEXT_SMALL)
                     .wrapping(Wrapping::WordOrGlyph)
                     .color(tokens.text_muted)
                     .into()
@@ -1389,19 +1197,23 @@ pub fn view<'a>(
             ]
             .spacing(2);
 
-            let res_txt = format_resolution(job.width, job.height);
-            let res_cell: Element<'a, QueueMsg> = if job.width.is_none() {
-                tooltip_wrap(
-                    text(res_txt).size(12).font(MONO_FONT).color(tokens.text_muted),
+            let picture: Element<'a, QueueMsg> = match (job.width, job.height) {
+                (Some(w), Some(h)) => tooltip_wrap(
+                    text(crate::media::resolution::label(w, h).unwrap_or("SD"))
+                        .size(TEXT_BODY)
+                        .color(tokens.text),
+                    format!("{w}×{h}"),
+                    tokens,
+                ),
+                _ => tooltip_wrap(
+                    muted("—", tokens),
                     pick(
                         lang,
-                        "Wird direkt vor dem Transcode per ffprobe geprüft",
-                        "Checked via ffprobe just before transcoding",
+                        "Wird direkt vor dem Kodieren geprüft",
+                        "Checked right before encoding",
                     ),
                     tokens,
-                )
-            } else {
-                text(res_txt).size(12).font(MONO_FONT).color(tokens.text).into()
+                ),
             };
 
             let codec_txt = job
@@ -1409,12 +1221,6 @@ pub fn view<'a>(
                 .as_deref()
                 .map(|c| c.to_uppercase())
                 .unwrap_or_else(|| "—".to_string());
-
-            let order_txt = if job.priority > 0 {
-                format!("Prio · #{}", job.sort_order)
-            } else {
-                format!("#{}", job.sort_order)
-            };
 
             let status_note = format_status_note(
                 job.error_message.as_deref(),
@@ -1428,123 +1234,111 @@ pub fn view<'a>(
                 tokens,
             );
 
-            // Aktionsbuttons
-            let mut actions = Row::new().spacing(2).align_y(Alignment::Center);
-            actions = actions.push(tooltip_wrap(
-                button(render_icon(Icon::FolderOpen, 13.0, tokens.text_muted))
-                    .padding(4)
-                    .style(icon_button_style(tokens))
-                    .on_press(QueueMsg::RevealPath(reveal_target)),
+            // Aktionen
+            let mut actions = Row::new().spacing(2).push(icon_action(
+                Icon::FolderOpen,
+                tokens.text_muted,
                 pick(lang, "Im Explorer anzeigen", "Reveal in Explorer"),
+                Some(QueueMsg::RevealPath(reveal_target)),
                 tokens,
             ));
-
             if job.status == QueueStatus::Pending {
-                let next_prio = if job.priority > 0 { 0 } else { 10 };
-                actions = actions
-                    .push(tooltip_wrap(
-                        button(render_icon(
-                            Icon::Star,
-                            13.0,
-                            if job.priority > 0 {
-                                tokens.status_warn
-                            } else {
-                                tokens.text_muted
-                            },
-                        ))
-                        .padding(4)
-                        .style(icon_button_style(tokens))
-                        .on_press(QueueMsg::TogglePriority(job.id.clone(), next_prio)),
-                        if job.priority > 0 {
-                            pick(lang, "Priorität zurücksetzen", "Reset priority")
-                        } else {
-                            pick(lang, "Priorisieren (nach vorne)", "Prioritize (move to front)")
-                        },
-                        tokens,
-                    ))
-                    .push(tooltip_wrap(
-                        button(render_icon(Icon::ArrowUp, 13.0, tokens.text_muted))
-                            .padding(4)
-                            .style(icon_button_style(tokens))
-                            .on_press(QueueMsg::MoveJob(job.id.clone(), "up")),
+                let (star, next_prio, star_tip) = if job.priority > 0 {
+                    (
+                        tokens.status_warn,
+                        0,
+                        pick(lang, "Vorrang aufheben", "Remove priority"),
+                    )
+                } else {
+                    (
+                        tokens.text_muted,
+                        10,
+                        pick(lang, "Mit Vorrang bearbeiten", "Process with priority"),
+                    )
+                };
+                for (icon, color, tip, msg) in [
+                    (
+                        Icon::Star,
+                        star,
+                        star_tip,
+                        QueueMsg::TogglePriority(job.id.clone(), next_prio),
+                    ),
+                    (
+                        Icon::ArrowUp,
+                        tokens.text_muted,
                         pick(lang, "Nach oben", "Move up"),
-                        tokens,
-                    ))
-                    .push(tooltip_wrap(
-                        button(render_icon(Icon::ArrowDown, 13.0, tokens.text_muted))
-                            .padding(4)
-                            .style(icon_button_style(tokens))
-                            .on_press(QueueMsg::MoveJob(job.id.clone(), "down")),
+                        QueueMsg::MoveJob(job.id.clone(), "up"),
+                    ),
+                    (
+                        Icon::ArrowDown,
+                        tokens.text_muted,
                         pick(lang, "Nach unten", "Move down"),
-                        tokens,
-                    ))
-                    .push(tooltip_wrap(
-                        button(render_icon(Icon::SkipForward, 13.0, tokens.text_muted))
-                            .padding(4)
-                            .style(icon_button_style(tokens))
-                            .on_press(QueueMsg::SkipJob(job.id.clone())),
-                        pick(lang, "Überspringen (Merkliste)", "Skip (add to Skip List)"),
-                        tokens,
-                    ));
+                        QueueMsg::MoveJob(job.id.clone(), "down"),
+                    ),
+                    (
+                        Icon::SkipForward,
+                        tokens.text_muted,
+                        pick(
+                            lang,
+                            "Überspringen und auf die Merkliste setzen",
+                            "Skip and put on the skip list",
+                        ),
+                        QueueMsg::SkipJob(job.id.clone()),
+                    ),
+                ] {
+                    actions = actions.push(icon_action(icon, color, tip, Some(msg), tokens));
+                }
             }
-
             if matches!(job.status, QueueStatus::Failed | QueueStatus::Skipped) {
-                actions = actions.push(tooltip_wrap(
-                    button(render_icon(Icon::RotateCcw, 13.0, tokens.accent))
-                        .padding(4)
-                        .style(icon_button_style(tokens))
-                        .on_press(QueueMsg::RetryJob(job.id.clone())),
-                    pick(lang, "Erneut in Warteschlange", "Requeue job"),
+                actions = actions.push(icon_action(
+                    Icon::RotateCcw,
+                    tokens.accent,
+                    pick(lang, "Noch einmal versuchen", "Try again"),
+                    Some(QueueMsg::RetryJob(job.id.clone())),
+                    tokens,
+                ));
+            }
+            if !active {
+                actions = actions.push(icon_action(
+                    Icon::Trash,
+                    tokens.text_muted,
+                    pick(
+                        lang,
+                        "Aus der Liste nehmen (das Video bleibt)",
+                        "Remove from the queue (the video stays)",
+                    ),
+                    Some(QueueMsg::RemoveJob(job.id.clone())),
                     tokens,
                 ));
             }
 
-            let mut del_btn = button(render_icon(
-                Icon::Trash,
-                13.0,
-                if active {
-                    tokens.text_muted.scale_alpha(0.35)
-                } else {
-                    tokens.status_err
-                },
-            ))
-            .padding(4)
-            .style(icon_button_style(tokens));
-            if !active {
-                del_btn = del_btn.on_press(QueueMsg::RemoveJob(job.id.clone()));
+            let mut line = row![
+                col(row_cb, 24.0),
+                col(muted((position + 1).to_string(), tokens), 52.0),
+                container(file_col).width(Length::Fill).clip(true),
+                col(picture, 72.0),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center);
+            if show_codec {
+                line = line.push(col(muted(codec_txt, tokens), 64.0));
             }
-            actions = actions.push(tooltip_wrap(
-                del_btn,
-                pick(lang, "Aus Warteschlange entfernen", "Remove from queue"),
-                tokens,
-            ));
-
-            table_col = table_col.push(
+            let size = text(format_size_short(job.source_size_bytes, lang))
+                .size(TEXT_BODY)
+                .color(tokens.text);
+            table_col = table_col.push(divider(tokens)).push(
                 container(
-                    row![
-                        container(row_cb).width(Length::Fixed(28.0)),
-                        container(file_col).width(Length::FillPortion(4)).clip(true),
-                        container(res_cell).width(Length::FillPortion(2)),
-                        container(text(codec_txt).size(12).font(MONO_FONT).color(tokens.text_muted))
-                            .width(Length::Fixed(70.0)),
-                        container(
-                            text(format_mb(job.source_size_bytes, lang))
-                                .size(12)
-                                .font(MONO_FONT)
-                                .color(tokens.text),
-                        )
-                        .width(Length::Fixed(86.0)),
-                        container(text(order_txt).size(11).font(MONO_FONT).color(tokens.text_muted))
-                            .width(Length::Fixed(96.0)),
-                        container(status_cell).width(Length::Fixed(116.0)),
-                        container(actions).width(Length::Fixed(185.0)),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
+                    line.push(col(size.into(), 72.0))
+                        .push(col(status_cell, 116.0))
+                        .push(
+                            container(actions)
+                                .width(Length::Fixed(ACTIONS_WIDTH))
+                                .align_x(Alignment::End),
+                        ),
                 )
                 .width(Length::Fill)
-                .padding([8, 12])
-                .style(table_row_style(tokens, is_selected, idx % 2 == 1)),
+                .padding([9, 16])
+                .style(table_row_style(tokens, is_selected)),
             );
         }
     }

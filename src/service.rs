@@ -124,6 +124,17 @@ impl AppCore {
         }))
     }
 
+    /// Kern ohne Dateien und ohne Hintergrundarbeit, nur für Tests.
+    #[cfg(test)]
+    pub fn in_memory() -> Arc<Self> {
+        let db = Arc::new(Database::open_in_memory().expect("In-Memory-DB"));
+        let nas_lock = Arc::new(NasIoLock::new());
+        let staging = Arc::new(StagingManager::new());
+        let scheduler =
+            SchedulerEngine::new(Arc::clone(&db), Arc::clone(&nas_lock), Arc::clone(&staging));
+        Arc::new(Self { db, nas_lock, staging, scheduler })
+    }
+
     pub async fn get_app_info(&self) -> Result<AppInfo, AppError> {
         run_db(&self.db, |db| {
             let settings = db.get_settings()?;

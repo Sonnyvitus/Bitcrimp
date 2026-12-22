@@ -493,6 +493,11 @@ pub fn build_crf_search_args(
         args.extend(["--vmaf".to_string(), format!("n_subsample={n}")]);
     }
 
+    let crf_step = crate::media::encoders::crf_step(encoder);
+    if crf_step < 1.0 && settings.search_speed != SearchSpeed::Fast {
+        args.extend(["--crf-increment".to_string(), crf_step.to_string()]);
+    }
+
     match settings.search_speed {
         SearchSpeed::Balanced => {
             if duration <= 0.0 || duration >= 45.0 {
@@ -1525,6 +1530,17 @@ mod tests {
         assert!(balanced.windows(2).any(|w| w == ["--max-crf", "44"]));
         assert!(balanced.windows(2).any(|w| w == ["--score-tolerance", "0.3"]));
         assert!(balanced.windows(2).any(|w| w == ["--vmaf", "n_subsample=3"]));
+        // NVENC kennt Viertelstufen, SVT-AV1 nur ganze
+        assert!(balanced.windows(2).any(|w| w == ["--crf-increment", "0.25"]));
+        let svt = build_crf_search_args(
+            Path::new("in.mkv"),
+            Path::new("tmp"),
+            enc(VideoCodec::Av1, EncoderBackend::Cpu),
+            &settings,
+            false,
+            Some(&probe_4k),
+        );
+        assert!(!svt.contains(&"--crf-increment".to_string()));
 
         // 2. Fast bei 4K
         settings.search_speed = SearchSpeed::Fast;
@@ -1539,6 +1555,7 @@ mod tests {
         assert!(fast.windows(2).any(|w| w == ["--samples", "3"]));
         assert!(fast.windows(2).any(|w| w == ["--sample-duration", "8s"]));
         assert!(fast.windows(2).any(|w| w == ["--vmaf", "n_subsample=5"]));
+        assert!(!fast.contains(&"--crf-increment".to_string()));
 
         // 3. Thorough -> klassischer ab-av1-Standard ohne Beschleunigungs-Flags
         settings.search_speed = SearchSpeed::Thorough;

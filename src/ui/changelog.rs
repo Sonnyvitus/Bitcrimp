@@ -43,6 +43,92 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.7.0",
+        date: "2026-12-22",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Komplett neues Aussehen, etwas kleinere Dateien bei gleichem Qualitätsziel und Schutz für einzelne schwache Szenen.",
+            "A completely new look, slightly smaller files at the same quality target, and protection for single weak scenes.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Added,
+                items: &[
+                    LocalizedText::new(
+                        "Neues Design in Schwarz mit Hellgrün, dazu ein passender heller Modus. Alle Seiten sind neu aufgebaut.",
+                        "New design in black with bright green, plus a matching light mode. Every page was rebuilt.",
+                    ),
+                    LocalizedText::new(
+                        "Die Übersicht zeigt, was läuft, was als Nächstes kommt, was zuletzt fertig wurde und wie viel Platz Du je Tag, Woche oder Monat sparst.",
+                        "The overview shows what is running, what comes next, what was finished last, and how much space you save per day, week or month.",
+                    ),
+                    LocalizedText::new(
+                        "Feinere Qualitätsstufen bei „Ausgewogen“ und „Gründlich“, zum Beispiel CQ 31,5. Im Test mit 12 Videos wurden die Dateien im Schnitt 3 bis 4 % kleiner und erreichten trotzdem das Qualitätsziel.",
+                        "Finer quality steps with \"Balanced\" and \"Thorough\", for example CQ 31.5. In a test with 12 videos, files were 3 to 4% smaller on average and still met the quality target.",
+                    ),
+                    LocalizedText::new(
+                        "Schwache Szenen schützen: Fällt eine einzelne Szene weit unter das Ziel, wird das Video etwas besser kodiert. Ab Werk an, in den Optionen abschaltbar.",
+                        "Protect weak scenes: if a single scene drops far below the target, the video is encoded at a slightly higher quality. On by default, can be turned off in the settings.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[
+                    LocalizedText::new(
+                        "Optionen: eine Zeile je Einstellung mit kurzer Erklärung. Unten erscheint eine Leiste mit „Speichern“ und „Verwerfen“, sobald Du etwas änderst.",
+                        "Settings: one line per option with a short explanation. A bar with \"Save\" and \"Discard\" appears at the bottom once you change something.",
+                    ),
+                    LocalizedText::new(
+                        "Der Ablauf erklärt in sechs kurzen Schritten, was mit einem Video passiert, mit Deinen Einstellungen.",
+                        "The workflow page explains in six short steps what happens to a video, using your settings.",
+                    ),
+                    LocalizedText::new(
+                        "Karten und Tabellen passen sich der Fensterbreite an. Texte und Dialoge sind kürzer und einfacher.",
+                        "Cards and tables adapt to the window width. Texts and dialogs are shorter and simpler.",
+                    ),
+                    LocalizedText::new(
+                        "Beim kleinen Ton-Modus steht jetzt dabei, dass aus 5.1 und 7.1 Stereo wird.",
+                        "The small audio mode now says that 5.1 and 7.1 are turned into stereo.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[
+                    LocalizedText::new(
+                        "Ein einzelnes hineingezogenes Video hat den ganzen Ordner eingereiht. Jetzt kommt nur dieses Video in die Liste.",
+                        "Dragging a single video into the window queued its whole folder. Now only that video is added.",
+                    ),
+                    LocalizedText::new(
+                        "Der Ersetzen-Modus war grün, obwohl er Originale löscht. Er ist jetzt orange markiert.",
+                        "Replace mode was shown in green although it deletes originals. It is now marked in orange.",
+                    ),
+                    LocalizedText::new(
+                        "„Noch einmal versuchen“ hat auch die ganze Liste gestartet. Warten noch andere Videos, kommt das Video jetzt nur in die Liste.",
+                        "\"Try again\" also started the whole queue. If other videos are waiting, the video is now only added to the queue.",
+                    ),
+                    LocalizedText::new(
+                        "Ungespeicherte Optionen gingen beim Sprachwechsel verloren. Neue Seiten beginnen jetzt immer oben.",
+                        "Unsaved settings were lost when switching the language. New pages now always start at the top.",
+                    ),
+                    LocalizedText::new(
+                        "Dateien tief in einem DVD- oder Blu-ray-Ordner wurden nicht als Teil der Disc erkannt. Sie bleiben jetzt immer unberührt.",
+                        "Files deep inside a DVD or Blu-ray folder were not recognized as part of a disc. They are now always left alone.",
+                    ),
+                    LocalizedText::new(
+                        "Falsche Zahlen in den Optionen wurden still ignoriert. Jetzt weist Bitcrimp darauf hin.",
+                        "Wrong numbers in the settings were silently ignored. Bitcrimp now points them out.",
+                    ),
+                    LocalizedText::new(
+                        "In den Optionen standen 6 bis 8 Stichproben, richtig sind 3 bis 8.",
+                        "The settings said 6 to 8 samples, the correct number is 3 to 8.",
+                    ),
+                ],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.6.3",
         date: "2026-12-22",
         is_preview: false,

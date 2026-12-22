@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate};
 use iced::alignment::{Horizontal, Vertical};
 use iced::border::Radius;
 use iced::mouse;
@@ -10,12 +11,13 @@ use iced::widget::canvas::{
 use iced::widget::text::{Alignment as TextAlignment, Shaping};
 use iced::{Color, Element, Length, Point, Rectangle, Renderer, Size, Theme};
 
+use crate::media::format_cq;
 use crate::models::{
-    AppLanguage, AppSettings, DashboardSummary, EncoderBackend, HistoryStatus, JobHistoryEntry,
-    QualityMetric, SchedulerSnapshot,
+    AppLanguage, DashboardSummary, HistoryStatus, JobHistoryEntry,
+    SchedulerSnapshot,
 };
-use crate::ui::i18n::{format_decimal, format_gb_precise, pick};
-use crate::ui::theme::{MONO_FONT, PaletteTokens, UI_FONT};
+use crate::ui::i18n::{format_decimal, format_size_short, pick};
+use crate::ui::theme::{PaletteTokens, STRONG_FONT, UI_FONT};
 
 pub const TELEMETRY_MAX_SAMPLES: usize = 120;
 
@@ -99,33 +101,224 @@ pub enum TelemetryChartMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SavingsChartMode {
+    Days,
+    Weeks,
+    Months,
     PerVideo,
-    OutcomeSplit,
 }
 
-/// Berechnet eine ruhige, gut lesbare Obergrenze für die Y-Achse (z. B. 50, 100, 250, 500).
-pub fn compute_nice_ceil(max_val: f32, min_floor: f32) -> f32 {
-    let raw = max_val.max(min_floor);
-    if raw <= 0.0 {
-        return min_floor;
-    }
-    let exp = raw.log10().floor();
-    let base = 10_f32.powf(exp);
-    let frac = raw / base;
-    let nice_frac = if frac <= 1.0 {
-        1.0
-    } else if frac <= 1.5 {
-        1.5
-    } else if frac <= 2.0 {
-        2.0
-    } else if frac <= 3.0 {
-        3.0
-    } else if frac <= 5.0 {
-        5.0
-    } else {
-        10.0
+/// Eingesparte Bytes je Tag, Woche oder Monat, ältester Zeitraum zuerst. Der letzte ist der
+/// laufende. Zeiträume ohne Videos bleiben als 0 stehen, damit die Zeitachse stimmt.
+fn savings_periods(
+    history: &[JobHistoryEntry],
+    mode: SavingsChartMode,
+    today: NaiveDate,
+    lang: AppLanguage,
+) -> Vec<(String, i64)> {
+    let months = |d: NaiveDate| d.year() * 12 + d.month0() as i32;
+    let monday = |d: NaiveDate| d - Days::new(u64::from(d.weekday().num_days_from_monday()));
+    let count: i32 = if mode == SavingsChartMode::Days { 14 } else { 12 };
+    // Wie viele Zeiträume liegt ein Datum zurück?
+    let age = |d: NaiveDate| match mode {
+        SavingsChartMode::Months => months(today) - months(d),
+        SavingsChartMode::Weeks => ((monday(today) - monday(d)).num_days() / 7) as i32,
+        SavingsChartMode::Days | SavingsChartMode::PerVideo => (today - d).num_days() as i32,
     };
-    (nice_frac * base).max(min_floor)
+
+    let mut periods: Vec<(String, i64)> = (0..count)
+        .rev()
+        .map(|back| {
+            let label = match mode {
+                SavingsChartMode::Months => {
+                    let month0 = (months(today) - back).rem_euclid(12) as usize;
+                    let names = match lang {
+                        AppLanguage::De => [
+                            "Jan", "Feb", "Mär", "Apr", "Mai", "Jun", "Jul", "Aug", "Sep", "Okt",
+                            "Nov", "Dez",
+                        ],
+                        AppLanguage::En => [
+                            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+                            "Nov", "Dec",
+                        ],
+                    };
+                    names[month0].to_string()
+                }
+                SavingsChartMode::Weeks => {
+                    let week = (monday(today) - Days::new(back as u64 * 7)).iso_week().week();
+                    format!("{}{week}", pick(lang, "KW ", "W"))
+                }
+                SavingsChartMode::Days | SavingsChartMode::PerVideo => {
+                    let day = today - Days::new(back as u64);
+                    match lang {
+                        AppLanguage::De => format!("{}.", day.day()),
+                        AppLanguage::En => day.day().to_string(),
+                    }
+                }
+            };
+            (label, 0)
+        })
+        .collect();
+
+    for entry in history
+        .iter()
+        .filter(|h| matches!(h.status, HistoryStatus::Replaced | HistoryStatus::DryRunSaved))
+    {
+        let Ok(finished) = DateTime::parse_from_rfc3339(&entry.finished_at) else {
+            continue;
+        };
+        let back = age(finished.with_timezone(&Local).date_naive());
+        if (0..count).contains(&back) {
+            periods[(count - 1 - back) as usize].1 += entry.savings_bytes.max(0);
+        }
+    }
+    periods
+}
+
+/// Obergrenze der Achse: höchstens ein Viertel Luft über dem höchsten Balken.
+fn tight_ceil(max_val: f32) -> f32 {
+    if max_val <= 0.0 {
+        return 1.0;
+    }
+    let base = 10_f32.powf(max_val.log10().floor());
+    let frac = max_val / base;
+    let step = [1.0, 1.2, 1.6, 2.0, 2.4, 3.2, 4.0, 4.8, 6.0, 8.0, 10.0]
+        .into_iter()
+        .find(|s| frac <= *s)
+        .unwrap_or(10.0);
+    step * base
+}
+
+/// Wie viele Videos auf welche Weise fertig wurden (seit Installation bzw. Zurücksetzen).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OutcomeCounts {
+    replaced: u64,
+    dry_run: u64,
+    skipped: u64,
+    failed: u64,
+}
+
+impl OutcomeCounts {
+    pub fn from_summary(summary: Option<&DashboardSummary>) -> Self {
+        summary.map_or_else(Self::default, |s| Self {
+            replaced: s.lifetime_replaced_count.max(0) as u64,
+            dry_run: s.lifetime_dry_run_count.max(0) as u64,
+            skipped: s.lifetime_skipped_count.max(0) as u64,
+            failed: s.lifetime_failed_count.max(0) as u64,
+        })
+    }
+
+    pub fn total(&self) -> u64 {
+        self.replaced + self.dry_run + self.skipped + self.failed
+    }
+
+    /// Bezeichnung, Anzahl und Farbe. „Testmodus“ steht nur dabei, wenn er benutzt wurde.
+    pub fn parts(&self, lang: AppLanguage, tokens: PaletteTokens) -> Vec<(&'static str, u64, Color)> {
+        let mut parts = vec![(pick(lang, "Ersetzt", "Replaced"), self.replaced, tokens.accent)];
+        if self.dry_run > 0 {
+            parts.push((pick(lang, "Testmodus", "Dry run"), self.dry_run, tokens.chart_vram));
+        }
+        parts.push((
+            pick(lang, "Übersprungen", "Skipped"),
+            self.skipped,
+            tokens.status_warn,
+        ));
+        parts.push((pick(lang, "Fehler", "Failed"), self.failed, tokens.status_err));
+        parts
+    }
+}
+
+/// Ringdiagramm der Ergebnisse mit der Gesamtzahl in der Mitte.
+pub fn outcome_donut<'a, M: 'a>(
+    counts: OutcomeCounts,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, M> {
+    Canvas::new(DonutProgram { counts, lang, tokens })
+        .width(Length::Fixed(176.0))
+        .height(Length::Fixed(176.0))
+        .into()
+}
+
+struct DonutProgram {
+    counts: OutcomeCounts,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+}
+
+impl<M> canvas::Program<M> for DonutProgram {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &Self::State,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<Geometry<Renderer>> {
+        const THICKNESS: f32 = 18.0;
+        let mut frame = Frame::new(renderer, bounds.size());
+        let center = frame.center();
+        let radius = (bounds.width.min(bounds.height) - THICKNESS) * 0.5 - 1.0;
+        let ring = |color: Color| Stroke {
+            style: stroke::Style::Solid(color),
+            width: THICKNESS,
+            ..Stroke::default()
+        };
+        frame.stroke(&Path::circle(center, radius), ring(self.tokens.surface_subtle));
+
+        let total = self.counts.total();
+        if total > 0 {
+            let parts: Vec<_> = self
+                .counts
+                .parts(self.lang, self.tokens)
+                .into_iter()
+                .filter(|(_, count, _)| *count > 0)
+                .collect();
+            let gap = if parts.len() > 1 { 0.045 } else { 0.0 };
+            // Auch wenige Fehler bleiben als schmaler Strich sichtbar.
+            let widths: Vec<f32> = parts
+                .iter()
+                .map(|(_, count, _)| (*count as f32 / total as f32).max(0.015))
+                .collect();
+            let full: f32 = widths.iter().sum();
+            let mut angle = -std::f32::consts::FRAC_PI_2;
+            for ((_, _, color), width) in parts.iter().zip(widths) {
+                let sweep = width / full * std::f32::consts::TAU;
+                let arc = Path::new(|b| {
+                    b.arc(path::Arc {
+                        center,
+                        radius,
+                        start_angle: iced::Radians(angle + gap * 0.5),
+                        end_angle: iced::Radians(angle + (sweep - gap * 0.5).max(gap * 0.5 + 0.02)),
+                    });
+                });
+                frame.stroke(&arc, ring(*color));
+                angle += sweep;
+            }
+        }
+
+        frame.fill_text(Text {
+            content: format_decimal(total as f64, 0, self.lang),
+            position: Point::new(center.x, center.y - 7.0),
+            color: self.tokens.text,
+            size: 24.0.into(),
+            font: STRONG_FONT,
+            align_x: TextAlignment::Center,
+            align_y: Vertical::Center,
+            ..Text::default()
+        });
+        draw_text_label(
+            &mut frame,
+            pick(self.lang, "Videos", "videos").to_string(),
+            Point::new(center.x, center.y + 14.0),
+            self.tokens.text_muted,
+            12.0,
+            Horizontal::Center,
+            Vertical::Center,
+        );
+        vec![frame.into_geometry()]
+    }
 }
 
 fn eased_area_fill(base_color: Color, top: f32, bottom: f32) -> Fill {
@@ -216,7 +409,6 @@ fn draw_text_label(
     size: f32,
     align_x: Horizontal,
     align_y: Vertical,
-    mono: bool,
 ) {
     frame.fill_text(Text {
         content,
@@ -225,7 +417,7 @@ fn draw_text_label(
         color,
         size: size.into(),
         line_height: iced::widget::text::LineHeight::default(),
-        font: if mono { MONO_FONT } else { UI_FONT },
+        font: UI_FONT,
         align_x: TextAlignment::from(align_x),
         align_y,
         shaping: Shaping::Basic,
@@ -307,7 +499,7 @@ impl<'a, M> canvas::Program<M> for TelemetryChartProgram<'a> {
         bounds: Rectangle,
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<Renderer>> {
-        let pad_left = 42.0_f32;
+        let pad_left = 48.0_f32;
         let pad_right = 12.0_f32;
         let pad_top = 12.0_f32;
         let pad_bottom = 24.0_f32;
@@ -316,10 +508,7 @@ impl<'a, M> canvas::Program<M> for TelemetryChartProgram<'a> {
         let baseline_y = pad_top + plot_h;
 
         let samples = self.history.samples();
-        let fps_max = compute_nice_ceil(
-            samples.iter().map(|s| s.fps).fold(0.0_f32, f32::max) * 1.15,
-            60.0,
-        );
+        let fps_max = tight_ceil(samples.iter().map(|s| s.fps).fold(0.0_f32, f32::max).max(60.0));
 
         let base_geo = self.history.cache.draw(renderer, bounds.size(), |frame| {
             // Horizontale Hilfslinien + Y-Achse
@@ -345,10 +534,9 @@ impl<'a, M> canvas::Program<M> for TelemetryChartProgram<'a> {
                     label_val,
                     Point::new(pad_left - 6.0, y),
                     self.tokens.text_muted,
-                    10.5,
+                    12.0,
                     Horizontal::Right,
                     Vertical::Center,
-                    true,
                 );
             }
 
@@ -361,30 +549,27 @@ impl<'a, M> canvas::Program<M> for TelemetryChartProgram<'a> {
                 left_label,
                 Point::new(pad_left, baseline_y + 13.0),
                 self.tokens.text_muted,
-                10.5,
+                12.0,
                 Horizontal::Left,
                 Vertical::Center,
-                false,
             );
             draw_text_label(
                 frame,
                 mid_label,
                 Point::new(pad_left + plot_w * 0.5, baseline_y + 13.0),
                 self.tokens.text_muted,
-                10.5,
+                12.0,
                 Horizontal::Center,
                 Vertical::Center,
-                false,
             );
             draw_text_label(
                 frame,
                 now_label,
                 Point::new(pad_left + plot_w, baseline_y + 13.0),
                 self.tokens.text_muted,
-                10.5,
+                12.0,
                 Horizontal::Right,
                 Vertical::Center,
-                false,
             );
 
             if samples.is_empty() {
@@ -401,7 +586,6 @@ impl<'a, M> canvas::Program<M> for TelemetryChartProgram<'a> {
                     12.0,
                     Horizontal::Center,
                     Vertical::Center,
-                    false,
                 );
                 return;
             }
@@ -625,7 +809,6 @@ impl<'a, M> canvas::Program<M> for TelemetryChartProgram<'a> {
                 11.0,
                 Horizontal::Center,
                 Vertical::Center,
-                true,
             );
 
             return vec![base_geo, overlay.into_geometry()];
@@ -648,32 +831,78 @@ impl<'a, M> canvas::Program<M> for TelemetryChartProgram<'a> {
     }
 }
 
-/// Speicherersparnis- & Ergebnis-Chart (letzte 24 erfolgreichen Encodes oder Ergebnisverteilung).
+/// Balkendiagramm der Ersparnis: je Tag, Woche, Monat (in GB) oder je Video (in Prozent).
 pub fn savings_chart<'a, M: 'a>(
     history: &'a [JobHistoryEntry],
-    summary: Option<&'a DashboardSummary>,
     mode: SavingsChartMode,
     lang: AppLanguage,
     tokens: PaletteTokens,
 ) -> Element<'a, M> {
     Canvas::new(SavingsChartProgram {
         history,
-        summary,
         mode,
         lang,
         tokens,
     })
     .width(Length::Fill)
-    .height(Length::Fixed(180.0))
+    .height(Length::Fill)
     .into()
 }
 
 struct SavingsChartProgram<'a> {
     history: &'a [JobHistoryEntry],
-    summary: Option<&'a DashboardSummary>,
     mode: SavingsChartMode,
     lang: AppLanguage,
     tokens: PaletteTokens,
+}
+
+/// Ein Balken: Höhe, Beschriftung darunter, Text im Hinweis.
+struct SavingsBar {
+    value: f32,
+    label: String,
+    tip: String,
+}
+
+impl SavingsChartProgram<'_> {
+    const PAD_LEFT: f32 = 48.0;
+    const PAD_RIGHT: f32 = 6.0;
+    const PAD_TOP: f32 = 34.0;
+    const PAD_BOTTOM: f32 = 26.0;
+
+    fn bars(&self) -> Vec<SavingsBar> {
+        if self.mode == SavingsChartMode::PerVideo {
+            return recent_encoded_entries(self.history)
+                .into_iter()
+                .map(|entry| {
+                    let pct = entry.savings_pct.unwrap_or(0.0);
+                    let name: String = entry.file_name.chars().take(28).collect();
+                    let cq = entry
+                        .determined_cq
+                        .map(|c| format!(" · CQ {}", format_cq(c, self.lang)))
+                        .unwrap_or_default();
+                    SavingsBar {
+                        value: pct.clamp(0.0, 100.0) as f32,
+                        label: String::new(),
+                        tip: format!(
+                            "{name} · {}{cq}",
+                            match self.lang {
+                                AppLanguage::De => format!("{} %", format_decimal(pct, 0, self.lang)),
+                                AppLanguage::En => format!("{}%", format_decimal(pct, 0, self.lang)),
+                            }
+                        ),
+                    }
+                })
+                .collect();
+        }
+        savings_periods(self.history, self.mode, Local::now().date_naive(), self.lang)
+            .into_iter()
+            .map(|(label, bytes)| SavingsBar {
+                value: (bytes as f64 / 1_073_741_824.0) as f32,
+                label,
+                tip: format_size_short(bytes, self.lang),
+            })
+            .collect()
+    }
 }
 
 impl<'a, M> canvas::Program<M> for SavingsChartProgram<'a> {
@@ -686,38 +915,25 @@ impl<'a, M> canvas::Program<M> for SavingsChartProgram<'a> {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<Action<M>> {
-        if self.mode != SavingsChartMode::PerVideo {
-            if state.hovered_index.is_some() {
-                state.hovered_index = None;
-                return Some(Action::request_redraw());
-            }
+        let Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) = event else {
+            return None;
+        };
+        let count = match self.mode {
+            SavingsChartMode::PerVideo => recent_encoded_entries(self.history).len(),
+            SavingsChartMode::Days => 14,
+            SavingsChartMode::Weeks | SavingsChartMode::Months => 12,
+        };
+        let plot_w = (bounds.width - Self::PAD_LEFT - Self::PAD_RIGHT).max(1.0);
+        let hovered = cursor
+            .position_in(bounds)
+            .map(|pos| (pos.x - Self::PAD_LEFT) / plot_w)
+            .filter(|frac| count > 0 && (0.0..=1.0).contains(frac))
+            .map(|frac| ((frac * count as f32) as usize).min(count - 1));
+        if hovered == state.hovered_index {
             return None;
         }
-
-        if let Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) = event {
-            let items = recent_encoded_entries(self.history);
-            let next_idx = if items.is_empty() {
-                None
-            } else if let Some(pos) = cursor.position_in(bounds) {
-                let pad_left = 40.0_f32;
-                let pad_right = 12.0_f32;
-                let plot_w = (bounds.width - pad_left - pad_right).max(1.0);
-                if pos.x >= pad_left && pos.x <= pad_left + plot_w {
-                    let slot = (((pos.x - pad_left) / plot_w) * items.len() as f32).floor() as usize;
-                    Some(slot.min(items.len() - 1))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-
-            if next_idx != state.hovered_index {
-                state.hovered_index = next_idx;
-                return Some(Action::request_redraw());
-            }
-        }
-        None
+        state.hovered_index = hovered;
+        Some(Action::request_redraw())
     }
 
     fn draw(
@@ -729,331 +945,184 @@ impl<'a, M> canvas::Program<M> for SavingsChartProgram<'a> {
         _cursor: mouse::Cursor,
     ) -> Vec<Geometry<Renderer>> {
         let mut frame = Frame::new(renderer, bounds.size());
+        let tokens = self.tokens;
+        let plot_w = (bounds.width - Self::PAD_LEFT - Self::PAD_RIGHT).max(10.0);
+        let plot_h = (bounds.height - Self::PAD_TOP - Self::PAD_BOTTOM).max(10.0);
+        let baseline = Self::PAD_TOP + plot_h;
+        let per_video = self.mode == SavingsChartMode::PerVideo;
+        let bars = self.bars();
+        let highest = bars.iter().map(|b| b.value).fold(0.0, f32::max);
 
-        match self.mode {
-            SavingsChartMode::PerVideo => {
-                let items = recent_encoded_entries(self.history);
-                let pad_left = 40.0_f32;
-                let pad_right = 12.0_f32;
-                let pad_top = 14.0_f32;
-                let pad_bottom = 24.0_f32;
-                let plot_w = (bounds.width - pad_left - pad_right).max(10.0);
-                let plot_h = (bounds.height - pad_top - pad_bottom).max(10.0);
-                let baseline_y = pad_top + plot_h;
+        if highest <= 0.0 {
+            draw_text_label(
+                &mut frame,
+                pick(
+                    self.lang,
+                    "In diesem Zeitraum gibt es noch keine fertigen Videos",
+                    "No finished videos in this period yet",
+                )
+                .to_string(),
+                Point::new(bounds.width * 0.5, bounds.height * 0.5),
+                tokens.text_muted,
+                13.0,
+                Horizontal::Center,
+                Vertical::Center,
+            );
+            return vec![frame.into_geometry()];
+        }
 
-                for step in 0..=4 {
-                    let frac = step as f32 / 4.0;
-                    let y = pad_top + plot_h * (1.0 - frac);
-                    frame.stroke(
-                        &Path::line(Point::new(pad_left, y), Point::new(pad_left + plot_w, y)),
-                        Stroke {
-                            style: stroke::Style::Solid(self.tokens.border.scale_alpha(0.65)),
-                            width: 1.0,
-                            ..Stroke::default()
-                        },
-                    );
-                    draw_text_label(
-                        &mut frame,
-                        format!("{}%", (frac * 100.0).round() as i32),
-                        Point::new(pad_left - 6.0, y),
-                        self.tokens.text_muted,
-                        10.5,
-                        Horizontal::Right,
-                        Vertical::Center,
-                        true,
-                    );
-                }
+        let top = if per_video { 100.0 } else { tight_ceil(highest) };
+        let decimals = match top / 4.0 {
+            step if step.fract() < 0.01 => 0,
+            step if (step * 10.0).fract() < 0.01 || step >= 1.0 => 1,
+            _ => 2,
+        };
+        for step in 0..=4 {
+            let frac = step as f32 / 4.0;
+            let y = baseline - plot_h * frac;
+            frame.stroke(
+                &Path::line(Point::new(Self::PAD_LEFT, y), Point::new(Self::PAD_LEFT + plot_w, y)),
+                Stroke {
+                    style: stroke::Style::Solid(tokens.border),
+                    width: 1.0,
+                    ..Stroke::default()
+                },
+            );
+            let value = format_decimal(f64::from(top * frac), decimals, self.lang);
+            draw_text_label(
+                &mut frame,
+                match (per_video, step, self.lang) {
+                    (true, _, AppLanguage::De) => format!("{value} %"),
+                    (true, _, AppLanguage::En) => format!("{value}%"),
+                    (false, 4, _) => format!("{value} GB"),
+                    (false, _, _) => value,
+                },
+                Point::new(Self::PAD_LEFT - 8.0, y),
+                tokens.text_muted,
+                12.0,
+                Horizontal::Right,
+                Vertical::Center,
+            );
+        }
 
-                if items.is_empty() {
-                    draw_text_label(
-                        &mut frame,
-                        pick(
-                            self.lang,
-                            "Noch keine abgeschlossenen Encodes",
-                            "No finished encodes yet",
-                        )
-                        .to_string(),
-                        Point::new(pad_left + plot_w * 0.5, pad_top + plot_h * 0.5),
-                        self.tokens.text_muted,
-                        12.0,
-                        Horizontal::Center,
-                        Vertical::Center,
-                        false,
-                    );
-                    return vec![frame.into_geometry()];
-                }
-
-                let n = items.len();
-                let slot_w = plot_w / n as f32;
-                let bar_w = (slot_w * 0.68).clamp(4.0, 26.0);
-                let mut sum_pct = 0.0_f32;
-
-                for (i, entry) in items.iter().enumerate() {
-                    let pct = entry.savings_pct.unwrap_or(0.0).clamp(0.0, 100.0) as f32;
-                    sum_pct += pct;
-                    let bar_h = (plot_h * (pct / 100.0)).max(2.0);
-                    let x = pad_left + i as f32 * slot_w + (slot_w - bar_w) * 0.5;
-                    let y = baseline_y - bar_h;
-                    let is_hovered = state.hovered_index == Some(i);
-
-                    let base_color = if entry.status == HistoryStatus::Replaced {
-                        self.tokens.status_ok
-                    } else {
-                        self.tokens.accent
-                    };
-                    let color = if is_hovered {
-                        base_color
-                    } else {
-                        base_color.scale_alpha(0.82)
-                    };
-
-                    frame.fill(
-                        &Path::rounded_rectangle(
-                            Point::new(x, y),
-                            Size::new(bar_w, bar_h),
-                            Radius::from(3.0),
-                        ),
-                        color,
-                    );
-                }
-
-                let avg_pct = sum_pct / n as f32;
-                let avg_y = pad_top + plot_h * (1.0 - (avg_pct / 100.0).clamp(0.0, 1.0));
-                frame.stroke(
-                    &Path::line(Point::new(pad_left, avg_y), Point::new(pad_left + plot_w, avg_y)),
-                    Stroke {
-                        style: stroke::Style::Solid(self.tokens.text_muted),
-                        width: 1.2,
-                        line_dash: LineDash {
-                            segments: &[5.0, 4.0],
-                            offset: 0,
-                        },
-                        ..Stroke::default()
-                    },
-                );
-                draw_text_label(
-                    &mut frame,
-                    format!(
-                        "Ø {}%",
-                        format_decimal(avg_pct as f64, 1, self.lang)
-                    ),
-                    Point::new(pad_left + plot_w - 4.0, (avg_y - 10.0).max(pad_top)),
-                    self.tokens.text_muted,
-                    10.5,
-                    Horizontal::Right,
-                    Vertical::Center,
-                    true,
-                );
-
-                draw_text_label(
-                    &mut frame,
-                    match self.lang {
-                        AppLanguage::De => format!("Letzte {n} erfolgreiche Videos"),
-                        AppLanguage::En => format!("Last {n} successful encodes"),
-                    },
-                    Point::new(pad_left + plot_w * 0.5, baseline_y + 13.0),
-                    self.tokens.text_muted,
-                    10.5,
-                    Horizontal::Center,
-                    Vertical::Center,
-                    false,
-                );
-
-                if let Some(idx) = state.hovered_index
-                    && let Some(entry) = items.get(idx)
-                {
-                    let name: String = entry.file_name.chars().take(28).collect();
-                    let pct_str = format_decimal(entry.savings_pct.unwrap_or(0.0), 1, self.lang);
-                    let saved_str = format_gb_precise(entry.savings_bytes.max(0), self.lang);
-                    let cq_str = entry
-                        .determined_cq
-                        .map(|c| format!("CQ {c}"))
-                        .unwrap_or_else(|| "CQ —".to_string());
-                    let tip = format!("{name} · {pct_str}% ({saved_str}) · {cq_str}");
-
-                    let bar_x = pad_left + idx as f32 * slot_w + slot_w * 0.5;
-                    let box_w = (tip.len() as f32 * 6.5 + 16.0).clamp(180.0, plot_w);
-                    let box_h = 24.0;
-                    let box_x = (bar_x - box_w * 0.5).clamp(pad_left, pad_left + plot_w - box_w);
-                    let box_y = pad_top + 2.0;
-
-                    let rect = Path::rounded_rectangle(
-                        Point::new(box_x, box_y),
-                        Size::new(box_w, box_h),
-                        Radius::from(4.0),
-                    );
-                    frame.fill(&rect, self.tokens.surface);
-                    frame.stroke(
-                        &rect,
-                        Stroke {
-                            style: stroke::Style::Solid(self.tokens.border_strong),
-                            width: 1.0,
-                            ..Stroke::default()
-                        },
-                    );
-                    draw_text_label(
-                        &mut frame,
-                        tip,
-                        Point::new(box_x + box_w * 0.5, box_y + box_h * 0.5),
-                        self.tokens.text,
-                        10.5,
-                        Horizontal::Center,
-                        Vertical::Center,
-                        false,
-                    );
-                }
-            }
-            SavingsChartMode::OutcomeSplit => {
-                let (replaced, dry_run, skipped, failed) = if let Some(sum) = self.summary {
-                    (
-                        sum.lifetime_replaced_count.max(0) as u64,
-                        sum.lifetime_dry_run_count.max(0) as u64,
-                        sum.lifetime_skipped_count.max(0) as u64,
-                        sum.lifetime_failed_count.max(0) as u64,
-                    )
-                } else {
-                    let mut r = 0_u64;
-                    let mut d = 0_u64;
-                    let mut s = 0_u64;
-                    let mut f = 0_u64;
-                    for h in self.history {
-                        match h.status {
-                            HistoryStatus::Replaced => r += 1,
-                            HistoryStatus::DryRunSaved => d += 1,
-                            HistoryStatus::Skipped => s += 1,
-                            HistoryStatus::Failed => f += 1,
-                        }
-                    }
-                    (r, d, s, f)
-                };
-
-                let total = replaced + dry_run + skipped + failed;
-                let pad_x = 14.0_f32;
-                let w = (bounds.width - pad_x * 2.0).max(20.0);
-
-                if total == 0 {
-                    draw_text_label(
-                        &mut frame,
-                        pick(self.lang, "Noch keine Verlaufsdaten", "No history data yet")
-                            .to_string(),
-                        Point::new(bounds.width * 0.5, bounds.height * 0.5),
-                        self.tokens.text_muted,
-                        12.0,
-                        Horizontal::Center,
-                        Vertical::Center,
-                        false,
-                    );
-                    return vec![frame.into_geometry()];
-                }
-
-                let segments = [
-                    (
-                        pick(self.lang, "Ersetzt", "Replaced"),
-                        replaced,
-                        self.tokens.status_ok,
-                    ),
-                    (
-                        pick(self.lang, "Testmodus", "Dry-Run"),
-                        dry_run,
-                        self.tokens.accent,
-                    ),
-                    (
-                        pick(self.lang, "Übersprungen", "Skipped"),
-                        skipped,
-                        self.tokens.status_warn,
-                    ),
-                    (
-                        pick(self.lang, "Fehler", "Failed"),
-                        failed,
-                        self.tokens.status_err,
-                    ),
-                ];
-
-                // Segmented Outcome Bar
-                let bar_y = 26.0_f32;
-                let bar_h = 22.0_f32;
+        let slot = plot_w / bars.len() as f32;
+        let bar_w = (slot * 0.66).clamp(4.0, 40.0);
+        // Hervorgehoben ist der Balken unter der Maus, sonst der laufende Zeitraum.
+        let marked = state
+            .hovered_index
+            .filter(|i| *i < bars.len())
+            .or((!per_video).then(|| bars.len() - 1));
+        for (i, bar) in bars.iter().enumerate() {
+            let x = Self::PAD_LEFT + slot * i as f32 + (slot - bar_w) * 0.5;
+            let height = plot_h * (bar.value / top).min(1.0);
+            let on = marked == Some(i);
+            if height >= 0.5 {
+                let height = height.max(3.0);
+                let radius = 5.0_f32.min(height * 0.5).min(bar_w * 0.5);
                 frame.fill(
                     &Path::rounded_rectangle(
-                        Point::new(pad_x, bar_y),
-                        Size::new(w, bar_h),
-                        Radius::from(4.0),
+                        Point::new(x, baseline - height),
+                        Size::new(bar_w, height),
+                        Radius {
+                            top_left: radius,
+                            top_right: radius,
+                            bottom_left: 0.0,
+                            bottom_right: 0.0,
+                        },
                     ),
-                    self.tokens.surface_subtle,
+                    if on { tokens.accent } else { tokens.surface_pressed },
                 );
-
-                let mut cur_x = pad_x;
-                for (_, count, color) in segments {
-                    if count == 0 {
-                        continue;
-                    }
-                    let seg_w = ((count as f32 / total as f32) * w).max(3.0);
-                    let clamped_w = seg_w.min(pad_x + w - cur_x);
-                    if clamped_w > 0.5 {
-                        frame.fill(
-                            &Path::rectangle(Point::new(cur_x, bar_y), Size::new(clamped_w, bar_h)),
-                            color,
-                        );
-                        cur_x += clamped_w;
-                    }
-                }
-
-                // Detail-Zeilen darunter
-                let mut row_y = 70.0_f32;
-                for (label, count, color) in segments {
-                    let pct = (count as f64 / total as f64) * 100.0;
+                if !on && height > 14.0 && bar_w > 10.0 {
                     frame.fill(
                         &Path::rounded_rectangle(
-                            Point::new(pad_x, row_y - 5.0),
-                            Size::new(10.0, 10.0),
-                            Radius::from(2.0),
+                            Point::new(x + bar_w * 0.2, baseline - height + 6.0),
+                            Size::new(bar_w * 0.6, 3.0),
+                            Radius::from(1.5),
                         ),
-                        color,
+                        tokens.accent,
                     );
-                    draw_text_label(
-                        &mut frame,
-                        label.to_string(),
-                        Point::new(pad_x + 18.0, row_y),
-                        self.tokens.text,
-                        12.0,
-                        Horizontal::Left,
-                        Vertical::Center,
-                        false,
-                    );
-                    draw_text_label(
-                        &mut frame,
-                        format!(
-                            "{count} ({}%)",
-                            format_decimal(pct, 1, self.lang)
-                        ),
-                        Point::new(pad_x + w, row_y),
-                        self.tokens.text_muted,
-                        11.5,
-                        Horizontal::Right,
-                        Vertical::Center,
-                        true,
-                    );
-                    row_y += 24.0;
                 }
             }
+            if !bar.label.is_empty() {
+                draw_text_label(
+                    &mut frame,
+                    bar.label.clone(),
+                    Point::new(x + bar_w * 0.5, baseline + 15.0),
+                    if on { tokens.text } else { tokens.text_muted },
+                    12.0,
+                    Horizontal::Center,
+                    Vertical::Center,
+                );
+            }
+        }
+
+        if per_video {
+            let mean = bars.iter().map(|b| b.value).sum::<f32>() / bars.len() as f32;
+            let y = baseline - plot_h * (mean / top);
+            frame.stroke(
+                &Path::line(Point::new(Self::PAD_LEFT, y), Point::new(Self::PAD_LEFT + plot_w, y)),
+                Stroke {
+                    style: stroke::Style::Solid(tokens.text),
+                    width: 1.2,
+                    line_dash: LineDash {
+                        segments: &[5.0, 4.0],
+                        offset: 0,
+                    },
+                    ..Stroke::default()
+                },
+            );
+            let mean = format_decimal(f64::from(mean), 0, self.lang);
+            draw_text_label(
+                &mut frame,
+                match self.lang {
+                    AppLanguage::De => format!("Letzte {} Videos, im Schnitt {mean} %", bars.len()),
+                    AppLanguage::En => format!("Last {} videos, {mean}% on average", bars.len()),
+                },
+                Point::new(Self::PAD_LEFT + plot_w * 0.5, baseline + 15.0),
+                tokens.text_muted,
+                12.0,
+                Horizontal::Center,
+                Vertical::Center,
+            );
+        }
+
+        if let Some(bar) = marked.and_then(|i| bars.get(i).map(|b| (i, b))) {
+            let (i, bar) = bar;
+            let width = (bar.tip.chars().count() as f32 * 6.9 + 20.0).min(plot_w);
+            let middle = Self::PAD_LEFT + slot * (i as f32 + 0.5);
+            let x = (middle - width * 0.5)
+                .clamp(Self::PAD_LEFT, (Self::PAD_LEFT + plot_w - width).max(Self::PAD_LEFT));
+            // Über allen Balken bleiben, die der Hinweis berühren würde.
+            let highest_below = bars
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| {
+                    let left = Self::PAD_LEFT + slot * *j as f32 + (slot - bar_w) * 0.5;
+                    left < x + width && left + bar_w > x
+                })
+                .map(|(_, b)| b.value)
+                .fold(bar.value, f32::max);
+            let y = (baseline - plot_h * (highest_below / top).min(1.0) - 31.0).max(1.0);
+            frame.fill(
+                &Path::rounded_rectangle(
+                    Point::new(x, y),
+                    Size::new(width, 24.0),
+                    Radius::from(12.0),
+                ),
+                tokens.accent,
+            );
+            draw_text_label(
+                &mut frame,
+                bar.tip.clone(),
+                Point::new(x + width * 0.5, y + 12.0),
+                tokens.accent_fg,
+                12.0,
+                Horizontal::Center,
+                Vertical::Center,
+            );
         }
 
         vec![frame.into_geometry()]
-    }
-
-    fn mouse_interaction(
-        &self,
-        _state: &Self::State,
-        bounds: Rectangle,
-        cursor: mouse::Cursor,
-    ) -> mouse::Interaction {
-        if self.mode == SavingsChartMode::PerVideo
-            && !recent_encoded_entries(self.history).is_empty()
-            && cursor.is_over(bounds)
-        {
-            mouse::Interaction::Pointer
-        } else {
-            mouse::Interaction::default()
-        }
     }
 }
 
@@ -1069,15 +1138,21 @@ fn recent_encoded_entries(history: &[JobHistoryEntry]) -> Vec<&JobHistoryEntry> 
 }
 
 /// Kompakter 3.5px Auslastungsbalken unter jedem Hardware-Sensor.
-pub fn mini_gauge<'a, M: 'a>(pct: Option<f32>, tokens: PaletteTokens) -> Element<'a, M> {
-    Canvas::new(MiniGaugeProgram { pct, tokens })
+pub fn mini_gauge<'a, M: 'a>(
+    pct: Option<f32>,
+    warn_at: f32,
+    tokens: PaletteTokens,
+) -> Element<'a, M> {
+    Canvas::new(MiniGaugeProgram { pct, warn_at, tokens })
         .width(Length::Fill)
-        .height(Length::Fixed(4.0))
+        .height(Length::Fixed(6.0))
         .into()
 }
 
 struct MiniGaugeProgram {
     pct: Option<f32>,
+    /// Ab diesem Wert wird der Balken orange.
+    warn_at: f32,
     tokens: PaletteTokens,
 }
 
@@ -1106,9 +1181,7 @@ impl<M> canvas::Program<M> for MiniGaugeProgram {
             let clamped = val.clamp(0.0, 100.0);
             let fill_w = (w * (clamped / 100.0)).max(if clamped > 0.0 { 2.0 } else { 0.0 });
             if fill_w > 0.5 {
-                let color = if clamped >= 92.0 {
-                    self.tokens.status_err
-                } else if clamped >= 80.0 {
+                let color = if clamped >= self.warn_at {
                     self.tokens.status_warn
                 } else {
                     self.tokens.accent
@@ -1122,243 +1195,6 @@ impl<M> canvas::Program<M> for MiniGaugeProgram {
 
         vec![frame.into_geometry()]
     }
-}
-
-/// Vektor-Flussdiagramm der 6-Schritte-Pipeline für „Ablauf & Logik“.
-pub fn pipeline_flow_chart<'a, M: 'a>(
-    settings: &'a AppSettings,
-    lang: AppLanguage,
-    tokens: PaletteTokens,
-) -> Element<'a, M> {
-    Canvas::new(PipelineFlowProgram {
-        settings,
-        lang,
-        tokens,
-    })
-    .width(Length::Fill)
-    .height(Length::Fixed(158.0))
-    .into()
-}
-
-struct PipelineFlowProgram<'a> {
-    settings: &'a AppSettings,
-    lang: AppLanguage,
-    tokens: PaletteTokens,
-}
-
-impl<'a, M> canvas::Program<M> for PipelineFlowProgram<'a> {
-    type State = ();
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &Theme,
-        bounds: Rectangle,
-        _cursor: mouse::Cursor,
-    ) -> Vec<Geometry<Renderer>> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let w = bounds.width.max(300.0);
-        let pad_x = 12.0_f32;
-        let gap = 18.0_f32;
-        let steps = 6_usize;
-        let box_w = ((w - pad_x * 2.0 - gap * (steps as f32 - 1.0)) / steps as f32).max(60.0);
-        let box_h = 66.0_f32;
-        let top_y = 14.0_f32;
-
-        let metric_lbl = match self.settings.quality_metric {
-            QualityMetric::Vmaf => format!(
-                "VMAF ≥ {}",
-                format_decimal(self.settings.vmaf_target, 1, self.lang)
-            ),
-            QualityMetric::Xpsnr => format!(
-                "XPSNR ≥ {}",
-                format_decimal(self.settings.xpsnr_target, 1, self.lang)
-            ),
-        };
-        let backend_lbl = match self.settings.encoder_backend {
-            EncoderBackend::Auto => pick(lang_of(self.lang), "Auto GPU", "Auto GPU"),
-            EncoderBackend::Nvenc => "NVENC",
-            EncoderBackend::Qsv => "Intel QSV",
-            EncoderBackend::Amf => "AMD AMF",
-            EncoderBackend::Cpu => "CPU",
-        };
-        let codec_sub = format!(
-            "{} · {}",
-            self.settings.video_codec.as_str().to_uppercase(),
-            backend_lbl
-        );
-        let deliver_sub = if self.settings.dry_run {
-            pick(self.lang, "Dry-Run (.mkv/.mp4)", "Dry-Run output")
-        } else {
-            pick(self.lang, "Prüfen & Ersetzen", "Check & Replace")
-        };
-
-        let nodes = [
-            (
-                pick(self.lang, "1. Schnell-Scan", "1. Fast Scan"),
-                pick(self.lang, "ffprobe JIT", "ffprobe JIT").to_string(),
-                self.tokens.surface_subtle,
-                self.tokens.border_strong,
-            ),
-            (
-                pick(self.lang, "2. Halbbilder", "2. Interlace"),
-                "idet / bwdif".to_string(),
-                self.tokens.surface_subtle,
-                self.tokens.border_strong,
-            ),
-            (
-                pick(self.lang, "3. Vorladen", "3. Staging"),
-                pick(self.lang, "RAM / SSD", "RAM / SSD").to_string(),
-                self.tokens.surface_subtle,
-                self.tokens.border_strong,
-            ),
-            (
-                pick(self.lang, "4. Qualität", "4. Quality"),
-                metric_lbl,
-                self.tokens.accent_soft,
-                self.tokens.accent,
-            ),
-            (
-                pick(self.lang, "5. Transcode", "5. Encode"),
-                codec_sub,
-                self.tokens.accent_soft,
-                self.tokens.accent,
-            ),
-            (
-                pick(self.lang, "6. Prüfung", "6. Verify"),
-                deliver_sub.to_string(),
-                self.tokens.status_ok_bg,
-                self.tokens.status_ok,
-            ),
-        ];
-
-        for (i, (title, sub, bg, border_c)) in nodes.iter().enumerate() {
-            let x = pad_x + i as f32 * (box_w + gap);
-            let rect = Path::rounded_rectangle(
-                Point::new(x, top_y),
-                Size::new(box_w, box_h),
-                Radius::from(6.0),
-            );
-            frame.fill(&rect, *bg);
-            frame.stroke(
-                &rect,
-                Stroke {
-                    style: stroke::Style::Solid(*border_c),
-                    width: 1.2,
-                    ..Stroke::default()
-                },
-            );
-
-            draw_text_label(
-                &mut frame,
-                (*title).to_string(),
-                Point::new(x + box_w * 0.5, top_y + 23.0),
-                self.tokens.text,
-                11.5,
-                Horizontal::Center,
-                Vertical::Center,
-                false,
-            );
-            draw_text_label(
-                &mut frame,
-                sub.clone(),
-                Point::new(x + box_w * 0.5, top_y + 44.0),
-                self.tokens.text_muted,
-                10.5,
-                Horizontal::Center,
-                Vertical::Center,
-                true,
-            );
-
-            // Pfeil zum nächsten Schritt
-            if i + 1 < steps {
-                let ax1 = x + box_w + 2.0;
-                let ax2 = x + box_w + gap - 3.0;
-                let ay = top_y + box_h * 0.5;
-                frame.stroke(
-                    &Path::line(Point::new(ax1, ay), Point::new(ax2, ay)),
-                    Stroke {
-                        style: stroke::Style::Solid(self.tokens.text_muted),
-                        width: 1.5,
-                        ..Stroke::default()
-                    },
-                );
-                let head = Path::new(|b| {
-                    b.move_to(Point::new(ax2 - 4.0, ay - 3.5));
-                    b.line_to(Point::new(ax2, ay));
-                    b.line_to(Point::new(ax2 - 4.0, ay + 3.5));
-                });
-                frame.stroke(
-                    &head,
-                    Stroke {
-                        style: stroke::Style::Solid(self.tokens.text_muted),
-                        width: 1.5,
-                        ..Stroke::default()
-                    },
-                );
-            }
-        }
-
-        // Skip-Abzweig von Schritt 4 ("4. Qualität") nach unten zur Merkliste
-        let step4_cx = pad_x + 3.0 * (box_w + gap) + box_w * 0.5;
-        let skip_y = top_y + box_h + 26.0;
-        frame.stroke(
-            &Path::line(
-                Point::new(step4_cx, top_y + box_h),
-                Point::new(step4_cx, skip_y),
-            ),
-            Stroke {
-                style: stroke::Style::Solid(self.tokens.status_warn),
-                width: 1.3,
-                line_dash: LineDash {
-                    segments: &[4.0, 3.0],
-                    offset: 0,
-                },
-                ..Stroke::default()
-            },
-        );
-        let skip_w = 270.0_f32.min(w - pad_x * 2.0);
-        let skip_x = (step4_cx - skip_w * 0.5).clamp(pad_x, w - pad_x - skip_w);
-        let skip_rect = Path::rounded_rectangle(
-            Point::new(skip_x, skip_y),
-            Size::new(skip_w, 34.0),
-            Radius::from(5.0),
-        );
-        frame.fill(&skip_rect, self.tokens.status_warn_bg);
-        frame.stroke(
-            &skip_rect,
-            Stroke {
-                style: stroke::Style::Solid(self.tokens.status_warn),
-                width: 1.1,
-                ..Stroke::default()
-            },
-        );
-        draw_text_label(
-            &mut frame,
-            format!(
-                "{} (< {}%)",
-                pick(
-                    self.lang,
-                    "Ersparnis zu gering → Merkliste (Original bleibt)",
-                    "Low savings → Skip List (Original untouched)"
-                ),
-                format_decimal(self.settings.min_savings_percent, 0, self.lang)
-            ),
-            Point::new(skip_x + skip_w * 0.5, skip_y + 17.0),
-            self.tokens.status_warn,
-            11.0,
-            Horizontal::Center,
-            Vertical::Center,
-            false,
-        );
-
-        vec![frame.into_geometry()]
-    }
-}
-
-fn lang_of(lang: AppLanguage) -> AppLanguage {
-    lang
 }
 
 #[cfg(test)]
@@ -1388,10 +1224,63 @@ mod tests {
     }
 
     #[test]
-    fn compute_nice_ceil_produces_clean_axis_steps() {
-        assert_eq!(compute_nice_ceil(0.0, 60.0), 100.0);
-        assert_eq!(compute_nice_ceil(110.0, 60.0), 150.0);
-        assert_eq!(compute_nice_ceil(180.0, 60.0), 200.0);
-        assert_eq!(compute_nice_ceil(420.0, 60.0), 500.0);
+    fn savings_periods_fill_gaps_and_ignore_old_entries() {
+        let entry = |at: &str, gb: i64, status: HistoryStatus| JobHistoryEntry {
+            id: at.to_string(),
+            source_path: String::new(),
+            output_path: None,
+            file_name: "a.mkv".to_string(),
+            old_size_bytes: gb * 2,
+            new_size_bytes: Some(gb),
+            savings_bytes: gb,
+            savings_pct: Some(50.0),
+            determined_cq: None,
+            quality_metric: None,
+            quality_score: None,
+            encoder_profile: None,
+            duration_secs: 1.0,
+            status,
+            error_log: None,
+            finished_at: at.to_string(),
+        };
+        // mittags, damit die Zeitzone den Tag nicht verschiebt
+        let history = [
+            entry("2027-01-05T11:00:00Z", 5, HistoryStatus::Replaced),
+            entry("2027-01-04T11:00:00Z", 3, HistoryStatus::DryRunSaved),
+            entry("2027-01-04T11:00:00Z", 99, HistoryStatus::Failed),
+            entry("2027-01-03T11:00:00Z", 2, HistoryStatus::Replaced),
+            entry("2026-12-30T11:00:00Z", 7, HistoryStatus::Replaced),
+            entry("2025-01-05T11:00:00Z", 1000, HistoryStatus::Replaced),
+            entry("kaputt", 1000, HistoryStatus::Replaced),
+        ];
+        let today = NaiveDate::from_ymd_opt(2027, 1, 5).unwrap();
+        let of = |mode| savings_periods(&history, mode, today, AppLanguage::De);
+
+        let days = of(SavingsChartMode::Days);
+        assert_eq!(days.len(), 14);
+        assert_eq!(days[13], ("5.".to_string(), 5));
+        assert_eq!(days[12], ("4.".to_string(), 3));
+        assert_eq!(days[7], ("30.".to_string(), 7));
+        assert_eq!(days[9].1, 0);
+        // Woche beginnt am Montag, dem 4. Januar
+        let weeks = of(SavingsChartMode::Weeks);
+        assert_eq!(weeks[11], ("KW 1".to_string(), 8));
+        assert_eq!(weeks[10], ("KW 53".to_string(), 9));
+        let months = of(SavingsChartMode::Months);
+        assert_eq!(months[11], ("Jan".to_string(), 10));
+        assert_eq!(months[10], ("Dez".to_string(), 7));
+        assert_eq!(months.iter().map(|m| m.1).sum::<i64>(), 17);
     }
+
+    #[test]
+    fn tight_ceil_leaves_little_air() {
+        assert_eq!(tight_ceil(0.0), 1.0);
+        assert_eq!(tight_ceil(61.8), 80.0);
+        assert_eq!(tight_ceil(1210.0), 1600.0);
+        for v in 1..2000 {
+            let top = tight_ceil(v as f32);
+            assert!(top >= v as f32 - 0.01 && top <= v as f32 * 1.4, "{v} -> {top}");
+        }
+    }
+
 }

@@ -1,4 +1,4 @@
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Datelike, Local};
 
 use crate::models::{AppLanguage, HistoryStatus, QueueStatus, SchedulerState, SkipReason};
 
@@ -69,6 +69,17 @@ pub fn format_gb_precise(bytes: i64, lang: AppLanguage) -> String {
     format!("{} GB", format_decimal(gb, 2, lang))
 }
 
+/// Größe mit höchstens drei bis vier Ziffern: „1,24 TB“, „410 GB“, „61,8 GB“.
+pub fn format_size_short(bytes: i64, lang: AppLanguage) -> String {
+    let gb = bytes as f64 / GIB;
+    if gb.abs() >= 1000.0 {
+        format!("{} TB", format_decimal(gb / 1024.0, 2, lang))
+    } else {
+        let decimals = usize::from(gb.abs() < 100.0);
+        format!("{} GB", format_decimal(gb, decimals, lang))
+    }
+}
+
 pub fn format_mb(bytes: i64, lang: AppLanguage) -> String {
     let mb = bytes as f64 / MIB;
     format!("{} MB", format_decimal(mb.round(), 0, lang))
@@ -120,6 +131,39 @@ pub fn format_timestamp(iso: &str, lang: AppLanguage) -> String {
     match lang {
         AppLanguage::De => local.format("%d.%m.%y, %H:%M").to_string(),
         AppLanguage::En => local.format("%m/%d/%y, %H:%M").to_string(),
+    }
+}
+
+/// Datum ohne Jahr für Tabellen: „21.12. 18:35“. Bei früheren Jahren steht das Jahr dabei.
+pub fn format_date_short(iso: &str, lang: AppLanguage) -> String {
+    let Ok(parsed) = DateTime::parse_from_rfc3339(iso) else {
+        return iso.to_string();
+    };
+    let local: DateTime<Local> = parsed.with_timezone(&Local);
+    let this_year = local.year() == Local::now().year();
+    local
+        .format(match (lang, this_year) {
+            (AppLanguage::De, true) => "%d.%m. %H:%M",
+            (AppLanguage::De, false) => "%d.%m.%Y",
+            (AppLanguage::En, true) => "%m/%d %H:%M",
+            (AppLanguage::En, false) => "%m/%d/%Y",
+        })
+        .to_string()
+}
+
+/// Kurze Dauer: „45 s“, „12 min“, „1:05 Std.“.
+pub fn format_duration_short(secs: f64, lang: AppLanguage) -> String {
+    if !secs.is_finite() || secs < 1.0 {
+        return "—".to_string();
+    }
+    if secs < 60.0 {
+        return format!("{secs:.0} s");
+    }
+    let minutes = (secs / 60.0).round() as u64;
+    if minutes < 60 {
+        format!("{minutes} min")
+    } else {
+        format!("{}:{:02} {}", minutes / 60, minutes % 60, pick(lang, "Std.", "h"))
     }
 }
 

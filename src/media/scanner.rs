@@ -92,6 +92,24 @@ pub struct ScanReport {
     pub errors: Vec<String>,
 }
 
+impl ScanReport {
+    /// Zählt einen früheren Bericht dazu, wenn mehrere Pfade nacheinander durchsucht werden.
+    pub fn add_earlier(&mut self, earlier: ScanReport) {
+        self.scanned_files += earlier.scanned_files;
+        self.enqueued_count += earlier.enqueued_count;
+        self.already_queued_count += earlier.already_queued_count;
+        self.skipped_codec_count += earlier.skipped_codec_count;
+        self.skipped_collision_count += earlier.skipped_collision_count;
+        self.skipped_disc_count += earlier.skipped_disc_count;
+        self.skipped_cached_count += earlier.skipped_cached_count;
+        self.skipped_tiny_count += earlier.skipped_tiny_count;
+        self.skipped_processed_count += earlier.skipped_processed_count;
+        self.skipped_unstable_count += earlier.skipped_unstable_count;
+        self.error_count += earlier.error_count;
+        self.errors.splice(0..0, earlier.errors);
+    }
+}
+
 /// Prüft, ob die Dateiendung zu den unterstützten Video-Formaten gehört.
 pub fn is_video_extension(path: &Path) -> bool {
     path.extension()
@@ -136,6 +154,40 @@ pub fn contains_disc_marker(dir: &Path) -> bool {
     }
 
     false
+}
+
+/// Liegt der Pfad irgendwo in einer DVD-/Blu-ray-Struktur? Gilt auch für Unterordner wie
+/// `BDMV\STREAM` und für einzelne Dateien daraus: Ersetzen würde die Disc zerstören.
+fn belongs_to_disc(path: &Path, is_file: bool) -> bool {
+    let inside = path.ancestors().skip(usize::from(is_file)).any(|dir| {
+        dir.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+            name.eq_ignore_ascii_case("VIDEO_TS") || name.eq_ignore_ascii_case("BDMV")
+        })
+    });
+    inside || (is_file && path.parent().is_some_and(contains_disc_marker))
+}
+
+/// Andere Videos im selben Ordner mit gleichem Namen, aber anderer Endung.
+fn same_name_neighbours(file: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(stem)) = (file.parent(), file.file_stem()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let path = Path::new(&name);
+            path.file_stem().is_some_and(|s| s.eq_ignore_ascii_case(stem))
+                && !file.file_name().is_some_and(|f| f.eq_ignore_ascii_case(&name))
+                && is_video_extension(path)
+                && !is_bitcrimp_temp_file(&name.to_string_lossy())
+                && e.metadata().is_ok_and(|m| m.is_file() && !is_tiny_dummy_file(m.len()))
+        })
+        .map(|e| e.path())
+        .collect()
 }
 
 fn detect_name_collisions_iter<'a>(paths: impl Iterator<Item = &'a Path>) -> HashSet<PathBuf> {
@@ -246,18 +298,25 @@ where
     F: Fn(ScanProgress) + Send + Sync + Clone + 'static,
 {
     let folder_check = folder.to_path_buf();
-    let dir_valid = tokio::task::spawn_blocking(move || folder_check.exists() && folder_check.is_dir())
+    let (is_dir, is_file) =
+        tokio::task::spawn_blocking(move || (folder_check.is_dir(), folder_check.is_file()))
         .await
         .map_err(|e| AppError::Internal(format!("Ordnerprüfung fehlgeschlagen: {e}")))?;
 
-    if !dir_valid {
+    if !is_dir && !is_file {
         return Err(AppError::NotFound(format!(
             "Ordner '{}' existiert nicht oder ist nicht erreichbar",
             folder.display()
         )));
     }
 
-    let folder_str = folder.to_string_lossy().into_owned();
+    // Eine einzelne Datei (hineingezogen) gehört zu ihrem Ordner; der Durchlauf findet nur sie.
+    let folder_str = match folder.parent() {
+        Some(parent) if is_file => parent,
+        _ => folder,
+    }
+    .to_string_lossy()
+    .into_owned();
 
     on_progress(ScanProgress {
         folder_path: folder_str.clone(),
@@ -282,6 +341,10 @@ where
             let mut tiny_skipped = 0usize;
             let mut errors = Vec::new();
             let mut last_emit = Instant::now();
+
+            if belongs_to_disc(&folder_owned, is_file) {
+                return (files, 1, tiny_skipped, errors);
+            }
 
             let mut it = WalkDir::new(&folder_owned).follow_links(false).into_iter();
             while let Some(entry_res) = it.next() {
@@ -397,8 +460,17 @@ where
         };
 
         let total_files = discovered_files.len();
-        let collisions =
-            detect_name_collisions_iter(discovered_files.iter().map(|f| f.path.as_path()));
+        // Bei einer einzelnen Datei kennt der Durchlauf ihre Nachbarn nicht.
+        let neighbours: Vec<PathBuf> = match discovered_files.first() {
+            Some(only) if is_file => same_name_neighbours(&only.path),
+            _ => Vec::new(),
+        };
+        let collisions = detect_name_collisions_iter(
+            discovered_files
+                .iter()
+                .map(|f| f.path.as_path())
+                .chain(neighbours.iter().map(PathBuf::as_path)),
+        );
         let skip_index = db_cloned.load_skip_list_index()?;
         let history_index = db_cloned.load_processed_history_index()?;
         let now_dt = Utc::now();
@@ -665,6 +737,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_single_file_is_queued_without_its_neighbours() {
+        let root = tempdir().expect("Tempdir");
+        for name in ["movie1.mkv", "movie2.mkv"] {
+            std::fs::File::create(root.path().join(name))
+                .unwrap()
+                .set_len(MIN_VIDEO_FILE_SIZE_BYTES)
+                .unwrap();
+        }
+        let db = Arc::new(Database::open_in_memory().expect("DB"));
+        let file = root.path().join("movie1.mkv");
+        scan_folder(&file, &db, &NasIoLock::new(), &AppSettings::default())
+            .await
+            .expect("Einzelne Datei");
+
+        let jobs = db.list_queue_jobs().expect("Queue");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].file_name, "movie1.mkv");
+        assert_eq!(jobs[0].folder_group, root.path().to_string_lossy());
+    }
+
+    #[tokio::test]
+    async fn a_single_file_keeps_disc_and_same_name_protection() {
+        let root = tempdir().expect("Tempdir");
+        let make = |rel: &str| {
+            let path = root.path().join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_len(MIN_VIDEO_FILE_SIZE_BYTES)
+                .unwrap();
+            path
+        };
+        let dvd = make("Film/VIDEO_TS/VTS_01_1.VOB");
+        let bluray = make("Film2/BDMV/STREAM/00001.m2ts");
+        let mp4 = make("Serie/Folge.mp4");
+        make("Serie/folge.mkv");
+
+        let db = Arc::new(Database::open_in_memory().expect("DB"));
+        let (lock, settings) = (NasIoLock::new(), AppSettings::default());
+        for path in [&dvd, &bluray, &bluray.parent().unwrap().to_path_buf()] {
+            let report = scan_folder(path, &db, &lock, &settings).await.expect("Scan");
+            assert_eq!(report.skipped_disc_count, 1, "{}", path.display());
+        }
+        let report = scan_folder(&mp4, &db, &lock, &settings).await.expect("Scan");
+        assert_eq!(report.skipped_collision_count, 1);
+        assert!(db.list_queue_jobs().expect("Queue").is_empty());
+    }
+
     #[test]
     fn recently_modified_stability_filter_behaves_correctly() {
         let now = 1_700_000_100_i64;
@@ -702,7 +823,7 @@ mod tests {
             new_size_bytes: Some(MIN_VIDEO_FILE_SIZE_BYTES as i64),
             savings_bytes: 0,
             savings_pct: Some(0.0),
-            determined_cq: Some(36),
+            determined_cq: Some(36.0),
             quality_metric: Some("vmaf".to_string()),
             quality_score: Some(96.0),
             encoder_profile: Some("uhq".to_string()),

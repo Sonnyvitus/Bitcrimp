@@ -1,7 +1,7 @@
 use iced::widget::{
-    Column, Row, Space, button, checkbox, column, container, pick_list, row, text, text_input,
+    Column, Row, Space, button, column, container, pick_list, row, text, text_input, toggler,
 };
-use iced::{Alignment, Element, Length};
+use iced::{Alignment, Color, Element, Length};
 
 use crate::media::tools::{ToolUpdateState, ToolsStatus};
 use crate::models::{
@@ -12,11 +12,14 @@ use crate::models::{
 use crate::ui::i18n::{format_mb, pick};
 use crate::ui::icons::{Icon, render_icon};
 use crate::ui::theme::{
-    MONO_FONT, PaletteTokens, Tone, banner_style, card_style, chip_button_style,
-    primary_button_style, secondary_button_style, subtle_card_style, table_header_style,
-    table_row_style, text_input_style, menu_style, pick_list_style, checkbox_style,
+    PaletteTokens, STRONG_FONT, TEXT_BODY, TEXT_SMALL, Tone, card_style, chip_button_style,
+    link_button_style, menu_style, pick_list_style, primary_button_style, secondary_button_style,
+    sidebar_style, text_input_style, toggler_style,
 };
-use crate::ui::widgets::{badge, help_tip};
+use crate::ui::widgets::{
+    action_button, color_dot, divider, heading, help_tip, muted, page_header, pill, segments,
+    tooltip_wrap,
+};
 use crate::updater::AvailableUpdate;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,11 +93,34 @@ impl SettingsViewState {
         self.max_workers_hd_input = format!("{}", settings.max_workers_hd);
     }
 
+    /// Übernimmt Werte, die außerhalb der Optionen gespeichert werden. Noch nicht gespeicherte
+    /// Änderungen in den Optionen bleiben dabei erhalten.
+    pub fn adopt_instant_settings(&mut self, settings: &AppSettings) {
+        self.draft.language = settings.language;
+        self.draft.watch_enabled = settings.watch_enabled;
+        self.draft.watch_interval_mins = settings.watch_interval_mins;
+        self.draft.watch_scan_on_startup = settings.watch_scan_on_startup;
+        self.draft.watch_auto_start = settings.watch_auto_start;
+    }
+
     pub fn sync_quality_target_input(&mut self) {
         self.quality_target_input = match self.draft.quality_metric {
             QualityMetric::Vmaf => format!("{}", self.draft.vmaf_target),
             QualityMetric::Xpsnr => format!("{}", self.draft.xpsnr_target),
         };
+    }
+
+    /// Steht in einem Zahlenfeld etwas, das keine passende Zahl ist?
+    fn has_invalid_number(&self) -> bool {
+        let decimal = |raw: &str| {
+            raw.trim().replace(',', ".").parse::<f64>().is_ok_and(f64::is_finite)
+        };
+        let small = |raw: &str| raw.trim().parse::<u8>().is_ok();
+        !(decimal(&self.quality_target_input)
+            && decimal(&self.min_savings_input)
+            && small(&self.aq_strength_input)
+            && small(&self.max_workers_4k_input)
+            && small(&self.max_workers_hd_input))
     }
 
     /// Übernimmt alle Texteingabefelder sauber in ein normalisiertes `AppSettings`.
@@ -141,8 +167,8 @@ fn parse_csv_tokens(raw: &str) -> Vec<String> {
 pub enum SettingsMsg {
     OpenPipeline,
     Save,
+    Discard,
     ToggleDryRun(bool),
-    ToggleReplaceOriginals(bool),
     ToggleDeleteCorrupt(bool),
     DryRunOutputDirChanged(String),
     BrowseFolder(FolderPickerTarget),
@@ -156,6 +182,7 @@ pub enum SettingsMsg {
     SearchSpeedChanged(SearchSpeed),
     PreserveHdrChanged(bool),
     RestoreFilmGrainChanged(bool),
+    ProtectWeakScenesChanged(bool),
     RefreshEncoders,
     LanguageChanged(AppLanguage),
     ThemeChanged(ThemePreference),
@@ -239,1466 +266,1249 @@ fn resolve_preview_encoder(
     (expected_name(codec, preferred_order[0]).to_string(), true)
 }
 
+/// Breite der Spalte mit Schaltern, Auswahl- und Eingabefeldern.
+const CONTROL_WIDTH: f32 = 320.0;
+
+type Msg = SettingsMsg;
+
+pub struct UpdateInfo<'a> {
+    pub pending: Option<&'a AvailableUpdate>,
+    pub status_text: Option<&'a str>,
+    pub checking: bool,
+    pub installing: bool,
+    pub progress_pct: Option<f32>,
+}
+
 pub fn view<'a>(
     state: &'a SettingsViewState,
     app_info: Option<&'a AppInfo>,
-    pending_update: Option<&'a AvailableUpdate>,
-    update_status_text: Option<&'a str>,
-    checking_update: bool,
-    installing_update: bool,
-    update_progress_pct: Option<f32>,
+    update: UpdateInfo<'a>,
     lang: AppLanguage,
     tokens: PaletteTokens,
-) -> Element<'a, SettingsMsg> {
-    let draft = &state.draft;
-
-    let mut save_btn = button(
-        row![
-            render_icon(Icon::Check, 13.0, tokens.accent_fg),
-            text(if state.saving {
-                pick(lang, "Speichere...", "Saving...")
-            } else {
-                pick(lang, "Speichern", "Save")
-            })
-            .size(12),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
-    )
-    .padding([6, 13])
-    .style(primary_button_style(tokens));
-    if !state.saving {
-        save_btn = save_btn.on_press(SettingsMsg::Save);
-    }
-
-    let header = container(
-        row![
-            column![
-                text(pick(lang, "Einstellungen & Updates", "Settings & Updates"))
-                    .size(16)
-                    .color(tokens.text),
-                text(pick(
+) -> Element<'a, Msg> {
+    column![
+        page_header(
+            pick(lang, "Optionen", "Settings"),
+            muted(
+                pick(
                     lang,
-                    "Sicherheitsnetz, Intelligente Automatik, Pfade, Medien-Tools & Updates.",
-                    "Safety guardrails, Smart Automation, paths, media tools & updates.",
-                ))
-                .size(12)
-                .color(tokens.text_muted),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
-            button(
-                row![
-                    render_icon(Icon::Workflow, 13.0, tokens.text),
-                    text(pick(lang, "Wie funktioniert die Logik?", "How Does It Work?")).size(12),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
+                    "Die Voreinstellungen passen für die meisten Videos.",
+                    "The defaults are right for most videos.",
+                ),
+                tokens
+            ),
+            action_button(
+                Icon::Workflow,
+                pick(lang, "So arbeitet Bitcrimp", "How Bitcrimp works"),
+                tokens.text
             )
-            .padding([6, 11])
             .style(secondary_button_style(tokens))
-            .on_press(SettingsMsg::OpenPipeline),
-            save_btn,
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([12, 16])
-    .style(card_style(tokens));
-
-    let mut root = Column::new().spacing(14).push(header);
-
-    if let Some((msg, is_err)) = &state.save_message {
-        root = root.push(
-            container(text(msg.as_str()).size(12).color(if *is_err {
-                tokens.status_err
-            } else {
-                tokens.status_ok
-            }))
-            .width(Length::Fill)
-            .padding([8, 12])
-            .style(banner_style(
-                tokens,
-                if *is_err { Tone::Err } else { Tone::Ok },
-            )),
-        );
-    }
-
-    // 1. Betriebsmodus & Datensicherheit
-    let sec1 = section_card(
-        pick(
-            lang,
-            "Betriebsmodus & Datensicherheit",
-            "Operation Mode & Data Safety",
+            .on_press(Msg::OpenPipeline),
+            tokens,
         ),
-        column![
-            row![
-                checkbox(draft.dry_run)
-                    .label(pick(
-                        lang,
-                        "Testmodus (Dry-Run) aktiv – Originale werden niemals gelöscht",
-                        "Dry-Run Mode active – Originals are never deleted",
-                    ))
-                    .on_toggle(SettingsMsg::ToggleDryRun)
-                    .size(15)
-                    .text_size(12)
-                    .style(checkbox_style(tokens)),
-                help_tip(
-                    pick(
-                        lang,
-                        "Sicherheitsnetz (empfohlen zum Testen): Neue Videos werden zusätzlich erstellt, Originale bleiben unberührt.",
-                        "Safety net (recommended for testing): Encodes are written alongside originals without deleting anything."
-                    ),
-                    tokens
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            row![
-                checkbox(!draft.dry_run && draft.replace_originals)
-                    .label(pick(
-                        lang,
-                        "Originale nach Verifizierung sicher ersetzen (mit Größenvergleich)",
-                        "Safely replace originals after verification (with size check)",
-                    ))
-                    .on_toggle(SettingsMsg::ToggleReplaceOriginals)
-                    .size(15)
-                    .text_size(12)
-                    .style(checkbox_style(tokens)),
-                help_tip(
-                    pick(
-                        lang,
-                        "Löscht das Original erst ganz am Ende, wenn Laufzeit, Videoende, Tonspuren und Platzersparnis stimmen und die neue Datei vollständig auf dem Laufwerk liegt.",
-                        "Only deletes the original at the very end, once duration, end of video, audio tracks and savings check out and the new file is completely on the drive."
-                    ),
-                    tokens
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            row![
-                checkbox(draft.delete_corrupt_files)
-                    .label(pick(
-                        lang,
-                        "Defekte, unlesbare Videos endgültig löschen (kein Papierkorb!)",
-                        "Permanently delete corrupt, unreadable videos (no recycle bin!)",
-                    ))
-                    .on_toggle(SettingsMsg::ToggleDeleteCorrupt)
-                    .size(15)
-                    .text_size(12)
-                    .style(checkbox_style(tokens)),
-                help_tip(
-                    pick(
-                        lang,
-                        "Nur für Dateien, die sich nicht abspielen lassen, z. B. „moov atom not found“, kaputter MKV-Kopf oder eine Datei nur aus Nullbytes (abgebrochener Download). Vor dem Löschen prüft Bitcrimp die Datei neu mit ffprobe und ffmpeg; beide müssen scheitern. Nie gelöscht wird bei Laufwerks- oder Zugriffsfehlern, bei Dateien jünger als 24 Stunden und im Testmodus. Jede Löschung steht mit Pfad und Grund im Verlauf. Achtung: Auf NAS-Freigaben gibt es keinen Papierkorb, die Datei ist danach wirklich weg.",
-                        "Only for files that cannot be played, e.g. \"moov atom not found\", a broken MKV header or a file of nothing but zero bytes (aborted download). Before deleting, Bitcrimp checks the file again with ffprobe and ffmpeg; both must fail. Never deletes on drive or access errors, files younger than 24 hours, or in Dry-Run mode. Every deletion is logged in the history with path and reason. Warning: network shares have no recycle bin, the file is really gone.",
-                    ),
-                    tokens
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            field_block(
-                pick(
-                    lang,
-                    "Optionaler Zielordner im Testmodus (leer = neben Original)",
-                    "Optional Dry-Run output folder (empty = next to original)",
-                ),
-                pick(
-                    lang,
-                    "Bleibt das Feld leer, landet die Testdatei direkt im selben Ordner wie das Original. Mit Ordnerpfad werden alle Testdateien zentral dort abgelegt.",
-                    "When left empty, the test file is placed in the same folder as the original. With a folder path set, all test outputs go there.",
-                ),
-                row![
-                    text_input(
-                        pick(lang, "z. B. D:\\Bitcrimp_Testausgabe", "e.g. D:\\Bitcrimp_DryRun"),
-                        &draft.dry_run_output_dir,
-                    )
-                    .on_input(SettingsMsg::DryRunOutputDirChanged)
-                    .size(12)
-                    .padding([6, 9])
-                    .width(Length::Fill)
-                    .style(text_input_style(tokens)),
-                    browse_btn(FolderPickerTarget::DryRunOutputDir, lang, tokens),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-                .into(),
-                tokens,
-            ),
-        ]
-        .spacing(10),
-        tokens,
-    );
-    root = root.push(sec1);
-
-    // 2. Intelligente Automatik + Encoder-Erkennung
-    let codec_opts = vec![
-        SelectOption(
-            VideoCodec::Av1,
-            pick(lang, "AV1 (Empfohlen – beste Ersparnis)", "AV1 (Recommended – best savings)"),
-        ),
-        SelectOption(
-            VideoCodec::Hevc,
-            pick(lang, "HEVC / H.265 (ideal für ältere GPUs)", "HEVC / H.265 (great for older GPUs)"),
-        ),
-        SelectOption(
-            VideoCodec::H264,
-            pick(lang, "H.264 / AVC (maximale Kompatibilität)", "H.264 / AVC (maximum compatibility)"),
-        ),
-    ];
-    let cur_codec = codec_opts.iter().find(|o| o.0 == draft.video_codec).cloned();
-
-    let backend_opts = vec![
-        SelectOption(
-            EncoderBackend::Auto,
-            pick(lang, "Automatisch (NVENC → QSV → AMF → CPU)", "Auto (NVENC → QSV → AMF → CPU)"),
-        ),
-        SelectOption(EncoderBackend::Nvenc, "NVIDIA NVENC"),
-        SelectOption(EncoderBackend::Qsv, "Intel Quick Sync (QSV)"),
-        SelectOption(EncoderBackend::Amf, "AMD AMF"),
-        SelectOption(
-            EncoderBackend::Cpu,
-            pick(lang, "CPU (Software-Encoding)", "CPU (Software Encoding)"),
-        ),
-    ];
-    let cur_backend = backend_opts
-        .iter()
-        .find(|o| o.0 == draft.encoder_backend)
-        .cloned();
-
-    let format_opts = vec![
-        SelectOption(
-            OutputFormat::Mkv,
-            pick(lang, "MKV (Matroska · Empfohlen)", "MKV (Matroska · Recommended)"),
-        ),
-        SelectOption(
-            OutputFormat::Mp4,
-            pick(lang, "MP4 (Geräte-Kompatibilität)", "MP4 (Device Compatibility)"),
-        ),
-    ];
-    let cur_format = format_opts
-        .iter()
-        .find(|o| o.0 == draft.output_format)
-        .cloned();
-
-    let audio_opts = vec![
-        SelectOption(
-            AudioMode::Auto,
-            pick(lang, "Smart-Modus (Empfohlen)", "Smart Mode (Recommended)"),
-        ),
-        SelectOption(
-            AudioMode::Passthrough,
-            pick(lang, "Immer unverändert lassen (Passthrough)", "Always keep unchanged (Passthrough)"),
-        ),
-        SelectOption(
-            AudioMode::Opus96,
-            pick(lang, "Immer stark komprimieren (Opus 96k)", "Always compress strongly (Opus 96k)"),
-        ),
-    ];
-    let cur_audio = audio_opts.iter().find(|o| o.0 == draft.audio_mode).cloned();
-
-    let surround_opts = vec![
-        SelectOption(
-            SmartAudioSurround::Copy,
-            pick(lang, "5.1 / 7.1 unverändert lassen (Empfohlen)", "Keep 5.1 / 7.1 unchanged (Recommended)"),
-        ),
-        SelectOption(
-            SmartAudioSurround::Opus,
-            pick(lang, "5.1 / 7.1 in Opus komprimieren (256k / 320k)", "Compress 5.1 / 7.1 to Opus (256k / 320k)"),
-        ),
-    ];
-    let cur_surround = surround_opts
-        .iter()
-        .find(|o| o.0 == draft.smart_audio_surround)
-        .cloned();
-
-    let speed_opts = vec![
-        SelectOption(
-            SearchSpeed::Balanced,
-            pick(lang, "Ausgewogen (Empfohlen · 4–5 Stichproben)", "Balanced (Recommended · 4–5 samples)"),
-        ),
-        SelectOption(
-            SearchSpeed::Fast,
-            pick(lang, "Schnell (max. Tempo · 3 Stichproben)", "Fast (max speed · 3 samples)"),
-        ),
-        SelectOption(
-            SearchSpeed::Thorough,
-            pick(lang, "Gründlich (höchste Genauigkeit · 6–8 Stichproben)", "Thorough (highest accuracy · 6–8 samples)"),
-        ),
-    ];
-    let cur_speed = speed_opts.iter().find(|o| o.0 == draft.search_speed).cloned();
-
-    let (preview_enc, preview_avail) = resolve_preview_encoder(
-        draft.video_codec,
-        draft.encoder_backend,
-        state.encoder_caps.as_ref(),
-    );
-
-    let mut enc_chips = Row::new().spacing(6).align_y(Alignment::Center);
-    if let Some(caps) = &state.encoder_caps {
-        for e in caps.encoders.iter().filter(|e| e.available).take(8) {
-            enc_chips = enc_chips.push(badge(
-                e.encoder.clone(),
-                if e.encoder == preview_enc {
-                    Tone::Accent
-                } else {
-                    Tone::Neutral
-                },
-                tokens,
-            ));
-        }
-    }
-
-    let mut refresh_enc_btn = button(
-        row![
-            render_icon(Icon::Refresh, 12.0, tokens.text),
-            text(if state.checking_encoders {
-                pick(lang, "Prüfe...", "Checking...")
-            } else {
-                pick(lang, "Hardware neu prüfen", "Re-check Hardware")
-            })
-            .size(11),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-    )
-    .padding([4, 9])
-    .style(secondary_button_style(tokens));
-    if !state.checking_encoders {
-        refresh_enc_btn = refresh_enc_btn.on_press(SettingsMsg::RefreshEncoders);
-    }
-
-    let mut enc_box_col = column![
-        row![
-            text(pick(lang, "Aktiver Encoder:", "Active encoder:"))
-                .size(12)
-                .color(tokens.text_muted),
-            badge(preview_enc.clone(), Tone::Accent, tokens),
-            badge(
-                if preview_avail {
-                    pick(lang, "Bereit", "Ready")
-                } else {
-                    pick(lang, "Nicht unterstützt", "Not supported")
-                },
-                if preview_avail { Tone::Ok } else { Tone::Warn },
-                tokens,
-            ),
-            Space::new().width(Length::Fill),
-            refresh_enc_btn,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-        row![
-            text(pick(lang, "Erkannt:", "Detected:"))
-                .size(11)
-                .color(tokens.text_muted),
-            enc_chips,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
+        safety_section(state, lang, tokens),
+        quality_section(state, lang, tokens),
+        video_section(state, lang, tokens),
+        audio_section(state, lang, tokens),
+        appearance_section(state, lang, tokens),
+        tools_section(state, lang, tokens),
+        advanced_section(state, lang, tokens),
+        about_section(state, app_info, update, lang, tokens),
     ]
-    .spacing(8);
+    .spacing(24)
+    .into()
+}
 
-    if !preview_avail {
-        enc_box_col = enc_box_col.push(
-            text(pick(
+/// Leiste am unteren Rand: erscheint, sobald etwas geändert oder gerade gespeichert wurde.
+pub fn save_bar<'a>(
+    state: &'a SettingsViewState,
+    saved: &AppSettings,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Option<Element<'a, Msg>> {
+    let invalid = state.has_invalid_number();
+    let changed = invalid || state.build_settings_for_save() != *saved;
+    let (icon, color, message) = match &state.save_message {
+        Some((msg, true)) => (Icon::AlertTriangle, tokens.status_err, msg.as_str()),
+        _ if invalid => (
+            Icon::AlertTriangle,
+            tokens.status_err,
+            pick(
                 lang,
-                "Hinweis: Dieser Encoder wird auf der aktuellen Hardware nicht unterstützt. Wähle 'Automatisch', 'HEVC' oder 'CPU'.",
-                "Note: This encoder is not supported on the current hardware. Pick 'Auto', 'HEVC', or 'CPU'."
-            ))
-            .size(11)
-            .color(tokens.status_warn),
-        );
+                "In einem Feld steht keine gültige Zahl.",
+                "One field does not contain a valid number.",
+            ),
+        ),
+        _ if changed => (
+            Icon::Info,
+            tokens.status_warn,
+            pick(
+                lang,
+                "Du hast etwas geändert. Es gilt erst nach dem Speichern.",
+                "You changed something. It only applies once saved.",
+            ),
+        ),
+        Some((msg, false)) => (Icon::Check, tokens.status_ok, msg.as_str()),
+        None => return None,
+    };
+    let mut bar = row![
+        render_icon(icon, 16.0, color),
+        text(message).size(TEXT_BODY).color(tokens.text).width(Length::Fill),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .height(38);
+    if changed {
+        bar = bar
+            .push(
+                button(text(pick(lang, "Verwerfen", "Discard")).size(TEXT_BODY))
+                    .padding([9, 14])
+                    .style(secondary_button_style(tokens))
+                    .on_press_maybe((!state.saving).then_some(Msg::Discard)),
+            )
+            .push(
+                action_button(
+                    Icon::Check,
+                    if state.saving {
+                        pick(lang, "Speichert...", "Saving...")
+                    } else {
+                        pick(lang, "Speichern", "Save")
+                    },
+                    tokens.accent_fg,
+                )
+                .style(primary_button_style(tokens))
+                .on_press_maybe((!state.saving && !invalid).then_some(Msg::Save)),
+            );
     }
+    Some(
+        column![
+            divider(tokens),
+            container(bar)
+                .width(Length::Fill)
+                .padding([12, 20])
+                .style(sidebar_style(tokens)),
+        ]
+        .into(),
+    )
+}
 
-    let surround_control: Element<'a, SettingsMsg> = if draft.audio_mode == AudioMode::Auto {
-        pick_list(surround_opts, cur_surround, |o| {
-            SettingsMsg::SmartAudioSurroundChanged(o.0)
-        })
-        .text_size(12)
-        .padding([6, 10])
+// ---------------------------------------------------------------------------------------------
+// Bausteine
+
+/// Abschnitt: Überschrift mit Symbol, darunter eine Karte mit einer Zeile je Option.
+fn section<'a>(
+    icon: Icon,
+    title: &'a str,
+    rows: Vec<Element<'a, Msg>>,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    column![
+        row![render_icon(icon, 17.0, tokens.accent), heading(title, tokens)]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        rows_card(rows, tokens),
+    ]
+    .spacing(10)
+    .into()
+}
+
+fn rows_card<'a>(rows: Vec<Element<'a, Msg>>, tokens: PaletteTokens) -> Element<'a, Msg> {
+    let mut list = Column::new();
+    for (i, r) in rows.into_iter().enumerate() {
+        if i > 0 {
+            list = list.push(divider(tokens));
+        }
+        list = list.push(r);
+    }
+    container(list).width(Length::Fill).style(card_style(tokens)).into()
+}
+
+/// Eine Option: Name, ein Satz dazu, rechts das Bedienelement. `details` steht hinter dem „?“.
+fn option<'a>(
+    title: &'a str,
+    explanation: &'a str,
+    details: &'a str,
+    control: impl Into<Element<'a, Msg>>,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    option_colored(title, explanation, tokens.text_muted, details, control, tokens)
+}
+
+fn option_colored<'a>(
+    title: &'a str,
+    explanation: &'a str,
+    color: Color,
+    details: &'a str,
+    control: impl Into<Element<'a, Msg>>,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    let mut name = row![text(title).size(TEXT_BODY).font(STRONG_FONT).color(tokens.text)]
+        .spacing(4)
+        .align_y(Alignment::Center);
+    if !details.is_empty() {
+        name = name.push(help_tip(details, tokens));
+    }
+    row![
+        column![name, text(explanation).size(TEXT_BODY).color(color)].spacing(3).width(Length::Fill),
+        container(control)
+            .width(Length::Fixed(CONTROL_WIDTH))
+            .align_x(Alignment::End),
+    ]
+    .spacing(24)
+    .padding([13, 16])
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn switch<'a>(on: bool, to_msg: Option<fn(bool) -> Msg>, tokens: PaletteTokens) -> Element<'a, Msg> {
+    toggler(on)
+        .size(24)
+        .style(toggler_style(tokens))
+        .on_toggle_maybe(to_msg)
+        .into()
+}
+
+fn select<'a, T: Copy + PartialEq + Eq + 'a>(
+    options: Vec<(T, &'static str)>,
+    current: T,
+    to_msg: fn(T) -> Msg,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    let options: Vec<SelectOption<T>> =
+        options.into_iter().map(|(value, label)| SelectOption(value, label)).collect();
+    let selected = options.iter().find(|o| o.0 == current).cloned();
+    pick_list(options, selected, move |o| to_msg(o.0))
+        .text_size(TEXT_BODY)
+        .padding([9, 12])
         .width(Length::Fill)
         .style(pick_list_style(tokens))
         .menu_style(menu_style(tokens))
         .into()
-    } else {
-        container(
-            text(
-                cur_surround
-                    .map(|o| o.1)
-                    .unwrap_or("—"),
-            )
-            .size(12)
-            .color(tokens.text_muted),
-        )
-        .width(Length::Fill)
-        .padding([6, 10])
-        .style(subtle_card_style(tokens))
+}
+
+fn field<'a>(
+    placeholder: &'a str,
+    value: &'a str,
+    width: Length,
+    to_msg: fn(String) -> Msg,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    text_input(placeholder, value)
+        .on_input(to_msg)
+        .size(TEXT_BODY)
+        .padding([9, 12])
+        .width(width)
+        .style(text_input_style(tokens))
         .into()
-    };
+}
 
-    let audio_lang_presets = row![
-        preset_chip(pick(lang, "Alle", "All"), "", &state.keep_audio_langs_input, SettingsMsg::KeepAudioLangsChanged, tokens),
-        preset_chip(pick(lang, "Deutsch", "German"), "de", &state.keep_audio_langs_input, SettingsMsg::KeepAudioLangsChanged, tokens),
-        preset_chip("DE + EN", "de, en", &state.keep_audio_langs_input, SettingsMsg::KeepAudioLangsChanged, tokens),
-        preset_chip(pick(lang, "Englisch", "English"), "en", &state.keep_audio_langs_input, SettingsMsg::KeepAudioLangsChanged, tokens),
-    ]
-    .spacing(5);
-
-    let sub_lang_presets = row![
-        preset_chip(pick(lang, "Alle", "All"), "", &state.keep_subtitle_langs_input, SettingsMsg::KeepSubtitleLangsChanged, tokens),
-        preset_chip(pick(lang, "Deutsch", "German"), "de", &state.keep_subtitle_langs_input, SettingsMsg::KeepSubtitleLangsChanged, tokens),
-        preset_chip("DE + EN", "de, en", &state.keep_subtitle_langs_input, SettingsMsg::KeepSubtitleLangsChanged, tokens),
-        preset_chip(pick(lang, "Keine", "None"), "none", &state.keep_subtitle_langs_input, SettingsMsg::KeepSubtitleLangsChanged, tokens),
-    ]
-    .spacing(5);
-
-    let sec2 = section_card(
-        pick(
-            lang,
-            "Intelligente Automatik (Empfohlen)",
-            "Smart Automation (Recommended)",
-        ),
-        column![
-            container(
-                row![
-                    render_icon(Icon::Info, 14.0, tokens.accent),
-                    text(pick(
-                        lang,
-                        "Bitcrimp wählt pro Video automatisch den sparsamsten CQ-Wert für maximale Nähe zum Original, erkennt Halbbilder (Interlacing) und schützt deine Laufwerke sowie deinen GPU-Speicher.",
-                        "Bitcrimp automatically finds the most efficient CQ value per video to stay visually close to the original, detects interlacing, and protects your drives and GPU VRAM."
-                    ))
-                    .size(12)
-                    .color(tokens.text_muted),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([8, 10])
-            .style(subtle_card_style(tokens)),
-            row![
-                field_block(
-                    pick(lang, "Ziel-Codec", "Target Codec"),
-                    pick(
-                        lang,
-                        "AV1 spart am meisten Speicherplatz (empfohlen). HEVC wird auch von älteren Grafikkarten per Hardware unterstützt; H.264 bietet maximale Kompatibilität.",
-                        "AV1 delivers the highest space savings (recommended). HEVC works on older GPUs; H.264 offers maximum compatibility."
-                    ),
-                    pick_list(codec_opts, cur_codec, |o| SettingsMsg::VideoCodecChanged(o.0))
-                        .text_size(12)
-                        .padding([6, 10])
-                        .width(Length::Fill)
-                        .style(pick_list_style(tokens))
-                        .menu_style(menu_style(tokens))
-                        .into(),
-                    tokens,
-                ),
-                field_block(
-                    pick(lang, "Hardware / Encoder", "Hardware / Encoder"),
-                    pick(
-                        lang,
-                        "Automatisch wählt die schnellste funktionierende Hardware auf diesem PC (NVENC → QSV → AMF → CPU).",
-                        "Auto automatically picks the fastest working encoder on this PC (NVENC → QSV → AMF → CPU)."
-                    ),
-                    pick_list(backend_opts, cur_backend, |o| {
-                        SettingsMsg::EncoderBackendChanged(o.0)
-                    })
-                    .text_size(12)
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(pick_list_style(tokens))
-                    .menu_style(menu_style(tokens))
-                    .into(),
-                    tokens,
-                ),
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-            row![
-                field_block(
-                    pick(lang, "Zielformat (Container)", "Output Container"),
-                    pick(
-                        lang,
-                        "MKV behält alle Audio- und Untertitelformate (inkl. Blu-ray-Untertitel). MP4 bietet maximale Geräte-Kompatibilität (+faststart & hvc1).",
-                        "MKV keeps all audio & subtitle formats (including PGS/VobSub). MP4 maximizes device compatibility (+faststart & hvc1)."
-                    ),
-                    pick_list(format_opts, cur_format, |o| {
-                        SettingsMsg::OutputFormatChanged(o.0)
-                    })
-                    .text_size(12)
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(pick_list_style(tokens))
-                    .menu_style(menu_style(tokens))
-                    .into(),
-                    tokens,
-                ),
-                field_block(
-                    pick(lang, "Voranalyse-Tempo", "Sample Search Speed"),
-                    pick(
-                        lang,
-                        "Ausgewogen nutzt 4–5 kurze Stichproben und verkürzt die Analyse um ~8–15× bei voller Qualitätssicherheit.",
-                        "Balanced uses 4–5 short samples and cuts analysis time by ~8–15x while staying accurate."
-                    ),
-                    pick_list(speed_opts, cur_speed, |o| SettingsMsg::SearchSpeedChanged(o.0))
-                        .text_size(12)
-                        .padding([6, 10])
-                        .width(Length::Fill)
-                        .style(pick_list_style(tokens))
-                        .menu_style(menu_style(tokens))
-                        .into(),
-                    tokens,
-                ),
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-            row![
-                field_block(
-                    pick(lang, "Tonspur-Modus", "Audio Mode"),
-                    pick(
-                        lang,
-                        "Smart-Modus kopiert bereits effizientes Audio (Opus/AAC) 1:1 und wandelt nur große Spuren sauber um.",
-                        "Smart Mode copies already efficient audio (Opus/AAC) 1:1 and only converts oversized tracks."
-                    ),
-                    pick_list(audio_opts, cur_audio, |o| SettingsMsg::AudioModeChanged(o.0))
-                        .text_size(12)
-                        .padding([6, 10])
-                        .width(Length::Fill)
-                        .style(pick_list_style(tokens))
-                        .menu_style(menu_style(tokens))
-                        .into(),
-                    tokens,
-                ),
-                field_block(
-                    pick(lang, "Surround-Ton im Smart-Modus", "Surround Sound in Smart Mode"),
-                    pick(
-                        lang,
-                        "Legt fest, ob 5.1/7.1-Spuren für Heimkino-Anlagen unangetastet bleiben oder nach Opus komprimiert werden.",
-                        "Controls whether 5.1/7.1 surround tracks stay untouched for AVR/home theater or compress to Opus."
-                    ),
-                    surround_control,
-                    tokens,
-                ),
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-            row![
-                field_block(
-                    pick(lang, "Tonspuren-Sprachfilter (optional)", "Audio Language Filter (optional)"),
-                    pick(
-                        lang,
-                        "Leer = alle Tonspuren behalten. Bei z. B. 'de, en' werden andere Sprachen entfernt. Stumm-Schutz: Passt keine Spur, bleiben alle erhalten.",
-                        "Empty = keep all audio tracks. E.g. 'de, en' removes other languages. Mute guard: if no track matches, all are kept."
-                    ),
-                    column![
-                        text_input(
-                            pick(lang, "Leer = alle (z. B. de, en)", "Empty = all (e.g. de, en)"),
-                            &state.keep_audio_langs_input,
-                        )
-                        .on_input(SettingsMsg::KeepAudioLangsChanged)
-                        .size(12)
-                        .padding([6, 9])
-                        .style(text_input_style(tokens)),
-                        audio_lang_presets,
-                    ]
-                    .spacing(6)
-                    .into(),
-                    tokens,
-                ),
-                field_block(
-                    pick(lang, "Untertitel-Sprachfilter (optional)", "Subtitle Language Filter (optional)"),
-                    pick(
-                        lang,
-                        "Leer = alle behalten, 'de, en' = nur diese Sprachen, 'none' = alle Untertitel entfernen.",
-                        "Empty = keep all, 'de, en' = only these languages, 'none' = strip all subtitles."
-                    ),
-                    column![
-                        text_input(
-                            pick(lang, "Leer = alle (z. B. de, en oder none)", "Empty = all (e.g. de, en or none)"),
-                            &state.keep_subtitle_langs_input,
-                        )
-                        .on_input(SettingsMsg::KeepSubtitleLangsChanged)
-                        .size(12)
-                        .padding([6, 9])
-                        .style(text_input_style(tokens)),
-                        sub_lang_presets,
-                    ]
-                    .spacing(6)
-                    .into(),
-                    tokens,
-                ),
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-            row![
-                checkbox(draft.preserve_hdr_metadata)
-                    .label(pick(
-                        lang,
-                        "HDR-Farbraum (HDR10 / HLG / BT.2020) automatisch erhalten",
-                        "Preserve HDR color metadata (HDR10 / HLG / BT.2020) automatically",
-                    ))
-                    .on_toggle(SettingsMsg::PreserveHdrChanged)
-                    .size(15)
-                    .text_size(12)
-                    .style(checkbox_style(tokens)),
-                help_tip(
-                    pick(
-                        lang,
-                        "Übernimmt erkannte statische HDR10/HLG/BT.2020-Farbmetadaten in 10-Bit-Encodes. Dynamisches Dolby Vision (RPU) wird beim Neukodieren über FFmpeg/ab-av1 nicht übernommen; DV-Dateien (meist HEVC) bleiben dank „Codecs überspringen: av1, hevc“ standardmäßig unangetastet.",
-                        "Preserves detected static HDR10/HLG/BT.2020 color metadata in 10-bit encodes. Dynamic Dolby Vision (RPU) is not carried over when re-encoding via FFmpeg/ab-av1; DV files (usually HEVC) remain untouched by default via 'Skip Codecs: av1, hevc'."
-                    ),
-                    tokens
-                ),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-            film_grain_row(draft.restore_film_grain, state.downloading_tool.as_deref(), lang, tokens),
-            container(enc_box_col)
-                .width(Length::Fill)
-                .padding(10)
-                .style(subtle_card_style(tokens)),
-        ]
-        .spacing(12),
-        tokens,
-    );
-    root = root.push(sec2);
-
-    // 3. Sprache & Erscheinungsbild
-    let lang_opts = vec![
-        SelectOption(AppLanguage::De, "Deutsch"),
-        SelectOption(AppLanguage::En, "English"),
-    ];
-    let cur_lang = lang_opts.iter().find(|o| o.0 == draft.language).cloned();
-
-    let theme_opts = vec![
-        SelectOption(
-            ThemePreference::System,
-            pick(lang, "Windows-Systemtheme (Automatisch)", "Windows System Theme (Auto)"),
-        ),
-        SelectOption(ThemePreference::Light, pick(lang, "Hell", "Light")),
-        SelectOption(ThemePreference::Dark, pick(lang, "Dunkel", "Dark")),
-    ];
-    let cur_theme = theme_opts.iter().find(|o| o.0 == draft.theme).cloned();
-
-    let sec3 = section_card(
-        pick(lang, "Sprache & Erscheinungsbild", "Language & Appearance"),
-        row![
-            field_block(
-                pick(lang, "Oberflächensprache", "Interface Language"),
-                pick(
-                    lang,
-                    "Schaltet die gesamte App inklusive Erklärungen, Tooltips und Zahlenformaten um.",
-                    "Switches the entire UI including explanations, tooltips, and number formatting."
-                ),
-                pick_list(lang_opts, cur_lang, |o| SettingsMsg::LanguageChanged(o.0))
-                    .text_size(12)
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(pick_list_style(tokens))
-                    .menu_style(menu_style(tokens))
-                    .into(),
-                tokens,
-            ),
-            field_block(
-                pick(lang, "Farbschema", "Color Theme"),
-                pick(
-                    lang,
-                    "Folgt standardmäßig automatisch deinem Windows-Light/Dark-Modus.",
-                    "Automatically follows your Windows light/dark theme by default."
-                ),
-                pick_list(theme_opts, cur_theme, |o| SettingsMsg::ThemeChanged(o.0))
-                    .text_size(12)
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(pick_list_style(tokens))
-                    .menu_style(menu_style(tokens))
-                    .into(),
-                tokens,
-            ),
-        ]
-        .spacing(12)
-        .width(Length::Fill),
-        tokens,
-    );
-    root = root.push(sec3);
-
-    // 4. Arbeitsordner (Temp-Speicher)
-    let mut storage_col = column![
-        field_block(
-            pick(lang, "Temporärer Arbeitsordner (SSD)", "Temporary Working Folder (SSD)"),
-            pick(
-                lang,
-                "Bitcrimp prüft die Qualität automatisch im freien System-RAM und puffert dort auch Quelldateien. Hier landet nur noch die fertige Ausgabedatei (oder übergroße Dateien als Fallback).",
-                "Bitcrimp automatically runs quality search and source buffering in free system RAM. Only the final output file (or oversized fallback files) is staged here."
-            ),
-            row![
-                text_input(r"C:\Temp_Encode", &draft.ssd_fallback_path)
-                    .on_input(SettingsMsg::SsdFallbackPathChanged)
-                    .size(12)
-                    .padding([6, 9])
-                    .width(Length::Fill)
-                    .style(text_input_style(tokens)),
-                browse_btn(FolderPickerTarget::SsdFallbackPath, lang, tokens),
-            ]
+/// Kurzes Zahlenfeld mit Einheit dahinter.
+fn number<'a>(
+    value: &'a str,
+    unit: &'a str,
+    to_msg: fn(String) -> Msg,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    let input = field("", value, Length::Fixed(84.0), to_msg, tokens);
+    if unit.is_empty() {
+        input
+    } else {
+        row![input, muted(unit, tokens)]
             .spacing(8)
-            .into(),
+            .align_y(Alignment::Center)
+            .into()
+    }
+}
+
+fn folder_field<'a>(
+    placeholder: &'a str,
+    value: &'a str,
+    to_msg: fn(String) -> Msg,
+    target: FolderPickerTarget,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    row![
+        field(placeholder, value, Length::Fill, to_msg, tokens),
+        tooltip_wrap(
+            button(render_icon(Icon::FolderOpen, 16.0, tokens.text))
+                .padding([9, 11])
+                .style(secondary_button_style(tokens))
+                .on_press(Msg::BrowseFolder(target)),
+            pick(lang, "Ordner wählen", "Choose folder"),
             tokens,
         ),
-        row![
-            button(
-                row![
-                    render_icon(Icon::Trash, 13.0, tokens.text),
-                    text(pick(
-                        lang,
-                        "Verwaiste Temp-Ordner aufräumen",
-                        "Clean up orphaned temp folders"
-                    ))
-                    .size(12),
-                ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            )
-            .padding([6, 11])
-            .style(secondary_button_style(tokens))
-            .on_press(SettingsMsg::CleanupTempFiles),
-            help_tip(
-                pick(
-                    lang,
-                    "Löscht liegengebliebene mp_job_*-Arbeitsordner im temporären Arbeitsordner.",
-                    "Deletes leftover mp_job_* working folders in the temporary working folder."
-                ),
-                tokens
-            ),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center),
     ]
-    .spacing(10);
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
 
-    if let Some(msg) = &state.cleanup_message {
-        storage_col = storage_col.push(text(msg.as_str()).size(12).color(tokens.text_muted));
+fn language_filter<'a>(
+    value: &'a str,
+    placeholder: &'a str,
+    presets: [(&'static str, &'static str); 4],
+    to_msg: fn(String) -> Msg,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    let mut chips = Row::new().spacing(6);
+    for (label, preset) in presets {
+        chips = chips.push(
+            button(text(label).size(TEXT_SMALL))
+                .padding([5, 10])
+                .style(chip_button_style(tokens, value.trim().eq_ignore_ascii_case(preset)))
+                .on_press(to_msg(preset.to_string())),
+        );
     }
+    column![field(placeholder, value, Length::Fill, to_msg, tokens), chips]
+        .spacing(8)
+        .into()
+}
 
-    root = root.push(section_card(
+fn note<'a>(message: &'a str, tone: Tone, tokens: PaletteTokens) -> Element<'a, Msg> {
+    let (_, _, color) = tokens.tone_colors(tone);
+    container(text(message).size(TEXT_BODY).color(color))
+        .width(Length::Fill)
+        .padding([13, 16])
+        .into()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Abschnitte
+
+fn safety_section<'a>(
+    state: &'a SettingsViewState,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    let draft = &state.draft;
+    let mut rows = vec![option_colored(
+        pick(lang, "Originale", "Originals"),
+        if draft.dry_run {
+            pick(
+                lang,
+                "Testmodus: Die neue Datei entsteht zusätzlich, kein Original wird gelöscht.",
+                "Dry run: the new file is created in addition, no original is deleted.",
+            )
+        } else {
+            pick(
+                lang,
+                "Ersetzen: Nach bestandener Prüfung löscht Bitcrimp das Original.",
+                "Replace: Bitcrimp deletes the original once all checks have passed.",
+            )
+        },
+        if draft.dry_run { tokens.text_muted } else { tokens.status_warn },
         pick(
             lang,
-            "Arbeitsordner (Temp-Speicher)",
-            "Working Directory (Temp Storage)",
+            "Beim Ersetzen wird das Original erst ganz am Ende gelöscht: wenn Laufzeit, Videoende, Tonspuren und Platzersparnis stimmen und die neue Datei vollständig auf dem Laufwerk liegt.",
+            "When replacing, the original is only deleted at the very end: once duration, end of video, audio tracks and savings check out and the new file is completely on the drive.",
         ),
-        storage_col,
+        segments(
+            vec![
+                (true, pick(lang, "Testmodus", "Dry run").to_string()),
+                (false, pick(lang, "Ersetzen", "Replace").to_string()),
+            ],
+            draft.dry_run,
+            Msg::ToggleDryRun,
+            tokens,
+        ),
+        tokens,
+    )];
+    if draft.dry_run {
+        rows.push(option(
+            pick(lang, "Ordner für Testdateien", "Folder for test files"),
+            pick(
+                lang,
+                "Leer lassen: Die Testdatei liegt dann neben dem Original.",
+                "Leave empty to put the test file next to the original.",
+            ),
+            "",
+            folder_field(
+                pick(lang, "Neben dem Original", "Next to the original"),
+                &draft.dry_run_output_dir,
+                Msg::DryRunOutputDirChanged,
+                FolderPickerTarget::DryRunOutputDir,
+                lang,
+                tokens,
+            ),
+            tokens,
+        ));
+    }
+    rows.push(option(
+        pick(lang, "Defekte Videos löschen", "Delete corrupt videos"),
+        pick(
+            lang,
+            "Löscht Dateien endgültig, die sich nicht abspielen lassen, zum Beispiel abgebrochene Downloads.",
+            "Permanently deletes files that cannot be played, such as aborted downloads.",
+        ),
+        pick(
+            lang,
+            "Vorher prüft Bitcrimp die Datei neu mit ffprobe und ffmpeg, beide müssen scheitern. Nie gelöscht wird bei Laufwerks- oder Zugriffsfehlern, bei Dateien jünger als 24 Stunden und im Testmodus. Jede Löschung steht mit Grund im Verlauf. Achtung: Auf Netzlaufwerken gibt es keinen Papierkorb.",
+            "Bitcrimp first checks the file again with ffprobe and ffmpeg, both must fail. Never deletes on drive or access errors, files younger than 24 hours, or in dry-run mode. Every deletion is listed in the history with its reason. Warning: network drives have no recycle bin.",
+        ),
+        switch(draft.delete_corrupt_files, Some(Msg::ToggleDeleteCorrupt), tokens),
+        tokens,
+    ));
+    section(Icon::ShieldCheck, pick(lang, "Sicherheit", "Safety"), rows, tokens)
+}
+
+fn quality_section<'a>(
+    state: &'a SettingsViewState,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    let draft = &state.draft;
+    let vmaf = draft.quality_metric == QualityMetric::Vmaf;
+    let weak_scenes_usable = vmaf && draft.search_speed != SearchSpeed::Fast;
+    let rows = vec![
+        option(
+            pick(lang, "Qualitätsziel", "Quality target"),
+            if vmaf {
+                pick(
+                    lang,
+                    "95 sieht praktisch aus wie das Original. 94 spart mehr Platz.",
+                    "95 looks practically like the original. 94 saves more space.",
+                )
+            } else {
+                pick(
+                    lang,
+                    "Höher ist näher am Original, aber größer. Üblich sind 40 bis 44.",
+                    "Higher is closer to the original but larger. 40 to 44 is common.",
+                )
+            },
+            pick(
+                lang,
+                "Bitcrimp sucht für jedes Video die kleinste Datei, die dieses Ziel noch erreicht.",
+                "For each video, Bitcrimp looks for the smallest file that still reaches this target.",
+            ),
+            number(
+                &state.quality_target_input,
+                if vmaf { "VMAF" } else { "XPSNR" },
+                Msg::QualityTargetInputChanged,
+                tokens,
+            ),
+            tokens,
+        ),
+        option(
+            pick(lang, "Mindestersparnis", "Minimum savings"),
+            pick(
+                lang,
+                "Spart ein Video weniger, lässt Bitcrimp das Original in Ruhe.",
+                "If a video saves less, Bitcrimp leaves the original alone.",
+            ),
+            "",
+            number(&state.min_savings_input, "%", Msg::MinSavingsInputChanged, tokens),
+            tokens,
+        ),
+        option(
+            pick(lang, "Voranalyse", "Sample search"),
+            pick(
+                lang,
+                "Mehr Stichproben treffen das Ziel genauer, dauern aber länger.",
+                "More samples hit the target more precisely but take longer.",
+            ),
+            pick(
+                lang,
+                "Bei „Ausgewogen“ und „Gründlich“ sucht Bitcrimp außerdem in Viertelstufen, wenn der Encoder das kann (zum Beispiel NVIDIA). Das macht die Dateien im Schnitt 3 bis 4 % kleiner.",
+                "With \"Balanced\" and \"Thorough\", Bitcrimp also searches in quarter steps if the encoder supports it (NVIDIA, for example). That makes files 3 to 4% smaller on average.",
+            ),
+            select(
+                vec![
+                    (SearchSpeed::Fast, pick(lang, "Schnell (3 Stichproben)", "Fast (3 samples)")),
+                    (
+                        SearchSpeed::Balanced,
+                        pick(lang, "Ausgewogen (3 bis 5 Stichproben)", "Balanced (3 to 5 samples)"),
+                    ),
+                    (
+                        SearchSpeed::Thorough,
+                        pick(lang, "Gründlich (3 bis 8 Stichproben)", "Thorough (3 to 8 samples)"),
+                    ),
+                ],
+                draft.search_speed,
+                Msg::SearchSpeedChanged,
+                tokens,
+            ),
+            tokens,
+        ),
+        option(
+            pick(lang, "Schwache Szenen schützen", "Protect weak scenes"),
+            if weak_scenes_usable {
+                pick(
+                    lang,
+                    "Fällt eine einzelne Szene deutlich ab, wird das Video etwas besser kodiert.",
+                    "If a single scene drops noticeably, the video is encoded at a slightly higher quality.",
+                )
+            } else {
+                pick(
+                    lang,
+                    "Geht nur mit VMAF und nicht bei der schnellen Voranalyse.",
+                    "Only works with VMAF and not with the fast sample search.",
+                )
+            },
+            pick(
+                lang,
+                "Das Qualitätsziel ist ein Durchschnitt. Liegt eine Sekunde mehr als 10 VMAF-Punkte darunter, testet Bitcrimp eine um 1 bis 2 Stufen bessere Qualität und nimmt sie, wenn die Szene davon sichtbar gewinnt. Die Datei wird dann etwa 10 bis 25 % größer. Die Mindestersparnis gilt weiter.",
+                "The quality target is an average. If one second drops more than 10 VMAF points below it, Bitcrimp tests a quality 1 to 2 steps higher and uses it when the scene clearly benefits. The file then gets about 10 to 25% larger. The minimum savings still apply.",
+            ),
+            switch(
+                draft.protect_weak_scenes && weak_scenes_usable,
+                weak_scenes_usable.then_some(Msg::ProtectWeakScenesChanged as fn(bool) -> Msg),
+                tokens,
+            ),
+            tokens,
+        ),
+    ];
+    section(Icon::Sliders, pick(lang, "Qualität", "Quality"), rows, tokens)
+}
+
+fn video_section<'a>(
+    state: &'a SettingsViewState,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    let draft = &state.draft;
+    let (encoder, available) = resolve_preview_encoder(
+        draft.video_codec,
+        draft.encoder_backend,
+        state.encoder_caps.as_ref(),
+    );
+    let others: Vec<&str> = state
+        .encoder_caps
+        .iter()
+        .flat_map(|caps| &caps.encoders)
+        .filter(|e| e.available)
+        .map(|e| e.encoder.as_str())
+        .collect();
+
+    let mut rows = vec![
+        option(
+            "Codec",
+            pick(
+                lang,
+                "AV1 spart am meisten. HEVC und H.264 laufen auch auf älteren Geräten.",
+                "AV1 saves the most. HEVC and H.264 also play on older devices.",
+            ),
+            "",
+            select(
+                vec![
+                    (VideoCodec::Av1, pick(lang, "AV1 (empfohlen)", "AV1 (recommended)")),
+                    (VideoCodec::Hevc, "HEVC / H.265"),
+                    (VideoCodec::H264, "H.264 / AVC"),
+                ],
+                draft.video_codec,
+                Msg::VideoCodecChanged,
+                tokens,
+            ),
+            tokens,
+        ),
+        option(
+            pick(lang, "Kodieren mit", "Encode with"),
+            pick(
+                lang,
+                "„Automatisch“ nimmt die schnellste Hardware, die hier funktioniert.",
+                "\"Automatic\" uses the fastest hardware that works here.",
+            ),
+            pick(
+                lang,
+                "Reihenfolge: NVIDIA, Intel, AMD, dann Prozessor.",
+                "Order: NVIDIA, Intel, AMD, then processor.",
+            ),
+            select(
+                vec![
+                    (EncoderBackend::Auto, pick(lang, "Automatisch", "Automatic")),
+                    (EncoderBackend::Nvenc, "NVIDIA (NVENC)"),
+                    (EncoderBackend::Qsv, "Intel (Quick Sync)"),
+                    (EncoderBackend::Amf, "AMD (AMF)"),
+                    (EncoderBackend::Cpu, pick(lang, "Prozessor (langsam)", "Processor (slow)")),
+                ],
+                draft.encoder_backend,
+                Msg::EncoderBackendChanged,
+                tokens,
+            ),
+            tokens,
+        ),
+    ];
+
+    // Was am Ende wirklich benutzt wird
+    let mut status = row![
+        color_dot(if available { tokens.status_ok } else { tokens.status_warn }),
+        text(match (available, lang) {
+            (true, AppLanguage::De) => format!("Benutzt wird {encoder}"),
+            (true, AppLanguage::En) => format!("Using {encoder}"),
+            (false, AppLanguage::De) => format!(
+                "{encoder} läuft auf diesem PC nicht. Wähle „Automatisch“ oder einen anderen Codec."
+            ),
+            (false, AppLanguage::En) => format!(
+                "{encoder} does not work on this PC. Pick \"Automatic\" or another codec."
+            ),
+        })
+        .size(TEXT_BODY)
+        .color(if available { tokens.text_muted } else { tokens.status_warn }),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center);
+    if !others.is_empty() {
+        status = status.push(help_tip(
+            format!("{} {}", pick(lang, "Auf diesem PC möglich:", "Available on this PC:"), others.join(", ")),
+            tokens,
+        ));
+    }
+    rows.push(
+        status
+            .push(Space::new().width(Length::Fill))
+            .push(
+                button(
+                    text(if state.checking_encoders {
+                        pick(lang, "Prüft...", "Checking...")
+                    } else {
+                        pick(lang, "Hardware neu prüfen", "Check hardware again")
+                    })
+                    .size(TEXT_BODY),
+                )
+                .padding([8, 14])
+                .style(secondary_button_style(tokens))
+                .on_press_maybe((!state.checking_encoders).then_some(Msg::RefreshEncoders)),
+            )
+            .padding([10, 16])
+            .into(),
+    );
+
+    rows.push(option(
+        pick(lang, "Dateiformat", "File format"),
+        pick(
+            lang,
+            "MKV behält alle Tonspuren und Untertitel. MP4 läuft auf mehr Geräten.",
+            "MKV keeps all audio tracks and subtitles. MP4 plays on more devices.",
+        ),
+        "",
+        select(
+            vec![
+                (OutputFormat::Mkv, pick(lang, "MKV (empfohlen)", "MKV (recommended)")),
+                (OutputFormat::Mp4, "MP4"),
+            ],
+            draft.output_format,
+            Msg::OutputFormatChanged,
+            tokens,
+        ),
+        tokens,
+    ));
+    rows.push(option(
+        pick(lang, "HDR-Farben erhalten", "Keep HDR colors"),
+        pick(
+            lang,
+            "Übernimmt HDR10 und HLG in die neue Datei.",
+            "Carries HDR10 and HLG over to the new file.",
+        ),
+        pick(
+            lang,
+            "Videos mit Dolby Vision überspringt Bitcrimp, weil es beim Kodieren verloren ginge.",
+            "Bitcrimp skips Dolby Vision videos because that information would be lost when encoding.",
+        ),
+        switch(draft.preserve_hdr_metadata, Some(Msg::PreserveHdrChanged), tokens),
         tokens,
     ));
 
-    // 5. Externe Medien-Tools
-    let mut check_tools_btn = button(
+    let grain_tool_missing =
+        draft.restore_film_grain && !crate::media::film_grain::is_grain_tool_installed();
+    let grain_switch = switch(draft.restore_film_grain, Some(Msg::RestoreFilmGrainChanged), tokens);
+    let grain_control: Element<'a, Msg> = if grain_tool_missing {
         row![
-            render_icon(Icon::Refresh, 12.0, tokens.text),
-            text(if state.checking_tools {
-                pick(lang, "Prüfe...", "Checking...")
-            } else {
-                pick(lang, "Auf Updates prüfen", "Check for Updates")
-            })
-            .size(12),
+            dl_tool_btn("grav1synth", "grav1synth", state.downloading_tool.as_deref(), true, lang, tokens),
+            grain_switch,
         ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-    )
-    .padding([5, 10])
-    .style(secondary_button_style(tokens));
-    if !state.checking_tools {
-        check_tools_btn = check_tools_btn.on_press(SettingsMsg::CheckTools);
-    }
-
-    let ab_highlight = state.tools_status.as_ref().is_some_and(|ts| {
-        matches!(
-            ts.ab_av1.update_state,
-            ToolUpdateState::Missing | ToolUpdateState::UpdateAvailable
-        )
-    });
-    let ff_highlight = state.tools_status.as_ref().is_some_and(|ts| {
-        matches!(
-            ts.ffmpeg.update_state,
-            ToolUpdateState::Missing | ToolUpdateState::UpdateAvailable
-        ) || matches!(
-            ts.ffprobe.update_state,
-            ToolUpdateState::Missing | ToolUpdateState::UpdateAvailable
-        )
-    });
-
-    let dl_ab_av1 = dl_tool_btn(
-        "ab-av1",
-        "ab-av1",
-        state.downloading_tool.as_deref(),
-        ab_highlight,
-        lang,
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into()
+    } else {
+        grain_switch
+    };
+    rows.push(option(
+        pick(lang, "Filmkorn wiederherstellen", "Restore film grain"),
+        pick(
+            lang,
+            "Lässt Haut und Flächen natürlicher wirken. Kostet etwa 1 bis 2 % Größe.",
+            "Makes skin and surfaces look more natural. Costs about 1 to 2% in size.",
+        ),
+        pick(
+            lang,
+            "Beim Kodieren geht feines Korn verloren. Bitcrimp misst an 2 bis 8 Stellen, wie viel fehlt, und trägt es als Beschreibung ein; der Player fügt es beim Abspielen hinzu. Nur bei AV1, nicht bei HDR, Halbbildern oder schlechten Quellen. Braucht das Werkzeug grav1synth (etwa 95 MB).",
+            "Fine grain is lost when encoding. Bitcrimp measures at 2 to 8 points how much is missing and stores it as a description; the player adds it during playback. AV1 only, not for HDR, interlaced or low-quality sources. Needs the grav1synth tool (about 95 MB).",
+        ),
+        grain_control,
         tokens,
-    );
-    let dl_ffmpeg = dl_tool_btn(
-        "ffmpeg",
-        "FFmpeg + ffprobe",
-        state.downloading_tool.as_deref(),
-        ff_highlight,
-        lang,
-        tokens,
-    );
+    ));
+    section(Icon::Film, pick(lang, "Video", "Video"), rows, tokens)
+}
 
-    let mut tools_col = Column::new().spacing(10).push(
-        row![check_tools_btn, dl_ab_av1, dl_ffmpeg]
-            .spacing(8)
-            .align_y(Alignment::Center),
-    );
-    if let Some((msg, is_err)) = &state.tool_message {
-        tools_col = tools_col.push(
-            container(text(msg.as_str()).size(12).color(if *is_err {
-                tokens.status_err
-            } else {
-                tokens.status_ok
-            }))
-            .width(Length::Fill)
-            .padding([8, 12])
-            .style(banner_style(
+fn audio_section<'a>(
+    state: &'a SettingsViewState,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    let draft = &state.draft;
+    let mut rows = vec![option(
+        pick(lang, "Ton", "Audio"),
+        match draft.audio_mode {
+            AudioMode::Auto => pick(
+                lang,
+                "Sparsame Spuren bleiben, wie sie sind. Nur große werden umgewandelt.",
+                "Efficient tracks stay as they are. Only large ones are converted.",
+            ),
+            AudioMode::Passthrough => pick(
+                lang,
+                "Alle Tonspuren werden unverändert übernommen.",
+                "All audio tracks are copied unchanged.",
+            ),
+            AudioMode::Opus96 => pick(
+                lang,
+                "Alles wird zu Stereo mit 96 kbit/s. Aus 5.1 und 7.1 wird dabei auch Stereo.",
+                "Everything becomes stereo at 96 kbit/s. 5.1 and 7.1 are turned into stereo too.",
+            ),
+        },
+        "",
+        select(
+            vec![
+                (AudioMode::Auto, pick(lang, "Automatisch (empfohlen)", "Automatic (recommended)")),
+                (AudioMode::Passthrough, pick(lang, "Nie ändern", "Never change")),
+                (AudioMode::Opus96, pick(lang, "Klein: Stereo mit 96 kbit/s", "Small: stereo at 96 kbit/s")),
+            ],
+            draft.audio_mode,
+            Msg::AudioModeChanged,
+            tokens,
+        ),
+        tokens,
+    )];
+    if draft.audio_mode == AudioMode::Auto {
+        rows.push(option(
+            pick(lang, "Surround-Ton", "Surround sound"),
+            pick(
+                lang,
+                "Gilt für 5.1 und 7.1. Unverändert ist am besten für Heimkino-Anlagen.",
+                "Applies to 5.1 and 7.1. Unchanged is best for home theater systems.",
+            ),
+            "",
+            select(
+                vec![
+                    (
+                        SmartAudioSurround::Copy,
+                        pick(lang, "Unverändert (empfohlen)", "Unchanged (recommended)"),
+                    ),
+                    (
+                        SmartAudioSurround::Opus,
+                        pick(lang, "Als Opus (256 / 320 kbit/s)", "As Opus (256 / 320 kbit/s)"),
+                    ),
+                ],
+                draft.smart_audio_surround,
+                Msg::SmartAudioSurroundChanged,
                 tokens,
-                if *is_err { Tone::Err } else { Tone::Ok },
-            )),
-        );
+            ),
+            tokens,
+        ));
     }
-
-    let mut tools_table = Column::new().push(
-        container(
-            row![
-                text("Tool").size(12).color(tokens.text_muted).width(Length::Fixed(80.0)),
-                text("Status").size(12).color(tokens.text_muted).width(Length::Fixed(150.0)),
-                text(pick(lang, "Installiert", "Installed"))
-                    .size(12)
-                    .color(tokens.text_muted)
-                    .width(Length::FillPortion(1)),
-                text(pick(lang, "Neueste", "Latest"))
-                    .size(12)
-                    .color(tokens.text_muted)
-                    .width(Length::FillPortion(1)),
-                text(pick(lang, "Aktiver Pfad", "Active Path"))
-                    .size(12)
-                    .color(tokens.text_muted)
-                    .width(Length::FillPortion(3)),
-            ]
-            .spacing(8),
-        )
-        .width(Length::Fill)
-        .padding([7, 10])
-        .style(table_header_style(tokens)),
+    let (de, en, both) = (
+        pick(lang, "Deutsch", "German"),
+        pick(lang, "Englisch", "English"),
+        "DE + EN",
     );
+    rows.push(option(
+        pick(lang, "Sprachen beim Ton", "Audio languages"),
+        pick(
+            lang,
+            "Andere Sprachen werden entfernt. Leer heißt: alle behalten.",
+            "Other languages are removed. Empty means: keep all.",
+        ),
+        pick(
+            lang,
+            "Passt keine einzige Tonspur, bleiben alle erhalten. So entsteht nie ein stummes Video.",
+            "If no track matches, all are kept, so a video never ends up silent.",
+        ),
+        language_filter(
+            &state.keep_audio_langs_input,
+            pick(lang, "Alle, oder z. B. de, en", "All, or e.g. de, en"),
+            [(pick(lang, "Alle", "All"), ""), (de, "de"), (both, "de, en"), (en, "en")],
+            Msg::KeepAudioLangsChanged,
+            tokens,
+        ),
+        tokens,
+    ));
+    rows.push(option(
+        pick(lang, "Sprachen bei Untertiteln", "Subtitle languages"),
+        pick(
+            lang,
+            "Andere Sprachen werden entfernt. Leer heißt: alle behalten.",
+            "Other languages are removed. Empty means: keep all.",
+        ),
+        "",
+        language_filter(
+            &state.keep_subtitle_langs_input,
+            pick(lang, "Alle, oder z. B. de, en", "All, or e.g. de, en"),
+            [
+                (pick(lang, "Alle", "All"), ""),
+                (de, "de"),
+                (both, "de, en"),
+                (pick(lang, "Keine", "None"), "none"),
+            ],
+            Msg::KeepSubtitleLangsChanged,
+            tokens,
+        ),
+        tokens,
+    ));
+    section(
+        Icon::Volume,
+        pick(lang, "Ton und Untertitel", "Audio and subtitles"),
+        rows,
+        tokens,
+    )
+}
+
+fn appearance_section<'a>(
+    state: &'a SettingsViewState,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    let draft = &state.draft;
+    let rows = vec![
+        option(
+            pick(lang, "Aussehen", "Appearance"),
+            pick(
+                lang,
+                "„Automatisch“ richtet sich nach Windows.",
+                "\"Automatic\" follows Windows.",
+            ),
+            "",
+            segments(
+                vec![
+                    (ThemePreference::System, pick(lang, "Automatisch", "Automatic").to_string()),
+                    (ThemePreference::Light, pick(lang, "Hell", "Light").to_string()),
+                    (ThemePreference::Dark, pick(lang, "Dunkel", "Dark").to_string()),
+                ],
+                draft.theme,
+                Msg::ThemeChanged,
+                tokens,
+            ),
+            tokens,
+        ),
+        option(
+            pick(lang, "Sprache", "Language"),
+            pick(
+                lang,
+                "Gilt für alle Texte und Zahlen in Bitcrimp.",
+                "Applies to all texts and numbers in Bitcrimp.",
+            ),
+            "",
+            segments(
+                vec![
+                    (AppLanguage::De, "Deutsch".to_string()),
+                    (AppLanguage::En, "English".to_string()),
+                ],
+                draft.language,
+                Msg::LanguageChanged,
+                tokens,
+            ),
+            tokens,
+        ),
+    ];
+    section(
+        Icon::Palette,
+        pick(lang, "Aussehen und Sprache", "Appearance and language"),
+        rows,
+        tokens,
+    )
+}
+
+fn tools_section<'a>(
+    state: &'a SettingsViewState,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    let downloading = state.downloading_tool.as_deref();
+    let needs = |s: ToolUpdateState| {
+        matches!(s, ToolUpdateState::Missing | ToolUpdateState::UpdateAvailable)
+    };
+    let mut rows = vec![option(
+        pick(lang, "Arbeitsordner", "Working folder"),
+        pick(
+            lang,
+            "Hier liegt die neue Datei, bis sie fertig ist. Am besten auf einer SSD.",
+            "The new file stays here until it is finished. Best on an SSD.",
+        ),
+        pick(
+            lang,
+            "Die Stichproben und nach Möglichkeit auch das Original liegen im Arbeitsspeicher, das schont die SSD. „Aufräumen“ löscht Reste abgebrochener Videos, laufende bleiben unberührt.",
+            "The samples and, if possible, the original stay in memory, which is easy on the SSD. \"Clean up\" deletes leftovers of aborted jobs, running ones are not touched.",
+        ),
+        column![
+            folder_field(
+                r"C:\Temp_Encode",
+                &state.draft.ssd_fallback_path,
+                Msg::SsdFallbackPathChanged,
+                FolderPickerTarget::SsdFallbackPath,
+                lang,
+                tokens,
+            ),
+            button(text(pick(lang, "Aufräumen", "Clean up")).size(TEXT_BODY))
+                .padding([8, 14])
+                .style(secondary_button_style(tokens))
+                .on_press(Msg::CleanupTempFiles),
+        ]
+        .spacing(8)
+        .align_x(Alignment::End),
+        tokens,
+    )];
+    if let Some(msg) = &state.cleanup_message {
+        rows.push(note(msg, Tone::Neutral, tokens));
+    }
 
     if let Some(ts) = &state.tools_status {
-        let rows = [&ts.ab_av1, &ts.ffmpeg, &ts.ffprobe];
-        for (idx, info) in rows.iter().enumerate() {
-            let (status_label, status_tone) = match info.update_state {
+        for info in [&ts.ab_av1, &ts.ffmpeg, &ts.ffprobe] {
+            let (label, tone) = match info.update_state {
                 ToolUpdateState::UpToDate => (pick(lang, "Aktuell", "Up to date"), Tone::Ok),
                 ToolUpdateState::UpdateAvailable => {
-                    (pick(lang, "Update verfügbar", "Update available"), Tone::Warn)
+                    (pick(lang, "Neue Version da", "New version"), Tone::Warn)
                 }
-                ToolUpdateState::NotChecked => (
-                    pick(lang, "Installiert (ungeprüft)", "Installed (unchecked)"),
-                    Tone::Neutral,
-                ),
-                ToolUpdateState::CheckFailed => (
-                    pick(lang, "Installiert (Offline)", "Installed (Offline)"),
-                    Tone::Warn,
-                ),
+                ToolUpdateState::NotChecked => {
+                    (pick(lang, "Installiert", "Installed"), Tone::Neutral)
+                }
+                ToolUpdateState::CheckFailed => {
+                    (pick(lang, "Installiert (offline)", "Installed (offline)"), Tone::Neutral)
+                }
                 ToolUpdateState::Missing => (pick(lang, "Fehlt", "Missing"), Tone::Err),
             };
-            let installed_txt = info
+            let installed = info
                 .installed_version
                 .as_deref()
                 .or(info.version.as_deref())
                 .unwrap_or("—");
-            let latest_txt = info.latest_version.as_deref().unwrap_or(
-                if info.update_state == ToolUpdateState::CheckFailed {
-                    pick(lang, "Fehler", "Error")
-                } else {
-                    "—"
-                },
-            );
-            let latest_color = if info.update_state == ToolUpdateState::UpdateAvailable {
-                tokens.status_warn
-            } else {
-                tokens.text_muted
+            let version = match (info.update_state, info.latest_version.as_deref()) {
+                (ToolUpdateState::UpdateAvailable, Some(latest)) => {
+                    format!("{installed} → {latest}")
+                }
+                _ => installed.to_string(),
             };
-
-            tools_table = tools_table.push(
-                container(
-                    row![
-                        text(&info.name)
-                            .size(12)
-                            .font(MONO_FONT)
-                            .color(tokens.text)
-                            .width(Length::Fixed(80.0)),
-                        container(badge(status_label, status_tone, tokens))
-                            .width(Length::Fixed(150.0)),
-                        text(installed_txt)
-                            .size(11)
-                            .font(MONO_FONT)
-                            .color(tokens.text_muted)
-                            .width(Length::FillPortion(1)),
-                        text(latest_txt)
-                            .size(11)
-                            .font(MONO_FONT)
-                            .color(latest_color)
-                            .width(Length::FillPortion(1)),
-                        text(info.path.as_deref().unwrap_or("—"))
-                            .size(11)
-                            .font(MONO_FONT)
-                            .color(tokens.text_muted)
-                            .width(Length::FillPortion(3)),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                )
-                .width(Length::Fill)
-                .padding([7, 10])
-                .style(table_row_style(tokens, false, idx % 2 == 1)),
+            rows.push(
+                row![
+                    text(info.name.as_str())
+                        .size(TEXT_BODY)
+                        .font(STRONG_FONT)
+                        .color(tokens.text)
+                        .width(Length::Fixed(80.0)),
+                    muted(version, tokens),
+                    container(muted(info.path.as_deref().unwrap_or(""), tokens))
+                        .width(Length::Fill)
+                        .clip(true),
+                    pill(label.to_string(), tone, tokens),
+                ]
+                .spacing(16)
+                .padding([12, 16])
+                .align_y(Alignment::Center)
+                .into(),
             );
         }
     }
-
-    tools_col = tools_col.push(
-        container(tools_table)
-            .width(Length::Fill)
-            .style(subtle_card_style(tokens)),
-    );
-
-    root = root.push(section_card(
-        pick(
-            lang,
-            "Externe Medien-Tools (ffmpeg, ffprobe, ab-av1)",
-            "External Media Tools (ffmpeg, ffprobe, ab-av1)",
-        ),
-        tools_col,
-        tokens,
-    ));
-
-    // 6. Einklappbarer Expertenbereich
-    let metric_opts = vec![
-        SelectOption(QualityMetric::Vmaf, "VMAF (v0.6.1)"),
-        SelectOption(QualityMetric::Xpsnr, "XPSNR"),
-    ];
-    let cur_metric = metric_opts
-        .iter()
-        .find(|o| o.0 == draft.quality_metric)
-        .cloned();
-
-    let prof_opts = vec![
-        SelectOption(
-            EncoderProfile::Uhq,
-            pick(lang, "UHQ / Slow (maximale Qualität)", "UHQ / Slow (maximum quality)"),
-        ),
-        SelectOption(
-            EncoderProfile::Hq,
-            pick(lang, "HQ / Medium (schneller)", "HQ / Medium (faster)"),
-        ),
-    ];
-    let cur_prof = prof_opts
-        .iter()
-        .find(|o| o.0 == draft.encoder_profile)
-        .cloned();
-
-    let adv_toggle = button(
+    let (ab, ff) = state
+        .tools_status
+        .as_ref()
+        .map(|ts| {
+            (
+                needs(ts.ab_av1.update_state),
+                needs(ts.ffmpeg.update_state) || needs(ts.ffprobe.update_state),
+            )
+        })
+        .unwrap_or_default();
+    rows.push(
         row![
-            render_icon(
-                if state.advanced_open {
-                    Icon::ChevronDown
-                } else {
-                    Icon::ChevronRight
-                },
-                14.0,
-                tokens.text_muted,
+            muted(
+                pick(
+                    lang,
+                    "Diese kostenlosen Programme erledigen das Messen und Kodieren.",
+                    "These free programs do the measuring and encoding.",
+                ),
+                tokens
             ),
-            text(pick(
-                lang,
-                "Für Fortgeschrittene (Qualitätsziele, Worker & Tool-Pfade)",
-                "Advanced Settings (Quality Targets, Workers & Tool Paths)",
-            ))
-            .size(13)
-            .color(tokens.text),
             Space::new().width(Length::Fill),
-            text(pick(
-                lang,
-                "Standardwerte bereits optimal · Nur bei Bedarf anpassen",
-                "Defaults are already tuned · Adjust only if needed",
-            ))
-            .size(11)
-            .color(tokens.text_muted),
+            button(
+                text(if state.checking_tools {
+                    pick(lang, "Prüft...", "Checking...")
+                } else {
+                    pick(lang, "Neu prüfen", "Check again")
+                })
+                .size(TEXT_BODY)
+            )
+            .padding([9, 14])
+            .style(secondary_button_style(tokens))
+            .on_press_maybe((!state.checking_tools).then_some(Msg::CheckTools)),
+            dl_tool_btn("ab-av1", "ab-av1", downloading, ab, lang, tokens),
+            dl_tool_btn("ffmpeg", "FFmpeg", downloading, ff, lang, tokens),
         ]
         .spacing(8)
-        .align_y(Alignment::Center),
-    )
-    .width(Length::Fill)
-    .padding([11, 14])
-    .style(secondary_button_style(tokens))
-    .on_press(SettingsMsg::ToggleAdvanced);
-
-    let mut adv_col = Column::new().spacing(0).push(adv_toggle);
-    if state.advanced_open {
-        let target_lbl = match draft.quality_metric {
-            QualityMetric::Vmaf => pick(lang, "VMAF-Zielwert (z. B. 95)", "VMAF Target (e.g. 95)"),
-            QualityMetric::Xpsnr => pick(lang, "XPSNR-Zielwert (z. B. 42.0)", "XPSNR Target (e.g. 42.0)"),
-        };
-        let aq_disabled = !matches!(
-            draft.encoder_backend,
-            EncoderBackend::Auto | EncoderBackend::Nvenc
-        );
-
-        let aq_control: Element<'a, SettingsMsg> = if aq_disabled {
-            container(
-                text(&state.aq_strength_input)
-                    .size(12)
-                    .font(MONO_FONT)
-                    .color(tokens.text_muted),
-            )
-            .width(Length::Fill)
-            .padding([6, 9])
-            .style(subtle_card_style(tokens))
-            .into()
-        } else {
-            text_input("8", &state.aq_strength_input)
-                .on_input(SettingsMsg::AqStrengthInputChanged)
-                .size(12)
-                .padding([6, 9])
-                .style(text_input_style(tokens))
-                .into()
-        };
-
-        let adv_body = column![
-            row![
-                field_block(
-                    pick(lang, "Qualitätsmetrik", "Quality Metric"),
-                    pick(
-                        lang,
-                        "VMAF bewertet das Bild nah am menschlichen Auge; XPSNR ist eine schnelle Alternative.",
-                        "VMAF models human perception; XPSNR is a fast mathematical alternative."
-                    ),
-                    pick_list(metric_opts, cur_metric, |o| {
-                        SettingsMsg::QualityMetricChanged(o.0)
-                    })
-                    .text_size(12)
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(pick_list_style(tokens))
-                    .menu_style(menu_style(tokens))
-                    .into(),
-                    tokens,
-                ),
-                field_block(
-                    target_lbl,
-                    pick(
-                        lang,
-                        "Höher = näher am Original, aber größer. Ab 95 ist praktisch kein Unterschied zum Original sichtbar, 94 spart mehr Platz.",
-                        "Higher = closer to the original but larger. From 95 on there is practically no visible difference, 94 saves more space."
-                    ),
-                    text_input("95", &state.quality_target_input)
-                        .on_input(SettingsMsg::QualityTargetInputChanged)
-                        .size(12)
-                        .padding([6, 9])
-                        .style(text_input_style(tokens))
-                        .into(),
-                    tokens,
-                ),
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-            row![
-                field_block(
-                    pick(lang, "Mindestersparnis (%)", "Minimum Savings (%)"),
-                    pick(
-                        lang,
-                        "Videos unter dieser Ersparnis werden zum Schutz übersprungen und nicht kodiert.",
-                        "Videos saving less than this percentage are skipped to protect originals."
-                    ),
-                    text_input("12", &state.min_savings_input)
-                        .on_input(SettingsMsg::MinSavingsInputChanged)
-                        .size(12)
-                        .padding([6, 9])
-                        .style(text_input_style(tokens))
-                        .into(),
-                    tokens,
-                ),
-                field_block(
-                    pick(lang, "Encoder-Profil", "Encoder Profile"),
-                    pick(
-                        lang,
-                        "UHQ nutzt maximale Detailtreue; HQ kodiert etwas schneller.",
-                        "UHQ maximizes detail retention; HQ encodes faster."
-                    ),
-                    pick_list(prof_opts, cur_prof, |o| {
-                        SettingsMsg::EncoderProfileChanged(o.0)
-                    })
-                    .text_size(12)
-                    .padding([6, 10])
-                    .width(Length::Fill)
-                    .style(pick_list_style(tokens))
-                    .menu_style(menu_style(tokens))
-                    .into(),
-                    tokens,
-                ),
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-            row![
-                field_block(
-                    pick(lang, "AQ-Stärke (NVENC 1–15)", "AQ Strength (NVENC 1–15)"),
-                    pick(
-                        lang,
-                        "Nur für NVIDIA NVENC. Steuert Detail- und Flächenverteilung (Standard 8).",
-                        "NVIDIA NVENC only. Controls spatial detail allocation (default 8)."
-                    ),
-                    aq_control,
-                    tokens,
-                ),
-                field_block(
-                    pick(lang, "Codecs überspringen (kommagetrennt)", "Skip Codecs (comma-separated)"),
-                    pick(
-                        lang,
-                        "Quell-Codecs, die direkt übersprungen werden (Standard: av1, hevc).",
-                        "Source codecs skipped right away (default: av1, hevc)."
-                    ),
-                    text_input("av1, hevc", &state.skip_codecs_input)
-                        .on_input(SettingsMsg::SkipCodecsInputChanged)
-                        .size(12)
-                        .padding([6, 9])
-                        .style(text_input_style(tokens))
-                        .into(),
-                    tokens,
-                ),
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-            row![
-                field_block(
-                    pick(lang, "Max. 4K-Worker (VRAM- & RAM-Schutz)", "Max 4K Workers (VRAM & RAM Guard)"),
-                    pick(
-                        lang,
-                        "Begrenzt gleichzeitige 4K-Encodes; der Scheduler schützt zusätzlich freien VRAM und System-RAM.",
-                        "Caps concurrent 4K encodes; the scheduler also guards free GPU VRAM and system RAM."
-                    ),
-                    text_input("2", &state.max_workers_4k_input)
-                        .on_input(SettingsMsg::MaxWorkers4kInputChanged)
-                        .size(12)
-                        .padding([6, 9])
-                        .style(text_input_style(tokens))
-                        .into(),
-                    tokens,
-                ),
-                field_block(
-                    pick(lang, "Max. HD-Worker (<= 1080p)", "Max HD Workers (<= 1080p)"),
-                    pick(
-                        lang,
-                        "Maximale parallele Worker bei <= 1080p (bei CPU gedeckelt; schützt ebenfalls VRAM & System-RAM).",
-                        "Max parallel workers for <= 1080p (auto-capped for CPU; also guards VRAM & system RAM)."
-                    ),
-                    text_input("4", &state.max_workers_hd_input)
-                        .on_input(SettingsMsg::MaxWorkersHdInputChanged)
-                        .size(12)
-                        .padding([6, 9])
-                        .style(text_input_style(tokens))
-                        .into(),
-                    tokens,
-                ),
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-            row![
-                field_block(
-                    pick(lang, "Eigener ab-av1-Pfad (optional)", "Custom ab-av1 Path (optional)"),
-                    pick(lang, "Leer lassen für automatische Erkennung.", "Leave empty for auto-detection."),
-                    text_input(pick(lang, "Automatisch", "Automatic"), &draft.ab_av1_path)
-                        .on_input(SettingsMsg::AbAv1PathChanged)
-                        .size(12)
-                        .padding([6, 9])
-                        .style(text_input_style(tokens))
-                        .into(),
-                    tokens,
-                ),
-                field_block(
-                    pick(lang, "Eigener ffmpeg-Pfad (optional)", "Custom ffmpeg Path (optional)"),
-                    pick(lang, "Leer lassen für automatische Erkennung.", "Leave empty for auto-detection."),
-                    text_input(pick(lang, "Automatisch", "Automatic"), &draft.ffmpeg_path)
-                        .on_input(SettingsMsg::FfmpegPathChanged)
-                        .size(12)
-                        .padding([6, 9])
-                        .style(text_input_style(tokens))
-                        .into(),
-                    tokens,
-                ),
-                field_block(
-                    pick(lang, "Eigener ffprobe-Pfad (optional)", "Custom ffprobe Path (optional)"),
-                    pick(lang, "Leer lassen für automatische Erkennung.", "Leave empty for auto-detection."),
-                    text_input(pick(lang, "Automatisch", "Automatic"), &draft.ffprobe_path)
-                        .on_input(SettingsMsg::FfprobePathChanged)
-                        .size(12)
-                        .padding([6, 9])
-                        .style(text_input_style(tokens))
-                        .into(),
-                    tokens,
-                ),
-            ]
-            .spacing(12)
-            .width(Length::Fill),
-        ]
-        .spacing(12);
-
-        adv_col = adv_col.push(container(adv_body).padding(14));
-    }
-    root = root.push(
-        container(adv_col)
-            .width(Length::Fill)
-            .style(card_style(tokens)),
+        .padding([12, 16])
+        .align_y(Alignment::Center)
+        .into(),
     );
-
-    // 7. App-Info & GitHub-Updates
-    let ver_txt = app_info.map(|i| i.version.as_str()).unwrap_or(env!("CARGO_PKG_VERSION"));
-    let db_txt = app_info.map(|i| i.db_path.as_str()).unwrap_or("—");
-
-    let mut check_upd_btn = button(
-        row![
-            render_icon(Icon::Refresh, 12.0, tokens.text),
-            text(if checking_update {
-                pick(lang, "Suche...", "Checking...")
-            } else {
-                pick(lang, "Nach Updates suchen", "Check for Updates")
-            })
-            .size(12),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-    )
-    .padding([5, 10])
-    .style(secondary_button_style(tokens));
-    if !checking_update && !installing_update {
-        check_upd_btn = check_upd_btn.on_press(SettingsMsg::CheckUpdates);
+    if let Some((msg, is_err)) = &state.tool_message {
+        rows.push(note(msg, if *is_err { Tone::Err } else { Tone::Ok }, tokens));
     }
+    section(
+        Icon::Wrench,
+        pick(lang, "Arbeitsordner und Werkzeuge", "Working folder and tools"),
+        rows,
+        tokens,
+    )
+}
 
-    let mut app_col = column![
+fn advanced_section<'a>(
+    state: &'a SettingsViewState,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    let draft = &state.draft;
+    let toggle = button(
         row![
-            column![
-                text(format!(
-                    "{}: v{ver_txt}",
-                    pick(lang, "Installierte Version", "Installed Version")
-                ))
-                .size(12)
-                .font(MONO_FONT)
-                .color(tokens.text),
-                text(format!("{}: {db_txt}", pick(lang, "Datenbank", "Database")))
-                    .size(11)
-                    .font(MONO_FONT)
-                    .color(tokens.text_muted),
-            ]
-            .spacing(3)
-            .width(Length::Fill),
-            row![
-                checkbox(draft.auto_check_updates)
-                    .label(pick(lang, "Beim Start prüfen", "Check on startup"))
-                    .on_toggle(SettingsMsg::AutoCheckUpdatesChanged)
-                    .size(14)
-                    .text_size(12)
-                    .style(checkbox_style(tokens)),
-                help_tip(
-                    pick(
-                        lang,
-                        "Prüft beim App-Start automatisch auf neue GitHub-Releases.",
-                        "Automatically checks for new GitHub releases on startup."
-                    ),
-                    tokens
+            render_icon(
+                if state.advanced_open { Icon::ChevronDown } else { Icon::ChevronRight },
+                17.0,
+                tokens.accent,
+            ),
+            heading(pick(lang, "Für Fortgeschrittene", "Advanced"), tokens),
+            muted(
+                pick(
+                    lang,
+                    "Messverfahren, parallele Videos, eigene Programmpfade",
+                    "Metric, parallel videos, custom program paths",
                 ),
-            ]
-            .spacing(5)
-            .align_y(Alignment::Center),
-            button(
-                row![
-                    render_icon(Icon::ScrollText, 12.0, tokens.text),
-                    text("Changelog").size(12),
-                ]
-                .spacing(5)
-                .align_y(Alignment::Center),
-            )
-            .padding([5, 10])
-            .style(secondary_button_style(tokens))
-            .on_press(SettingsMsg::OpenChangelog),
-            check_upd_btn,
+                tokens
+            ),
         ]
         .spacing(10)
         .align_y(Alignment::Center),
-    ]
-    .spacing(10);
-
-    if let Some(status_txt) = update_status_text {
-        app_col = app_col.push(text(status_txt).size(12).color(tokens.text_muted));
+    )
+    .padding(0)
+    .style(link_button_style(tokens))
+    .on_press(Msg::ToggleAdvanced);
+    if !state.advanced_open {
+        return toggle.into();
     }
 
-    if let Some(upd) = pending_update {
-        let btn_lbl = if installing_update {
-            if let Some(pct) = update_progress_pct {
-                match lang {
-                    AppLanguage::De => format!("Installiere ({pct:.0} %)..."),
-                    AppLanguage::En => format!("Installing ({pct:.0}%)..."),
-                }
-            } else {
-                pick(lang, "Installiere...", "Installing...").to_string()
-            }
-        } else {
+    let nvenc = matches!(
+        draft.encoder_backend,
+        EncoderBackend::Auto | EncoderBackend::Nvenc
+    );
+    let own_path = pick(
+        lang,
+        "Leer lassen: Bitcrimp findet das Programm selbst.",
+        "Leave empty: Bitcrimp finds the program itself.",
+    );
+    let automatic = pick(lang, "Automatisch", "Automatic");
+    let mut rows = vec![
+        option(
+            pick(lang, "Messverfahren", "Metric"),
             pick(
                 lang,
-                "Jetzt aktualisieren & neu starten",
-                "Update Now & Restart",
-            )
-            .to_string()
-        };
-
-        let mut inst_btn = button(
-            row![
-                render_icon(Icon::Download, 13.0, tokens.accent_fg),
-                text(btn_lbl).size(12),
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([6, 12])
-        .style(primary_button_style(tokens));
-        if !installing_update {
-            inst_btn = inst_btn.on_press(SettingsMsg::InstallUpdate);
-        }
-
-        let mut upd_box = column![
-            row![
-                text(format!("Bitcrimp v{}", upd.version))
-                    .size(13)
-                    .font(MONO_FONT)
-                    .color(tokens.accent),
-                text(upd.pub_date.as_deref().unwrap_or(""))
-                    .size(11)
-                    .color(tokens.text_muted),
-                Space::new().width(Length::Fill),
-                inst_btn,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        ]
-        .spacing(6);
-
-        if !upd.notes.trim().is_empty() {
-            upd_box = upd_box.push(text(upd.notes.trim()).size(12).color(tokens.text));
-        }
-
-        app_col = app_col.push(
-            container(upd_box)
-                .width(Length::Fill)
-                .padding(12)
-                .style(banner_style(tokens, Tone::Accent)),
-        );
-    }
-
-    root = root.push(section_card(
-        pick(lang, "App-Info & GitHub-Updates", "App Info & GitHub Updates"),
-        app_col,
-        tokens,
-    ));
-
-    root.into()
-}
-
-fn section_card<'a>(
-    title: &str,
-    content: impl Into<Element<'a, SettingsMsg>>,
-    tokens: PaletteTokens,
-) -> Element<'a, SettingsMsg> {
-    container(
-        column![
-            text(title.to_uppercase())
-                .size(11)
-                .color(tokens.text_muted),
-            content.into(),
-        ]
-        .spacing(10),
-    )
-    .width(Length::Fill)
-    .padding(14)
-    .style(card_style(tokens))
-    .into()
-}
-
-fn field_block<'a>(
-    label: &str,
-    tip: &str,
-    control: Element<'a, SettingsMsg>,
-    tokens: PaletteTokens,
-) -> Element<'a, SettingsMsg> {
-    column![
-        row![
-            text(label.to_string()).size(12).color(tokens.text),
-            help_tip(tip, tokens),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-        control,
-    ]
-    .spacing(5)
-    .width(Length::Fill)
-    .into()
-}
-
-fn browse_btn<'a>(
-    target: FolderPickerTarget,
-    lang: AppLanguage,
-    tokens: PaletteTokens,
-) -> Element<'a, SettingsMsg> {
-    button(
-        row![
-            render_icon(Icon::FolderOpen, 13.0, tokens.text),
-            text(pick(lang, "Wählen", "Browse")).size(12),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-    )
-    .padding([6, 10])
-    .style(secondary_button_style(tokens))
-    .on_press(SettingsMsg::BrowseFolder(target))
-    .into()
-}
-
-/// Schalter „Filmkorn wiederherstellen“ samt Download-Knopf, falls das Werkzeug fehlt.
-fn film_grain_row<'a>(
-    enabled: bool,
-    downloading: Option<&str>,
-    lang: AppLanguage,
-    tokens: PaletteTokens,
-) -> Element<'a, SettingsMsg> {
-    let mut r = row![
-        checkbox(enabled)
-            .label(pick(
-                lang,
-                "Filmkorn wiederherstellen (natürlichere Haut, ca. +1–2 % Größe)",
-                "Restore film grain (more natural skin, approx. +1–2% size)",
-            ))
-            .on_toggle(SettingsMsg::RestoreFilmGrainChanged)
-            .size(15)
-            .text_size(12)
-            .style(checkbox_style(tokens)),
-        help_tip(
-            pick(
-                lang,
-                "NVENC glättet feines Korn und Hautstruktur. Nach dem Encode misst Bitcrimp an 2–8 über das Video verteilten Stellen (je nach Länge, ohne Vor- und Abspann), wie viel Korn im Original fehlt, und trägt es als AV1-Korn-Beschreibung ein (nur Helligkeit). Der Player fügt es beim Abspielen hinzu; die Bilddaten bleiben unverändert. Nicht bei HDR- und Halbbild-Videos und nicht bei Quellen in schlechter Qualität (kleine Auflösung, stark komprimiertes SD): Dort wäre das „Korn“ nur Kompressionsrauschen. Braucht das Werkzeug grav1synth (~95 MB Download).",
-                "NVENC smooths away fine grain and skin texture. After encoding, Bitcrimp measures at 2–8 points spread across the video (depending on length, skipping intro and credits) how much grain is missing compared to the source and writes it as AV1 film grain parameters (luma only). The player adds it during playback; picture data stays unchanged. Not for HDR or interlaced videos, and not for low-quality sources (small resolution, heavily compressed SD): there the \"grain\" would just be compression noise. Needs the grav1synth tool (~95 MB download).",
+                "VMAF bewertet Bilder ähnlich wie das Auge. XPSNR ist schneller, aber gröber.",
+                "VMAF rates pictures much like the eye does. XPSNR is faster but coarser.",
+            ),
+            "",
+            segments(
+                vec![
+                    (QualityMetric::Vmaf, "VMAF".to_string()),
+                    (QualityMetric::Xpsnr, "XPSNR".to_string()),
+                ],
+                draft.quality_metric,
+                Msg::QualityMetricChanged,
+                tokens,
             ),
             tokens,
         ),
-    ]
-    .spacing(6)
-    .align_y(Alignment::Center);
-    if enabled && !crate::media::film_grain::is_grain_tool_installed() {
-        r = r.push(dl_tool_btn("grav1synth", "grav1synth", downloading, true, lang, tokens));
+        option(
+            pick(lang, "Sorgfalt beim Kodieren", "Encoding effort"),
+            pick(
+                lang,
+                "„Höchste“ holt mehr Qualität aus derselben Größe, dauert aber länger.",
+                "\"Highest\" gets more quality out of the same size but takes longer.",
+            ),
+            "",
+            segments(
+                vec![
+                    (EncoderProfile::Uhq, pick(lang, "Höchste", "Highest").to_string()),
+                    (EncoderProfile::Hq, pick(lang, "Schneller", "Faster").to_string()),
+                ],
+                draft.encoder_profile,
+                Msg::EncoderProfileChanged,
+                tokens,
+            ),
+            tokens,
+        ),
+    ];
+    if nvenc {
+        rows.push(option(
+            pick(lang, "AQ-Stärke", "AQ strength"),
+            pick(
+                lang,
+                "Verteilt die Datenmenge im Bild, 1 bis 15. Standard ist 8. Nur NVIDIA.",
+                "Spreads the data across the picture, 1 to 15. Default is 8. NVIDIA only.",
+            ),
+            "",
+            number(&state.aq_strength_input, "", Msg::AqStrengthInputChanged, tokens),
+            tokens,
+        ));
     }
-    r.into()
+    rows.extend([
+        option(
+            pick(lang, "Diese Codecs überspringen", "Skip these codecs"),
+            pick(
+                lang,
+                "Videos in diesen Formaten sind schon sparsam.",
+                "Videos in these formats are already efficient.",
+            ),
+            "",
+            field("av1, hevc", &state.skip_codecs_input, Length::Fill, Msg::SkipCodecsInputChanged, tokens),
+            tokens,
+        ),
+        option(
+            pick(lang, "4K-Videos gleichzeitig", "4K videos at once"),
+            pick(
+                lang,
+                "Höchstens so viele. Bei wenig Speicher nimmt Bitcrimp von selbst weniger.",
+                "At most this many. With little memory left, Bitcrimp uses fewer on its own.",
+            ),
+            "",
+            number(&state.max_workers_4k_input, "", Msg::MaxWorkers4kInputChanged, tokens),
+            tokens,
+        ),
+        option(
+            pick(lang, "HD-Videos gleichzeitig", "HD videos at once"),
+            pick(
+                lang,
+                "Gilt für Videos bis 1080p.",
+                "Applies to videos up to 1080p.",
+            ),
+            "",
+            number(&state.max_workers_hd_input, "", Msg::MaxWorkersHdInputChanged, tokens),
+            tokens,
+        ),
+        option(
+            pick(lang, "Pfad zu ab-av1", "Path to ab-av1"),
+            own_path,
+            "",
+            field(automatic, &draft.ab_av1_path, Length::Fill, Msg::AbAv1PathChanged, tokens),
+            tokens,
+        ),
+        option(
+            pick(lang, "Pfad zu ffmpeg", "Path to ffmpeg"),
+            own_path,
+            "",
+            field(automatic, &draft.ffmpeg_path, Length::Fill, Msg::FfmpegPathChanged, tokens),
+            tokens,
+        ),
+        option(
+            pick(lang, "Pfad zu ffprobe", "Path to ffprobe"),
+            own_path,
+            "",
+            field(automatic, &draft.ffprobe_path, Length::Fill, Msg::FfprobePathChanged, tokens),
+            tokens,
+        ),
+    ]);
+    column![toggle, rows_card(rows, tokens)].spacing(10).into()
+}
+
+fn about_section<'a>(
+    state: &'a SettingsViewState,
+    app_info: Option<&'a AppInfo>,
+    update: UpdateInfo<'a>,
+    lang: AppLanguage,
+    tokens: PaletteTokens,
+) -> Element<'a, Msg> {
+    let version = app_info
+        .map(|i| i.version.as_str())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    let mut rows = Vec::new();
+
+    if let Some(upd) = update.pending {
+        let label = match (update.installing, update.progress_pct, lang) {
+            (true, Some(pct), AppLanguage::De) => format!("Installiert ({pct:.0} %)..."),
+            (true, Some(pct), AppLanguage::En) => format!("Installing ({pct:.0}%)..."),
+            (true, None, _) => pick(lang, "Installiert...", "Installing...").to_string(),
+            (false, _, _) => {
+                pick(lang, "Aktualisieren und neu starten", "Update and restart").to_string()
+            }
+        };
+        let mut content = column![
+            row![
+                text(format!("Bitcrimp {}", upd.version))
+                    .size(TEXT_BODY)
+                    .font(STRONG_FONT)
+                    .color(tokens.accent),
+                muted(upd.pub_date.as_deref().unwrap_or(""), tokens),
+                Space::new().width(Length::Fill),
+                action_button(Icon::Download, label, tokens.accent_fg)
+                    .style(primary_button_style(tokens))
+                    .on_press_maybe((!update.installing).then_some(Msg::InstallUpdate)),
+            ]
+            .spacing(10)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(8);
+        if !upd.notes.trim().is_empty() {
+            content = content.push(text(upd.notes.trim()).size(TEXT_BODY).color(tokens.text));
+        }
+        rows.push(container(content).width(Length::Fill).padding(16).into());
+    }
+
+    let mut version_col = column![
+        text(format!("Bitcrimp {version}"))
+            .size(TEXT_BODY)
+            .font(STRONG_FONT)
+            .color(tokens.text),
+    ]
+    .spacing(3)
+    .width(Length::Fill);
+    version_col = version_col.push(match update.status_text {
+        Some(status) => muted(status, tokens),
+        None => muted(
+            match app_info {
+                Some(i) => format!("{}: {}", pick(lang, "Datenbank", "Database"), i.db_path),
+                None => String::new(),
+            },
+            tokens,
+        ),
+    });
+    rows.push(
+        row![
+            version_col,
+            action_button(Icon::ScrollText, pick(lang, "Was ist neu?", "What's new?"), tokens.text)
+                .style(secondary_button_style(tokens))
+                .on_press(Msg::OpenChangelog),
+            action_button(
+                Icon::Refresh,
+                if update.checking {
+                    pick(lang, "Sucht...", "Checking...")
+                } else {
+                    pick(lang, "Nach Updates suchen", "Check for updates")
+                },
+                tokens.text
+            )
+            .style(secondary_button_style(tokens))
+            .on_press_maybe(
+                (!update.checking && !update.installing).then_some(Msg::CheckUpdates)
+            ),
+        ]
+        .spacing(8)
+        .padding([13, 16])
+        .align_y(Alignment::Center)
+        .into(),
+    );
+    rows.push(option(
+        pick(lang, "Beim Start nach Updates suchen", "Check for updates on startup"),
+        pick(
+            lang,
+            "Prüft Bitcrimp und die Werkzeuge auf neue Versionen.",
+            "Checks Bitcrimp and the tools for new versions.",
+        ),
+        "",
+        switch(state.draft.auto_check_updates, Some(Msg::AutoCheckUpdatesChanged), tokens),
+        tokens,
+    ));
+    section(Icon::Info, pick(lang, "Über Bitcrimp", "About Bitcrimp"), rows, tokens)
 }
 
 fn dl_tool_btn<'a>(
@@ -1708,57 +1518,25 @@ fn dl_tool_btn<'a>(
     highlight: bool,
     lang: AppLanguage,
     tokens: PaletteTokens,
-) -> Element<'a, SettingsMsg> {
-    let is_busy = downloading == Some(tool);
-    let label = if is_busy {
-        match lang {
-            AppLanguage::De => format!("Lade {display_name}..."),
-            AppLanguage::En => format!("Downloading {display_name}..."),
-        }
-    } else {
-        match lang {
-            AppLanguage::De => format!("Neuestes {display_name} laden"),
-            AppLanguage::En => format!("Download Latest {display_name}"),
-        }
+) -> Element<'a, Msg> {
+    let label = match (downloading == Some(tool), lang) {
+        (true, AppLanguage::De) => format!("Lädt {display_name}..."),
+        (true, AppLanguage::En) => format!("Downloading {display_name}..."),
+        (false, AppLanguage::De) => format!("{display_name} laden"),
+        (false, AppLanguage::En) => format!("Get {display_name}"),
     };
-    let icon_color = if highlight {
-        tokens.accent_fg
+    let on_press = downloading.is_none().then_some(Msg::DownloadTool(tool));
+    if highlight {
+        action_button(Icon::Download, label, tokens.accent_fg)
+            .style(primary_button_style(tokens))
+            .on_press_maybe(on_press)
+            .into()
     } else {
-        tokens.text
-    };
-    let b = button(
-        row![
-            render_icon(Icon::Download, 12.0, icon_color),
-            text(label).size(12),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-    )
-    .padding([5, 10]);
-    let mut b = if highlight {
-        b.style(primary_button_style(tokens))
-    } else {
-        b.style(secondary_button_style(tokens))
-    };
-    if downloading.is_none() {
-        b = b.on_press(SettingsMsg::DownloadTool(tool));
+        action_button(Icon::Download, label, tokens.text)
+            .style(secondary_button_style(tokens))
+            .on_press_maybe(on_press)
+            .into()
     }
-    b.into()
-}
-
-fn preset_chip<'a>(
-    label: &str,
-    value: &'static str,
-    current: &str,
-    on_change: fn(String) -> SettingsMsg,
-    tokens: PaletteTokens,
-) -> Element<'a, SettingsMsg> {
-    let active = current.trim().eq_ignore_ascii_case(value);
-    button(text(label.to_string()).size(11))
-        .padding([3, 8])
-        .style(chip_button_style(tokens, active))
-        .on_press(on_change(value.to_string()))
-        .into()
 }
 
 /// Hilfsfunktion zur Text-Anzeige der Temp-Bereinigung.
@@ -1780,5 +1558,37 @@ pub fn format_cleanup_result(removed_dirs: usize, freed_bytes: u64, lang: AppLan
             "No orphaned temp folders found.",
         )
         .to_string()
+    }
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+
+    #[test]
+    fn unsaved_changes_survive_a_language_switch() {
+        let mut saved = AppSettings::default();
+        let mut state = SettingsViewState::default();
+        assert_eq!(state.build_settings_for_save(), saved);
+
+        state.min_savings_input = "20".to_string();
+        saved.language = AppLanguage::En;
+        saved.watch_interval_mins = 60;
+        state.adopt_instant_settings(&saved);
+
+        let draft = state.build_settings_for_save();
+        assert_eq!(draft.min_savings_percent, 20.0);
+        assert_eq!(draft.language, AppLanguage::En);
+        assert_eq!(draft.watch_interval_mins, 60);
+    }
+
+    #[test]
+    fn wrong_numbers_are_reported() {
+        let mut state = SettingsViewState::default();
+        assert!(!state.has_invalid_number());
+        state.quality_target_input = "94,5".to_string();
+        assert!(!state.has_invalid_number());
+        state.aq_strength_input = "300".to_string();
+        assert!(state.has_invalid_number());
     }
 }

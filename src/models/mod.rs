@@ -267,6 +267,8 @@ pub struct AppSettings {
     /// Nach dem Encode fehlendes Filmkorn messen und als AV1-Korn-Beschreibung eintragen
     /// (nur Helligkeit, ~1–2 % größer, natürlichere Hautstruktur).
     pub restore_film_grain: bool,
+    /// Etwas größere Datei, wenn einzelne Szenen weit unter dem Qualitätsziel liegen (nur VMAF).
+    pub protect_weak_scenes: bool,
     /// Geschwindigkeit / Genauigkeit der `ab-av1 crf-search`-Stichprobenanalyse.
     pub search_speed: SearchSpeed,
     /// Benutzeroberflächen-Sprache (`de` oder `en`).
@@ -329,6 +331,7 @@ impl Default for AppSettings {
             keep_subtitle_languages: Vec::new(),
             preserve_hdr_metadata: true,
             restore_film_grain: false,
+            protect_weak_scenes: true,
             search_speed: SearchSpeed::Balanced,
             language: AppLanguage::De,
             skip_codecs: vec!["av1".to_string(), "hevc".to_string()],
@@ -440,7 +443,7 @@ pub struct QueueJob {
     pub duration_secs: Option<f64>,
     pub fps: Option<f64>,
     pub interlaced: Option<bool>,
-    pub determined_cq: Option<i32>,
+    pub determined_cq: Option<f64>,
     pub predicted_vmaf: Option<f64>,
     pub predicted_savings_pct: Option<f64>,
     pub staging_location: Option<StagingLocation>,
@@ -495,7 +498,7 @@ pub struct JobHistoryEntry {
     pub new_size_bytes: Option<i64>,
     pub savings_bytes: i64,
     pub savings_pct: Option<f64>,
-    pub determined_cq: Option<i32>,
+    pub determined_cq: Option<f64>,
     pub quality_metric: Option<String>,
     pub quality_score: Option<f64>,
     pub encoder_profile: Option<String>,
@@ -611,6 +614,12 @@ pub struct DashboardSummary {
     /// Zeitpunkt (RFC 3339), an dem die Langzeitstatistik zuletzt geleert wurde; `None` = seit Installation.
     #[serde(default)]
     pub stats_reset_at: Option<String>,
+    /// Gesamtgröße aller wartenden Videos.
+    #[serde(default)]
+    pub pending_bytes: i64,
+    /// Die nächsten wartenden Videos (Dateiname, Größe) in der Reihenfolge der Warteschlange.
+    #[serde(default)]
+    pub next_files: Vec<(String, i64)>,
 }
 
 /// Live-Hardware-Metriken (NVML + sysinfo).
@@ -651,7 +660,7 @@ pub struct ActiveWorkerSnapshot {
     pub staging_location: Option<StagingLocation>,
     pub width: Option<i32>,
     pub height: Option<i32>,
-    pub determined_cq: Option<i32>,
+    pub determined_cq: Option<f64>,
     pub quality_metric: String,
     pub quality_target: f64,
     pub step: QueueStatus,

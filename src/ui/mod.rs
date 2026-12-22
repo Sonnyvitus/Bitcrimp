@@ -5,6 +5,8 @@ pub mod history;
 pub mod i18n;
 pub mod icons;
 pub mod pipeline;
+#[cfg(test)]
+mod preview;
 pub mod queue;
 pub mod settings;
 pub mod sidebar;
@@ -38,7 +40,7 @@ use crate::ui::settings::{FolderPickerTarget, SettingsMsg, SettingsViewState, fo
 use crate::ui::sidebar::{NavSection, SidebarMsg};
 use crate::ui::icons::{Icon, render_icon};
 use crate::ui::theme::{
-    PaletteTokens, Tone, banner_style, canvas_style, icon_button_style, iced_theme, resolve_is_dark,
+    PaletteTokens, TEXT_BODY, Tone, banner_style, canvas_style, icon_button_style, iced_theme, resolve_is_dark,
     scrollable_style,
 };
 
@@ -134,6 +136,14 @@ pub struct RefreshPayload {
     pub watched_folders: Option<Vec<WatchedFolder>>,
 }
 
+/// Rollbereich der aktuellen Seite.
+const PAGE_SCROLL_ID: &str = "page";
+
+/// Fensterbreite beim ersten Start.
+pub const START_WINDOW_WIDTH: f32 = 1360.0;
+/// Rand um jede Seite.
+const PAGE_PADDING: f32 = 20.0;
+
 pub struct BitcrimpApp {
     core: Arc<AppCore>,
     active_section: NavSection,
@@ -170,6 +180,7 @@ pub struct BitcrimpApp {
     scan_progress: Option<ScanProgress>,
     last_scan_report: Option<ScanReport>,
     pending_drop_paths: Vec<String>,
+    earlier_scan_report: Option<ScanReport>,
 
     pending_update: Option<AvailableUpdate>,
     update_status_text: Option<String>,
@@ -186,6 +197,8 @@ pub struct BitcrimpApp {
 
     shift_held: bool,
     anim_phase: f32,
+    /// Aktuelle Fensterbreite, danach richtet sich die Anordnung der Karten.
+    window_width: f32,
     is_dark: bool,
     last_completed_count: u64,
     last_scheduler_state: SchedulerState,
@@ -197,8 +210,12 @@ pub struct BitcrimpApp {
 
 impl BitcrimpApp {
     pub fn boot() -> (Self, Task<Message>) {
-        let core = AppCore::initialize()
-            .expect("Bitcrimp-Backend konnte nicht initialisiert werden");
+        Self::with_core(
+            AppCore::initialize().expect("Bitcrimp-Backend konnte nicht initialisiert werden"),
+        )
+    }
+
+    fn with_core(core: Arc<AppCore>) -> (Self, Task<Message>) {
         let initial_settings = core.db.get_settings().unwrap_or_default();
         let initial_snap = core.get_scheduler_snapshot();
         let is_dark = resolve_is_dark(initial_settings.theme);
@@ -226,7 +243,7 @@ impl BitcrimpApp {
             load_error: None,
             telemetry,
             telemetry_mode: TelemetryChartMode::ThroughputFps,
-            savings_mode: SavingsChartMode::PerVideo,
+            savings_mode: SavingsChartMode::Days,
             queue_state: QueueViewState::default(),
             history_state: HistoryViewState::default(),
             settings_state,
@@ -238,6 +255,7 @@ impl BitcrimpApp {
             scan_progress: None,
             last_scan_report: None,
             pending_drop_paths: Vec::new(),
+            earlier_scan_report: None,
             pending_update: None,
             update_status_text: None,
             checking_update: false,
@@ -251,6 +269,7 @@ impl BitcrimpApp {
             log_modal: None,
             shift_held: false,
             anim_phase: 0.0,
+            window_width: START_WINDOW_WIDTH,
             is_dark,
             last_completed_count: initial_snap.session_completed_count,
             last_scheduler_state: initial_snap.state,
@@ -411,6 +430,21 @@ impl BitcrimpApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let section_before = self.active_section;
+        let task = self.handle(message);
+        if self.active_section == section_before {
+            return task;
+        }
+        // Neue Seite: oben anfangen, die alte Speichermeldung gilt nicht mehr.
+        self.settings_state.save_message = None;
+        let to_top = iced::widget::operation::snap_to(
+            PAGE_SCROLL_ID,
+            scrollable::RelativeOffset::START,
+        );
+        Task::batch([to_top, task])
+    }
+
+    fn handle(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::BootLoaded(res) => match res {
                 Ok(payload) => {
@@ -609,6 +643,12 @@ impl BitcrimpApp {
                     self.dismissed_update_version =
                         self.pending_update.as_ref().map(|u| u.version.clone());
                 }
+                DashboardMsg::OpenQueue => {
+                    return self.handle(Message::Sidebar(SidebarMsg::Select(NavSection::Queue)));
+                }
+                DashboardMsg::OpenHistory => {
+                    return self.handle(Message::Sidebar(SidebarMsg::Select(NavSection::History)));
+                }
                 DashboardMsg::SetTelemetryMode(mode) => {
                     self.telemetry_mode = mode;
                     self.telemetry.clear_cache();
@@ -622,7 +662,7 @@ impl BitcrimpApp {
                 QueueMsg::ChooseFolders => {
                     let title = pick(
                         self.lang(),
-                        "Medienordner zur Warteschlange hinzufügen",
+                        "Ordner in die Liste aufnehmen",
                         "Add media folders to queue",
                     )
                     .to_string();
@@ -769,10 +809,6 @@ impl BitcrimpApp {
                     return self.save_settings_async(updated);
                 }
                 QueueMsg::DismissWatchReport => self.last_watch_report = None,
-                QueueMsg::OpenHistory => {
-                    self.active_section = NavSection::History;
-                    return self.trigger_refresh(false);
-                }
                 QueueMsg::QueryChanged(q) => {
                     self.queue_state.query = q;
                     self.queue_state.page = 1;
@@ -1030,7 +1066,14 @@ impl BitcrimpApp {
                     *guard = None;
                 }
                 match res {
-                    Ok(report) => {
+                    Ok(mut report) => {
+                        if let Some(earlier) = self.earlier_scan_report.take() {
+                            report.add_earlier(earlier);
+                        }
+                        // Es warten noch weitere hineingezogene Dateien: zusammen zählen.
+                        if !self.pending_drop_paths.is_empty() {
+                            self.earlier_scan_report = Some(report.clone());
+                        }
                         self.last_scan_report = Some(report);
                     }
                     Err(err) => {
@@ -1161,24 +1204,11 @@ impl BitcrimpApp {
             },
 
             Message::HistoryEntryRetried(res) => {
-                if let Ok(true) = res
-                    && self.scheduler.state == SchedulerState::Idle
-                    && let Ok(snap) = self.core.start_scheduler()
-                {
-                    self.scheduler = snap;
-                }
-                return self.trigger_refresh(false);
+                return self.after_retry(matches!(res, Ok(true)));
             }
 
             Message::FailedHistoryRetried(res) => {
-                if let Ok(cnt) = res
-                    && cnt > 0
-                    && self.scheduler.state == SchedulerState::Idle
-                    && let Ok(snap) = self.core.start_scheduler()
-                {
-                    self.scheduler = snap;
-                }
-                return self.trigger_refresh(false);
+                return self.after_retry(matches!(res, Ok(count) if count > 0));
             }
 
             Message::Pipeline(PipelineMsg::OpenSettings) => {
@@ -1195,20 +1225,19 @@ impl BitcrimpApp {
                     self.settings_state.save_message = None;
                     return self.save_settings_async(updated);
                 }
+                SettingsMsg::Discard => {
+                    self.settings_state.sync_from_settings(&self.settings);
+                    self.settings_state.save_message = None;
+                    // Das Farbschema gilt schon beim Auswählen, also auch zurücknehmen.
+                    self.is_dark = resolve_is_dark(self.settings.theme);
+                    self.telemetry.clear_cache();
+                }
                 SettingsMsg::ToggleDryRun(checked) => {
                     if checked {
                         self.settings_state.draft.dry_run = true;
                         self.settings_state.draft.replace_originals = false;
-                    } else {
+                    } else if self.settings_state.draft.dry_run {
                         self.confirm_modal = Some(ConfirmModal::EnableReplaceMode);
-                    }
-                }
-                SettingsMsg::ToggleReplaceOriginals(checked) => {
-                    if checked {
-                        self.confirm_modal = Some(ConfirmModal::EnableReplaceMode);
-                    } else {
-                        self.settings_state.draft.dry_run = true;
-                        self.settings_state.draft.replace_originals = false;
                     }
                 }
                 SettingsMsg::ToggleDeleteCorrupt(checked) => {
@@ -1253,6 +1282,9 @@ impl BitcrimpApp {
                 SettingsMsg::SearchSpeedChanged(s) => self.settings_state.draft.search_speed = s,
                 SettingsMsg::PreserveHdrChanged(v) => {
                     self.settings_state.draft.preserve_hdr_metadata = v
+                }
+                SettingsMsg::ProtectWeakScenesChanged(v) => {
+                    self.settings_state.draft.protect_weak_scenes = v
                 }
                 SettingsMsg::RestoreFilmGrainChanged(v) => {
                     self.settings_state.draft.restore_film_grain = v;
@@ -1382,8 +1414,14 @@ impl BitcrimpApp {
             }
 
             Message::SettingsSaved(res) => {
-                self.settings_state.saving = false;
+                // Sprache und Überwachung speichern sich sofort von anderen Seiten aus.
+                let from_settings_page = std::mem::take(&mut self.settings_state.saving);
                 match res {
+                    Ok(saved) if !from_settings_page => {
+                        self.settings = *saved;
+                        self.settings_state.adopt_instant_settings(&self.settings);
+                        return self.trigger_refresh(false);
+                    }
                     Ok(saved) => {
                         let saved = *saved;
                         self.settings = saved.clone();
@@ -1393,8 +1431,8 @@ impl BitcrimpApp {
                         self.settings_state.save_message = Some((
                             pick(
                                 self.lang(),
-                                "Einstellungen in SQLite gespeichert.",
-                                "Settings saved to SQLite.",
+                                "Gespeichert.",
+                                "Saved.",
                             )
                             .to_string(),
                             false,
@@ -1815,6 +1853,9 @@ impl BitcrimpApp {
             }
 
             Message::WindowEvent(id, ev) => match ev {
+                window::Event::Opened { size, .. } | window::Event::Resized(size) => {
+                    self.window_width = size.width;
+                }
                 window::Event::FileHovered(_) => {
                     self.queue_state.is_drag_over = true;
                 }
@@ -1823,12 +1864,8 @@ impl BitcrimpApp {
                 }
                 window::Event::FileDropped(path) => {
                     self.queue_state.is_drag_over = false;
-                    let folder = if path.is_dir() {
-                        path
-                    } else {
-                        path.parent().map(PathBuf::from).unwrap_or(path)
-                    };
-                    let folder_str = folder.to_string_lossy().into_owned();
+                    // Ordner werden durchsucht, eine einzelne Datei wird nur selbst eingereiht.
+                    let folder_str = path.to_string_lossy().into_owned();
                     if self.scanning {
                         if !self.pending_drop_paths.contains(&folder_str) {
                             self.pending_drop_paths.push(folder_str);
@@ -1885,7 +1922,6 @@ impl BitcrimpApp {
             version,
             self.settings.dry_run,
             queue_open_count,
-            self.scheduler.state,
             self.pending_update.is_some(),
             lang,
             tokens,
@@ -1896,7 +1932,7 @@ impl BitcrimpApp {
 
         if let Some(err) = &self.load_error {
             main_col = main_col.push(
-                container(text(err.as_str()).size(12).color(tokens.status_err))
+                container(text(err.as_str()).size(TEXT_BODY).color(tokens.status_err))
                     .width(Length::Fill)
                     .padding([8, 12])
                     .style(banner_style(tokens, Tone::Err)),
@@ -1913,8 +1949,8 @@ impl BitcrimpApp {
                 container(
                     row![
                         render_icon(icon, 14.0, color),
-                        text(msg.as_str()).size(12).color(color).width(Length::Fill),
-                        iced::widget::button(render_icon(Icon::X, 12.0, tokens.text_muted))
+                        text(msg.as_str()).size(TEXT_BODY).color(color).width(Length::Fill),
+                        iced::widget::button(render_icon(Icon::X, 15.0, tokens.text_muted))
                             .padding(3)
                             .style(icon_button_style(tokens))
                             .on_press(Message::DismissToolNotice),
@@ -1928,22 +1964,26 @@ impl BitcrimpApp {
             );
         }
 
+        let content_width = self.window_width - sidebar::SIDEBAR_WIDTH - 2.0 * PAGE_PADDING;
         let section_view: Element<'_, Message> = match self.active_section {
             NavSection::Dashboard => dashboard::view(
-                self.summary.as_ref(),
-                &self.scheduler,
-                &self.history,
-                &self.telemetry,
-                self.telemetry_mode,
-                self.savings_mode,
-                self.pending_update.as_ref(),
-                self.installing_update,
-                self.update_progress_pct,
-                self.update_install_error.as_deref(),
-                self.pending_update
-                    .as_ref()
-                    .is_some_and(|u| self.dismissed_update_version.as_deref() == Some(&u.version)),
-                self.anim_phase,
+                dashboard::DashboardData {
+                    summary: self.summary.as_ref(),
+                    scheduler: &self.scheduler,
+                    history: &self.history,
+                    telemetry: &self.telemetry,
+                    telemetry_mode: self.telemetry_mode,
+                    savings_mode: self.savings_mode,
+                    pending_update: self.pending_update.as_ref(),
+                    installing_update: self.installing_update,
+                    update_progress_pct: self.update_progress_pct,
+                    update_install_error: self.update_install_error.as_deref(),
+                    update_banner_dismissed: self.pending_update.as_ref().is_some_and(|u| {
+                        self.dismissed_update_version.as_deref() == Some(&u.version)
+                    }),
+                    anim_phase: self.anim_phase,
+                    width: content_width,
+                },
                 lang,
                 tokens,
             )
@@ -1961,6 +2001,7 @@ impl BitcrimpApp {
                 &self.output_path_by_source,
                 &self.scheduler.active_workers,
                 self.anim_phase,
+                content_width,
                 lang,
                 tokens,
             )
@@ -1970,20 +2011,23 @@ impl BitcrimpApp {
                 &self.history,
                 &self.skip_list,
                 self.summary.as_ref(),
+                content_width,
                 lang,
                 tokens,
             )
             .map(Message::History),
-            NavSection::Pipeline => pipeline::view(&self.settings, lang, tokens)
+            NavSection::Pipeline => pipeline::view(&self.settings, content_width, lang, tokens)
                 .map(Message::Pipeline),
             NavSection::Settings => settings::view(
                 &self.settings_state,
                 self.app_info.as_ref(),
-                self.pending_update.as_ref(),
-                self.update_status_text.as_deref(),
-                self.checking_update,
-                self.installing_update,
-                self.update_progress_pct,
+                settings::UpdateInfo {
+                    pending: self.pending_update.as_ref(),
+                    status_text: self.update_status_text.as_deref(),
+                    checking: self.checking_update,
+                    installing: self.installing_update,
+                    progress_pct: self.update_progress_pct,
+                },
                 lang,
                 tokens,
             )
@@ -1995,14 +2039,23 @@ impl BitcrimpApp {
         let main_scroll = scrollable(
             container(main_col)
                 .width(Length::Fill)
-                .padding(16),
+                .padding(PAGE_PADDING),
         )
+        .id(PAGE_SCROLL_ID)
         .width(Length::Fill)
         .height(Length::Fill)
         .style(scrollable_style(tokens));
 
+        let mut page = Column::new().push(main_scroll);
+        if self.active_section == NavSection::Settings
+            && let Some(bar) =
+                settings::save_bar(&self.settings_state, &self.settings, lang, tokens)
+        {
+            page = page.push(bar.map(Message::Settings));
+        }
+
         let mut base: Element<'_, Message> = container(
-            row![sidebar_el, main_scroll]
+            row![sidebar_el, page]
                 .width(Length::Fill)
                 .height(Length::Fill),
         )
@@ -2041,31 +2094,31 @@ impl BitcrimpApp {
                 ConfirmModal::AbortScheduler => (
                     pick(
                         lang,
-                        "Laufende Jobs sofort abbrechen?",
-                        "Abort running jobs immediately?",
+                        "Laufende Videos sofort abbrechen?",
+                        "Abort running videos now?",
                     )
                     .to_string(),
                     pick(
                         lang,
-                        "Alle aktiven ab-av1- und FFmpeg-Prozesse werden beendet, unterbrochene Jobs wieder auf 'Wartend' gesetzt und temporäre Arbeitsordner aufgeräumt.",
-                        "All active ab-av1 and FFmpeg processes will be terminated, interrupted jobs reset to 'Queued', and temporary working folders cleaned up.",
+                        "Der Fortschritt der laufenden Videos geht verloren. Sie kommen zurück in die Liste und starten später von vorn. Deine Originale bleiben unberührt.",
+                        "The progress of the running videos is lost. They return to the queue and start over later. Your originals are not touched.",
                     )
                     .to_string(),
                     pick(lang, "Sofort abbrechen", "Abort Immediately").to_string(),
                     true,
                 ),
                 ConfirmModal::ClearQueue(cnt) => (
-                    pick(lang, "Gesamte Warteschlange leeren?", "Clear entire queue?")
+                    pick(lang, "Liste leeren?", "Clear the queue?")
                         .to_string(),
                     match lang {
                         AppLanguage::De => format!(
-                            "Es werden {cnt} nicht-aktive Einträge aus der Warteschlange entfernt. Gerade laufende Worker bleiben unberührt."
+                            "{cnt} wartende Videos werden aus der Liste genommen. Die Videos selbst bleiben erhalten, laufende werden zu Ende bearbeitet."
                         ),
                         AppLanguage::En => format!(
-                            "{cnt} non-active entries will be removed from the queue. Currently running workers remain untouched."
+                            "{cnt} waiting videos are removed from the queue. The videos themselves stay, running ones are finished."
                         ),
                     },
-                    pick(lang, "Warteschlange leeren", "Clear Queue").to_string(),
+                    pick(lang, "Liste leeren", "Clear queue").to_string(),
                     true,
                 ),
                 ConfirmModal::ClearHistory(cnt) => (
@@ -2080,7 +2133,7 @@ impl BitcrimpApp {
                             i18n::format_decimal(*cnt as f64, 0, lang)
                         ),
                     },
-                    pick(lang, "Verlauf leeren", "Clear History").to_string(),
+                    pick(lang, "Verlauf leeren", "Clear history").to_string(),
                     true,
                 ),
                 ConfirmModal::ResetStats => (
@@ -2092,7 +2145,7 @@ impl BitcrimpApp {
                     .to_string(),
                     pick(
                         lang,
-                        "Der eingesparte Platz seit Installation, die Rechenzeit und die Ergebnis-Verteilung im Dashboard beginnen wieder bei 0. Der Verlauf, die Merkliste und der Zähler seit Programmstart bleiben erhalten.",
+                        "Der eingesparte Platz seit Installation, die Rechenzeit und die Ergebnisse in der Übersicht beginnen wieder bei 0. Der Verlauf, die Merkliste und der Zähler seit Programmstart bleiben erhalten.",
                         "Space saved since installation, encode time and the outcome breakdown on the dashboard start again at 0. The history, the skip list and the counter since app start are kept.",
                     )
                     .to_string(),
@@ -2103,7 +2156,7 @@ impl BitcrimpApp {
                     pick(lang, "Merkliste leeren?", "Clear Skip List?").to_string(),
                     match lang {
                         AppLanguage::De => format!(
-                            "{} Einträge werden von der Merkliste entfernt. Die Videos selbst bleiben unverändert. Beim nächsten Scan werden sie neu geprüft und landen bei Bedarf wieder in der Warteschlange.",
+                            "{} Einträge werden von der Merkliste entfernt. Die Videos selbst bleiben unverändert. Beim nächsten Scan werden sie neu geprüft und landen bei Bedarf wieder in der Liste.",
                             i18n::format_decimal(*cnt as f64, 0, lang)
                         ),
                         AppLanguage::En => format!(
@@ -2118,19 +2171,19 @@ impl BitcrimpApp {
                     (
                         pick(
                             lang,
-                            "Ersetzen-Modus wirklich aktivieren?",
-                            "Really enable Replace Mode?",
+                            "Originale wirklich ersetzen?",
+                            "Really replace originals?",
                         )
                         .to_string(),
                         match lang {
                             AppLanguage::De => String::from(
-                                "Wenn du den Testmodus verlässt, werden Originaldateien nach erfolgreicher Konvertierung und Prüfung (Laufzeit, Mindestersparnis, vollständige Kopie) endgültig gelöscht."
+                                "Bitcrimp löscht dann jedes Original endgültig, sobald die neue Datei geprüft und vollständig gespeichert ist. Es gilt erst, wenn Du die Optionen speicherst."
                             ),
                             AppLanguage::En => String::from(
-                                "When leaving Dry-Run Mode, original files will be permanently deleted after conversion and verification (duration, minimum savings, complete copy)."
+                                "Bitcrimp then permanently deletes each original once the new file is checked and completely stored. It only applies after you save the settings."
                             ),
                         },
-                        pick(lang, "Ersetzen-Modus aktivieren", "Enable Replace Mode").to_string(),
+                        pick(lang, "Ersetzen einschalten", "Turn on replacing").to_string(),
                         true,
                     )
                 }
@@ -2157,7 +2210,7 @@ impl BitcrimpApp {
                 title,
                 desc,
                 confirm_lbl,
-                pick(lang, "Abbrechen", "Cancel"),
+                pick(lang, "Zurück", "Back"),
                 destructive,
                 Message::ConfirmAccept,
                 Message::ConfirmCancel,
@@ -2240,6 +2293,19 @@ impl BitcrimpApp {
         )
     }
 
+    /// Startet wiederholte Videos sofort, aber nur, wenn sonst nichts wartet. Sonst würde ein
+    /// einzelner Versuch die ganze Liste loslaufen lassen; dann zeigt Bitcrimp nur die Liste.
+    fn after_retry(&mut self, requeued: bool) -> Task<Message> {
+        if requeued && self.scheduler.state == SchedulerState::Idle {
+            if self.summary.as_ref().is_some_and(|s| s.pending_count > 0) {
+                self.active_section = NavSection::Queue;
+            } else if let Ok(snap) = self.core.start_scheduler() {
+                self.scheduler = snap;
+            }
+        }
+        self.trigger_refresh(false)
+    }
+
     fn save_settings_async(&self, updated: AppSettings) -> Task<Message> {
         let core = Arc::clone(&self.core);
         Task::perform(
@@ -2289,17 +2355,30 @@ impl BitcrimpApp {
                     }
                 });
 
-                let mut latest: Option<ScanReport> = None;
+                // Ein nicht lesbarer Pfad hält die übrigen nicht auf.
+                let mut total: Option<ScanReport> = None;
+                let mut failed: Vec<String> = Vec::new();
                 for folder in paths {
-                    let rep = core
-                        .scan_folder(folder, Some(tx.clone()))
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    latest = Some(rep);
+                    match core.scan_folder(folder, Some(tx.clone())).await {
+                        Ok(mut report) => {
+                            if let Some(earlier) = total.take() {
+                                report.add_earlier(earlier);
+                            }
+                            total = Some(report);
+                        }
+                        Err(e) => failed.push(e.to_string()),
+                    }
                 }
                 drop(tx);
                 let _ = fwd.await;
-                latest.ok_or_else(|| "Kein Scan-Bericht erzeugt".to_string())
+                match total {
+                    Some(mut report) => {
+                        report.error_count += failed.len();
+                        report.errors.extend(failed);
+                        Ok(report)
+                    }
+                    None => Err(failed.join("\n")),
+                }
             },
             Message::ScanFinished,
         )

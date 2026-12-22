@@ -1108,7 +1108,7 @@ mod tests {
             duration_secs: Some(60.0),
             fps: Some(24.0),
             interlaced: Some(false),
-            determined_cq: Some(28),
+            determined_cq: Some(28.0),
             predicted_vmaf: None,
             predicted_savings_pct: None,
             staging_location: None,
