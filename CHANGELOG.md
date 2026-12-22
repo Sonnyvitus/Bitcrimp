@@ -4,6 +4,18 @@ All notable changes to **Bitcrimp** at a glance.
 
 ## [Unreleased]
 
+## [1.7.3] – 2026-12-22
+
+> Incomplete videos are recognized within seconds, and files that are already gone no longer show up as errors.
+
+### 🔧 Improved
+- **Incomplete downloads:** Before encoding, Bitcrimp now checks a few spots in the file. If large pieces are missing, it stops right away and says so, instead of failing after many minutes.
+- **Clear message for damaged video:** If the picture data cannot be read, the history now says so in plain words. The technical details are below.
+
+### 🐛 Fixed
+- **Files that are gone:** Videos that were deleted or renamed after being queued now leave the queue quietly. They used to be listed as failed.
+- **Pointless second attempt:** If the picture is damaged as well as the sound, Bitcrimp no longer encodes the video a second time.
+
 ## [1.7.2] – 2026-12-22
 
 > Videos finish noticeably faster and far less is written to the SSD, with the same quality.

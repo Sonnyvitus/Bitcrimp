@@ -43,6 +43,43 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.7.3",
+        date: "2026-12-22",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Unvollständige Videos werden in Sekunden erkannt, und Dateien, die es nicht mehr gibt, zählen nicht mehr als Fehler.",
+            "Incomplete videos are recognized within seconds, and files that are already gone no longer show up as errors.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[
+                    LocalizedText::new(
+                        "Abgebrochene Downloads: Vor dem Kodieren prüft Bitcrimp jetzt einige Stellen der Datei. Fehlen große Stücke, bricht es sofort mit einer klaren Meldung ab, statt erst nach vielen Minuten zu scheitern.",
+                        "Incomplete downloads: before encoding, Bitcrimp now checks a few spots in the file. If large pieces are missing, it stops right away and says so, instead of failing after many minutes.",
+                    ),
+                    LocalizedText::new(
+                        "Sind die Bilddaten beschädigt, steht das jetzt verständlich im Verlauf. Die technischen Details stehen darunter.",
+                        "If the picture data cannot be read, the history now says so in plain words. The technical details are below.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[
+                    LocalizedText::new(
+                        "Videos, die nach dem Einreihen gelöscht oder umbenannt wurden, verlassen die Warteschlange jetzt still. Bisher standen sie als Fehler im Verlauf.",
+                        "Videos that were deleted or renamed after being queued now leave the queue quietly. They used to be listed as failed.",
+                    ),
+                    LocalizedText::new(
+                        "Ist neben dem Ton auch das Bild beschädigt, kodiert Bitcrimp das Video nicht mehr sinnlos ein zweites Mal.",
+                        "If the picture is damaged as well as the sound, Bitcrimp no longer encodes the video a second time.",
+                    ),
+                ],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.7.2",
         date: "2026-12-22",
         is_preview: false,

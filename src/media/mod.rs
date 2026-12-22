@@ -8,6 +8,7 @@ pub mod corrupt;
 pub mod film_grain;
 pub mod encoders;
 pub mod ffprobe;
+pub mod holes;
 pub mod idet;
 pub mod nas_lock;
 pub mod preprocess;
@@ -468,7 +469,9 @@ where
         Err(err)
             if !settings.repair_audio
                 && !*cancel_rx.borrow()
-                && preprocess::is_audio_decode_failure(&err.to_string()) =>
+                && preprocess::is_audio_decode_failure(&err.to_string())
+                // Ist auch das Bild kaputt, scheitert der zweite Versuch an derselben Stelle.
+                && !preprocess::is_video_decode_failure(&err.to_string()) =>
         {
             tracing::warn!(
                 "Ton-Dekodierfehler bei '{}', zweiter Versuch mit Ton-Reparatur: {}",
@@ -497,6 +500,63 @@ where
         }
         other => other,
     }
+    .map_err(|err| explain_broken_video(err, settings.language))
+}
+
+/// Macht aus einem rohen Bild-Dekodierfehler eine verständliche Meldung; die Technik steht darunter.
+fn explain_broken_video(err: AppError, lang: AppLanguage) -> AppError {
+    match err {
+        AppError::Internal(msg) if preprocess::is_video_decode_failure(&msg) => {
+            let hint = match lang {
+                AppLanguage::De => {
+                    "Die Bilddaten sind beschädigt. Meist hilft nur, die Datei neu zu laden."
+                }
+                AppLanguage::En => {
+                    "The video data is damaged. Usually only downloading the file again helps."
+                }
+            };
+            AppError::CorruptMedia(format!("{hint}\n\n{msg}"))
+        }
+        other => other,
+    }
+}
+
+/// Bricht vor der Analyse ab, wenn der Datei große Stücke fehlen (`media::holes`).
+async fn ensure_no_missing_data(
+    source_path: &Path,
+    probe: &ffprobe::ProbeResult,
+    nas_lock: &NasIoLock,
+    lang: AppLanguage,
+) -> Result<(), AppError> {
+    let path = source_path.to_path_buf();
+    let codec = probe.video_codec.clone();
+    let checked = {
+        let _guard = nas_lock.acquire().await;
+        tokio::task::spawn_blocking(move || holes::missing_data_pct(&path, &codec)).await
+    };
+    let pct = match checked {
+        Ok(Ok(Some(pct))) => pct,
+        Ok(Ok(None)) => return Ok(()),
+        // Nur eine Vorprüfung: Lesefehler meldet der normale Ablauf.
+        Ok(Err(err)) => {
+            tracing::warn!("Vollständigkeit von '{}' nicht prüfbar: {err}", source_path.display());
+            return Ok(());
+        }
+        Err(err) => {
+            tracing::warn!("Vollständigkeit von '{}' nicht prüfbar: {err}", source_path.display());
+            return Ok(());
+        }
+    };
+    Err(AppError::CorruptMedia(match lang {
+        AppLanguage::De => format!(
+            "Die Datei ist unvollständig, etwa {pct:.0} % der Daten fehlen (nur Nullbytes). \
+             Vermutlich ein abgebrochener Download. Bitte neu laden."
+        ),
+        AppLanguage::En => format!(
+            "The file is incomplete, about {pct:.0}% of its data is missing (only zero bytes). \
+             Probably an interrupted download. Please download it again."
+        ),
+    }))
 }
 
 /// Dolby Vision geht beim Neukodieren verloren, und Profil 5 zeigt danach falsche Farben
@@ -625,6 +685,9 @@ where
     if let Some(profile) = probe.dolby_vision_profile {
         return skip_dolby_vision(job, db, settings, &probe, profile, started);
     }
+
+    ensure_no_missing_data(source_path, &probe, nas_lock, lang).await?;
+    ensure_not_cancelled(cancel_rx)?;
 
     // Einmaliger DB-Status-Write beim Start (reicht für Crash-Recovery via `reset_interrupted_jobs`;
     // alle weiteren Phasenwechsel bleiben zur SSD-Schonung rein im RAM über `on_update`).

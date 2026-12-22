@@ -197,6 +197,14 @@ pub fn is_audio_decode_failure(message: &str) -> bool {
     })
 }
 
+/// Erkennt kaputte Bilddaten: Der Bild-Decoder selbst meldet ungültige Daten.
+/// Reine Tonfehler erzeugen diese Zeilen nicht (geprüft an 75 echten Fällen).
+pub fn is_video_decode_failure(message: &str) -> bool {
+    message.to_ascii_lowercase().lines().any(|line| {
+        line.contains("[vist#") && line.contains("[dec:") && line.contains("invalid data found")
+    })
+}
+
 /// Eingabe-Optionen für den Reparatur-Modus: kaputte Audio-Pakete überspringen statt abbrechen.
 /// `-drop_changed:a` verwirft Ton-Bilder, die nach einem kaputten Paket plötzlich ein anderes
 /// Format melden (Kanäle, Abtastrate). Sonst bricht ffmpeg beim Neuaufbau des Ton-Filters ab.
@@ -805,6 +813,9 @@ mod tests {
         assert!(is_audio_decode_failure(mp3));
         assert!(is_audio_decode_failure(ac3));
         assert!(!is_audio_decode_failure(video));
+        assert!(is_video_decode_failure(video));
+        assert!(!is_video_decode_failure(mp3));
+        assert!(!is_video_decode_failure(ac3));
         assert!(!is_audio_decode_failure("ffprobe fehlgeschlagen: No such file or directory"));
 
         // Anderer Fehlercode, gleiche Fehlerart: wurde früher nicht erkannt, darum keine Reparatur.

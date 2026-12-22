@@ -663,6 +663,12 @@ impl SchedulerEngine {
                             self.emit_current_snapshot();
                             continue;
                         }
+                        if !matches!(err, AppError::SourceProtected(_))
+                            && self.drop_job_if_source_gone(&job)
+                        {
+                            self.emit_current_snapshot();
+                            continue;
+                        }
                         if !self.handle_corrupt_source(&job, &settings, &err).await {
                             self.record_job_failure(&job, &settings, &err.to_string());
                         }
@@ -754,6 +760,22 @@ impl SchedulerEngine {
                     .await;
             });
         }
+    }
+
+    /// Datei wurde nach dem Einreihen gelöscht oder umbenannt: kein echter Fehler. Der Eintrag
+    /// verlässt still die Warteschlange, statt den Verlauf zu füllen. Zählt nur, wenn das Laufwerk
+    /// das Fehlen eindeutig bestätigt; bei einem Zugriffsfehler bleibt es ein normaler Fehler.
+    fn drop_job_if_source_gone(&self, job: &QueueJob) -> bool {
+        let path = Path::new(&job.source_path);
+        if !tools::is_storage_root_available(path) || !matches!(path.try_exists(), Ok(false)) {
+            return false;
+        }
+        tracing::info!(
+            "Quelldatei '{}' existiert nicht mehr, Job wird entfernt",
+            job.source_path
+        );
+        let _ = self.db.complete_and_remove_queue_job(&job.id);
+        true
     }
 
     fn record_job_failure(&self, job: &QueueJob, settings: &AppSettings, msg: &str) {
@@ -948,16 +970,7 @@ impl SchedulerEngine {
                     if let Ok(mut rt) = self.runtime.lock() {
                         rt.session_completed_count += 1;
                     }
-                } else if !Path::new(&job.source_path).exists() {
-                    // Datei wurde nach dem Einreihen gelöscht/umbenannt: kein echter Fehler,
-                    // Eintrag still aus der Warteschlange nehmen statt den Verlauf zu füllen.
-                    tracing::info!(
-                        "Quelldatei '{}' existiert nicht mehr, Job wird entfernt: {}",
-                        job.source_path,
-                        err
-                    );
-                    let _ = self.db.complete_and_remove_queue_job(&job.id);
-                } else {
+                } else if !self.drop_job_if_source_gone(&job) {
                     if !self.handle_corrupt_source(&job, &settings, &err).await {
                         self.record_job_failure(&job, &settings, &err.to_string());
                     }
@@ -1138,6 +1151,56 @@ mod tests {
         assert_eq!(summary.failed_count, 1);
         assert_eq!(summary.pending_count, 0);
         assert_eq!(summary.active_count, 0);
+    }
+
+    #[test]
+    fn missing_source_leaves_queue_without_history_entry() {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("film.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        let now = Utc::now().to_rfc3339();
+        let job = QueueJob {
+            id: "gone-1".to_string(),
+            source_path: file.to_string_lossy().into_owned(),
+            file_name: "film.mp4".to_string(),
+            folder_group: String::new(),
+            source_size_bytes: 2_000_000,
+            priority: 0,
+            sort_order: 1,
+            status: QueueStatus::Pending,
+            width: None,
+            height: None,
+            codec: None,
+            bitrate: None,
+            duration_secs: None,
+            fps: None,
+            interlaced: None,
+            determined_cq: None,
+            predicted_vmaf: None,
+            predicted_savings_pct: None,
+            staging_location: None,
+            progress_pct: 0.0,
+            current_fps: None,
+            eta_secs: None,
+            error_message: None,
+            created_at: now.clone(),
+            updated_at: now,
+        };
+        db.enqueue_job(&job).unwrap();
+        let engine = SchedulerEngine::new(
+            Arc::clone(&db),
+            Arc::new(NasIoLock::new()),
+            Arc::new(StagingManager::new()),
+        );
+
+        assert!(!engine.drop_job_if_source_gone(&job));
+        assert_eq!(db.list_queue_jobs().unwrap().len(), 1);
+
+        std::fs::remove_file(&file).unwrap();
+        assert!(engine.drop_job_if_source_gone(&job));
+        assert!(db.list_queue_jobs().unwrap().is_empty());
+        assert!(db.list_history(10).unwrap().is_empty());
     }
 
     #[tokio::test]
