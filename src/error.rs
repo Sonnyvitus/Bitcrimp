@@ -34,6 +34,11 @@ pub enum AppError {
     #[error("Defekte Videodatei: {0}")]
     CorruptMedia(String),
 
+    /// Bitcrimp hat das Ersetzen bewusst verweigert, damit keine Datei verloren geht
+    /// (fremde Datei mit dem Zielnamen, Quelle inzwischen geändert, Ergebnis unvollständig).
+    #[error("Original geschützt: {0}")]
+    SourceProtected(String),
+
     #[error("Interner Fehler: {0}")]
     Internal(String),
 }
@@ -49,6 +54,7 @@ impl AppError {
             Self::Cancelled => "cancelled",
             Self::InsufficientSavings { .. } => "insufficient_savings",
             Self::CorruptMedia(_) => "corrupt_media",
+            Self::SourceProtected(_) => "source_protected",
             Self::Internal(_) => "internal_error",
         }
     }

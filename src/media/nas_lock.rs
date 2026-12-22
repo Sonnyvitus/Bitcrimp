@@ -10,7 +10,13 @@ use crate::error::AppError;
 const COPY_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 const PROGRESS_THROTTLE: Duration = Duration::from_millis(150);
 
-fn copy_file_with_progress<F>(src: &Path, dst: &Path, mut on_progress: F) -> std::io::Result<u64>
+/// `durable`: am Ende warten, bis das Ziel alles gespeichert hat (fürs Zurückschreiben aufs NAS).
+fn copy_file_with_progress<F>(
+    src: &Path,
+    dst: &Path,
+    durable: bool,
+    mut on_progress: F,
+) -> std::io::Result<u64>
 where
     F: FnMut(u64, u64),
 {
@@ -40,7 +46,24 @@ where
         }
     }
 
-    writer.flush()?;
+    if copied < total_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            format!("Datei unvollständig gelesen: {copied} von {total_bytes} Bytes"),
+        ));
+    }
+
+    // Windows schreibt auf Netzlaufwerke verzögert und meldet Fehler dabei sonst nirgends.
+    // `sync_all` wartet, bis der Server alles gespeichert hat. Nicht jedes Laufwerk kann das.
+    if durable
+        && let Err(err) = writer.sync_all()
+        && !matches!(
+            err.kind(),
+            std::io::ErrorKind::Unsupported | std::io::ErrorKind::InvalidInput
+        )
+    {
+        return Err(err);
+    }
     on_progress(copied, total_bytes.max(copied));
     Ok(copied)
 }
@@ -68,6 +91,7 @@ impl NasIoLock {
         dst: PathBuf,
         counter: &AtomicU64,
         label: &str,
+        durable: bool,
         on_progress: F,
     ) -> Result<u64, AppError>
     where
@@ -78,7 +102,7 @@ impl NasIoLock {
 
         let progress_cb = on_progress;
         let result = tokio::task::spawn_blocking(move || {
-            copy_file_with_progress(&src, &dst, |copied, total| progress_cb(copied, total))
+            copy_file_with_progress(&src, &dst, durable, |copied, total| progress_cb(copied, total))
         })
         .await
         .map_err(|e| AppError::Internal(format!("{label}-Task abgebrochen: {e}")));
@@ -99,7 +123,7 @@ impl NasIoLock {
     where
         F: Fn(u64, u64) + Send + 'static,
     {
-        self.copy_under_lock(src, dst, &self.total_reads, "NAS-Lese", on_progress)
+        self.copy_under_lock(src, dst, &self.total_reads, "NAS-Lese", false, on_progress)
             .await
     }
 
@@ -118,7 +142,7 @@ impl NasIoLock {
     where
         F: Fn(u64, u64) + Send + 'static,
     {
-        self.copy_under_lock(src, dst, &self.total_writes, "NAS-Schreib", on_progress)
+        self.copy_under_lock(src, dst, &self.total_writes, "NAS-Schreib", true, on_progress)
             .await
     }
 

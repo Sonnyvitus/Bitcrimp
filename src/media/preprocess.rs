@@ -228,6 +228,12 @@ pub fn push_remux_codec_args(args: &mut Vec<String>, convert_subs_to_srt: bool, 
     ]);
 }
 
+/// Nimmt Anhänge (Schriften für ASS-Untertitel) unverändert mit. Nur verwenden, wenn
+/// `ProbeResult::has_attachments` gesetzt ist, und nur für Matroska.
+pub fn attachment_args() -> [String; 4] {
+    ["-map", "0:t?", "-c:t", "copy"].map(str::to_string)
+}
+
 /// Baut die `ffmpeg`-Argumente für das verlustfreie Umpacken (Remux) nach Matroska.
 pub fn build_remux_args(
     input: &Path,
@@ -236,6 +242,7 @@ pub fn build_remux_args(
     selection: &StreamSelection,
     convert_subs_to_srt: bool,
     repair_audio: bool,
+    has_attachments: bool,
 ) -> Vec<String> {
     let mut args = vec![
         "-hide_banner".to_string(),
@@ -270,6 +277,10 @@ pub fn build_remux_args(
         }
     }
 
+    if has_attachments {
+        args.extend(attachment_args());
+    }
+
     args.extend([
         "-map_chapters".to_string(),
         "0".to_string(),
@@ -301,6 +312,7 @@ async fn run_remux_once(
     selection: &StreamSelection,
     convert_subs_to_srt: bool,
     repair_audio: bool,
+    has_attachments: bool,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<Result<(), String>, AppError> {
     if *cancel_rx.borrow() {
@@ -314,6 +326,7 @@ async fn run_remux_once(
         selection,
         convert_subs_to_srt,
         repair_audio,
+        has_attachments,
     );
     let mut cmd = silent_command(ffmpeg_bin);
     cmd.args(&args)
@@ -406,6 +419,7 @@ pub async fn remux_input_if_needed(
         &selection,
         false,
         settings.repair_audio,
+        probe.has_attachments,
         cancel_rx,
     )
     .await?;
@@ -431,6 +445,7 @@ pub async fn remux_input_if_needed(
             &selection,
             true,
             settings.repair_audio,
+            probe.has_attachments,
             cancel_rx,
         )
         .await?;
@@ -487,6 +502,7 @@ pub async fn remux_direct_from_source(
         &selection,
         false,
         settings.repair_audio,
+        probe.has_attachments,
         cancel_rx,
     )
     .await?;
@@ -509,6 +525,7 @@ pub async fn remux_direct_from_source(
             &selection,
             true,
             settings.repair_audio,
+            probe.has_attachments,
             cancel_rx,
         )
         .await?;
@@ -550,6 +567,8 @@ mod tests {
             color_space: None,
             format_name: None,
             trim_to_secs: None,
+            has_attachments: false,
+            dolby_vision_profile: None,
         }
     }
 
@@ -721,7 +740,7 @@ mod tests {
             drops_any_stream: false,
         };
 
-        let copy_args = build_remux_args(input, output, 2, &keep_all, false, false);
+        let copy_args = build_remux_args(input, output, 2, &keep_all, false, false, false);
         assert!(copy_args.windows(2).any(|w| w == ["-fflags", "+genpts"]));
         assert!(copy_args.windows(2).any(|w| w == ["-map", "0:2"]));
         assert!(copy_args.windows(2).any(|w| w == ["-map", "0:a?"]));
@@ -733,7 +752,7 @@ mod tests {
         assert!(!copy_args.contains(&"srt".to_string()));
         assert_eq!(copy_args.last().unwrap(), r"R:\Temp\clean_src_clip.mkv");
 
-        let srt_args = build_remux_args(input, output, 1, &keep_all, true, false);
+        let srt_args = build_remux_args(input, output, 1, &keep_all, true, false, false);
         assert!(srt_args.windows(2).any(|w| w == ["-map", "0:1"]));
         assert!(srt_args.windows(2).any(|w| w == ["-c:v", "copy"]));
         assert!(srt_args.windows(2).any(|w| w == ["-c:a", "copy"]));
@@ -746,7 +765,7 @@ mod tests {
             subtitle_indices: Some(vec![]),
             drops_any_stream: true,
         };
-        let filtered_args = build_remux_args(input, output, 0, &filtered_sel, false, false);
+        let filtered_args = build_remux_args(input, output, 0, &filtered_sel, false, false, false);
         assert!(filtered_args.windows(2).any(|w| w == ["-map", "0:1"]));
         assert!(!filtered_args.contains(&"0:a?".to_string()));
         assert!(!filtered_args.contains(&"0:s?".to_string()));
@@ -762,7 +781,7 @@ mod tests {
             drops_any_stream: false,
         };
 
-        let args = build_remux_args(input, output, 0, &keep_all, false, true);
+        let args = build_remux_args(input, output, 0, &keep_all, false, true, false);
         let err_pos = args.iter().position(|a| a == "-err_detect").expect("-err_detect");
         let input_pos = args.iter().position(|a| a == "-i").expect("-i");
         assert!(err_pos < input_pos, "-err_detect muss vor -i stehen");
@@ -771,7 +790,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-c:s", "copy"]));
         assert!(!args.windows(2).any(|w| w == ["-c", "copy"]));
 
-        let normal = build_remux_args(input, output, 0, &keep_all, false, false);
+        let normal = build_remux_args(input, output, 0, &keep_all, false, false, false);
         assert!(!normal.contains(&"-err_detect".to_string()));
         assert!(normal.windows(2).any(|w| w == ["-c", "copy"]));
     }

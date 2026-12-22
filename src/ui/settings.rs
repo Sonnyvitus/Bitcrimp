@@ -359,8 +359,8 @@ pub fn view<'a>(
                 checkbox(!draft.dry_run && draft.replace_originals)
                     .label(pick(
                         lang,
-                        "Originale nach Verifizierung sicher ersetzen (mit Byte-Vergleich)",
-                        "Safely replace originals after verification (with byte check)",
+                        "Originale nach Verifizierung sicher ersetzen (mit Größenvergleich)",
+                        "Safely replace originals after verification (with size check)",
                     ))
                     .on_toggle(SettingsMsg::ToggleReplaceOriginals)
                     .size(15)
@@ -369,8 +369,8 @@ pub fn view<'a>(
                 help_tip(
                     pick(
                         lang,
-                        "Löscht das Original erst ganz am Ende, nachdem Laufzeit (max. 3 % / 5 s Toleranz), Platzersparnis und ein exakter Byte-Vergleich bestanden wurden.",
-                        "Only deletes the original at the very end after duration, space savings, and exact byte comparison succeed."
+                        "Löscht das Original erst ganz am Ende, wenn Laufzeit, Videoende, Tonspuren und Platzersparnis stimmen und die neue Datei vollständig auf dem Laufwerk liegt.",
+                        "Only deletes the original at the very end, once duration, end of video, audio tracks and savings check out and the new file is completely on the drive."
                     ),
                     tokens
                 ),
@@ -1181,7 +1181,7 @@ pub fn view<'a>(
 
     // 6. Einklappbarer Expertenbereich
     let metric_opts = vec![
-        SelectOption(QualityMetric::Vmaf, "VMAF (v1.0.16)"),
+        SelectOption(QualityMetric::Vmaf, "VMAF (v0.6.1)"),
         SelectOption(QualityMetric::Xpsnr, "XPSNR"),
     ];
     let cur_metric = metric_opts

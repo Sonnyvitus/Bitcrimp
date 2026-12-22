@@ -515,6 +515,7 @@ pub enum SkipReason {
     DiscStructure,
     ManualSkip,
     VerificationFailed,
+    DolbyVision,
 }
 
 impl SkipReason {
@@ -526,6 +527,7 @@ impl SkipReason {
             Self::DiscStructure => "discStructure",
             Self::ManualSkip => "manualSkip",
             Self::VerificationFailed => "verificationFailed",
+            Self::DolbyVision => "dolbyVision",
         }
     }
 
@@ -537,6 +539,7 @@ impl SkipReason {
             "discStructure" => Self::DiscStructure,
             "manualSkip" => Self::ManualSkip,
             "verificationFailed" => Self::VerificationFailed,
+            "dolbyVision" => Self::DolbyVision,
             _ => Self::LowSavings,
         }
     }

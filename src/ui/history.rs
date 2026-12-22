@@ -236,7 +236,7 @@ fn history_entry_tone(entry: &JobHistoryEntry) -> Tone {
 fn skip_entry_tone(entry: &SkipListEntry) -> Tone {
     match entry.reason {
         SkipReason::VerificationFailed => Tone::Err,
-        SkipReason::NameCollision => Tone::Accent,
+        SkipReason::NameCollision | SkipReason::DolbyVision => Tone::Accent,
         SkipReason::AlreadyTargetCodec | SkipReason::DiscStructure | SkipReason::ManualSkip => {
             Tone::Neutral
         }

@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
+use crate::media::completeness::ensure_reaches_source_end;
+use crate::media::preprocess::{compute_stream_selection, filter_probe_for_selection};
 use crate::media::ffprobe::{ProbeResult, probe_file};
 use crate::media::nas_lock::NasIoLock;
 use crate::models::{AppSettings, HistoryStatus, VideoCodec};
@@ -10,6 +12,261 @@ use crate::models::{AppSettings, HistoryStatus, VideoCodec};
 /// Maximale erlaubte Laufzeitabweichung: 3 % oder mindestens 5 Sekunden.
 pub const MAX_DURATION_DRIFT_PCT: f64 = 0.03;
 pub const MAX_DURATION_DRIFT_SECS: f64 = 5.0;
+
+/// Größe und Änderungszeit der Quelle beim Start des Jobs. Vor dem Ersetzen wird verglichen:
+/// Hat ein anderes Programm die Datei inzwischen ausgetauscht (z. B. Sonarr/Radarr ein Upgrade),
+/// darf sie nicht mit dem Encode der alten Fassung überschrieben werden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SourceFingerprint {
+    pub size: u64,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl SourceFingerprint {
+    pub fn read(path: &Path) -> std::io::Result<Self> {
+        let meta = std::fs::metadata(path)?;
+        Ok(Self {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
+/// Vergleicht zwei Pfade wie Windows: Groß- und Kleinschreibung zählt nicht
+/// (`Film.MKV` und `Film.mkv` sind dieselbe Datei).
+fn is_same_path(a: &Path, b: &Path) -> bool {
+    a == b || a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+fn replaces_originals(settings: &AppSettings) -> bool {
+    !settings.dry_run && settings.replace_originals
+}
+
+/// Endgültiger Name der neuen Datei im Ersetzen-Modus: gleicher Name, Endung des Zielformats.
+fn replace_target_path(source_path: &Path, settings: &AppSettings) -> Result<PathBuf, AppError> {
+    let stem = source_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| AppError::InvalidConfig("Ungültiger Dateiname".to_string()))?;
+    let parent = source_path
+        .parent()
+        .ok_or_else(|| AppError::InvalidConfig("Kein Elternordner gefunden".to_string()))?;
+    Ok(parent.join(format!("{stem}.{}", settings.output_format.extension())))
+}
+
+fn name_conflict_error(target: &Path) -> AppError {
+    AppError::SourceProtected(format!(
+        "Im Ordner liegt schon eine andere Datei mit dem Zielnamen '{}'. Sie wird nicht \
+         überschrieben. Eine der beiden Dateien umbenennen, dann erneut versuchen.",
+        target.display()
+    ))
+}
+
+/// Prüft vor dem Kodieren, ob der Zielname schon einer anderen Datei gehört. Der Ordner-Scan
+/// überspringt gleichnamige Videos bereits; hier geht es um Dateien, die später dazukamen.
+pub fn ensure_no_name_conflict(source_path: &Path, settings: &AppSettings) -> Result<(), AppError> {
+    if !replaces_originals(settings) {
+        return Ok(());
+    }
+    let target = replace_target_path(source_path, settings)?;
+    if !is_same_path(source_path, &target) && target.try_exists()? {
+        return Err(name_conflict_error(&target));
+    }
+    Ok(())
+}
+
+/// Zahl der Tonspuren, die nach dem Sprachfilter in der Ausgabe stehen müssen.
+fn expected_audio_streams(source_probe: &ProbeResult, settings: &AppSettings) -> usize {
+    let selection = compute_stream_selection(source_probe, settings);
+    filter_probe_for_selection(source_probe, &selection).audio_streams.len()
+}
+
+/// Kurzform der Job-ID für Temp-Namen neben der Quelle.
+fn short_job_id(job_id: &str) -> String {
+    let short: String = job_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    if short.is_empty() { "tmp".to_string() } else { short }
+}
+
+const BACKUP_MARKER: &str = "_tmp_";
+const BACKUP_SUFFIX: &str = "_orig";
+
+/// Name, unter dem das Original für den kurzen Moment des Tauschs liegt.
+fn backup_path(source_path: &Path, job_id: &str) -> Option<PathBuf> {
+    let stem = source_path.file_stem()?.to_str()?;
+    let ext = source_path.extension()?.to_str()?;
+    Some(source_path.with_file_name(format!(
+        "{stem}{BACKUP_MARKER}{}{BACKUP_SUFFIX}.{ext}",
+        short_job_id(job_id)
+    )))
+}
+
+/// Ist `path` ein von Bitcrimp beiseitegelegtes Original, liefert das seinen richtigen Pfad.
+pub fn original_path_of_backup(path: &Path) -> Option<PathBuf> {
+    let ext = path.extension()?.to_str()?;
+    let stem = path.file_stem()?.to_str()?.strip_suffix(BACKUP_SUFFIX)?;
+    let (name, id) = stem.rsplit_once(BACKUP_MARKER)?;
+    let valid_id = (1..=8).contains(&id.len()) && id.chars().all(|c| c.is_ascii_alphanumeric());
+    (valid_id && !name.is_empty()).then(|| path.with_file_name(format!("{name}.{ext}")))
+}
+
+/// Benennt um, ohne je eine vorhandene Datei zu überschreiben. `std::fs::rename` täte das unter
+/// Windows, und eine Prüfung davor ließe eine Lücke, in der Sonarr/Radarr eine Datei anlegen kann.
+#[cfg(windows)]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
+    }
+
+    /// Nullterminiert und mit `\\\\?\\`, damit auch Pfade über 260 Zeichen gehen.
+    fn wide(path: &Path) -> std::io::Result<Vec<u16>> {
+        let abs = std::path::absolute(path)?;
+        let text = abs.as_os_str();
+        let plain: Vec<u16> = text.encode_wide().collect();
+        let is = |prefix: &str| plain.starts_with(&prefix.encode_utf16().collect::<Vec<_>>());
+        let (prefix, skip) = if is(r"\\?\") || is(r"\\.\") {
+            ("", 0)
+        } else if is(r"\\") {
+            (r"\\?\UNC\", 2)
+        } else {
+            (r"\\?\", 0)
+        };
+        Ok(prefix.encode_utf16().chain(plain[skip..].iter().copied()).chain([0]).collect())
+    }
+
+    let (from, to) = (wide(from)?, wide(to)?);
+    // Flags 0: weder überschreiben noch auf ein anderes Laufwerk kopieren.
+    if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.try_exists()? {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    std::fs::rename(from, to)
+}
+
+/// Räumt nach einem unterbrochenen Ersetzen auf: Liegt das Original noch unter seinem
+/// Zwischennamen, bekommt es seinen alten Namen zurück. Gibt `true` zurück, wenn das nötig war.
+pub fn recover_interrupted_replace(source_path: &Path, job_id: &str) -> Result<bool, AppError> {
+    let still_there = |backup: &Path| {
+        AppError::SourceProtected(format!(
+            "Von einem unterbrochenen Ersetzen liegt noch das Original unter '{}'. Bitte prüfen, \
+             welche der beiden Dateien bleiben soll.",
+            backup.display()
+        ))
+    };
+    if source_path.try_exists()? {
+        return match backup_path(source_path, job_id) {
+            Some(backup) if backup.try_exists()? => Err(still_there(&backup)),
+            _ => Ok(false),
+        };
+    }
+
+    // Quelle fehlt: im Ordner nach dem Zwischennamen suchen. Die Job-ID darin kann eine andere
+    // sein, wenn die Datei inzwischen neu eingereiht wurde.
+    let Some(dir) = source_path.parent() else {
+        return Ok(false);
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Ok(false);
+    };
+    let mut backups = entries.flatten().map(|e| e.path()).filter(|p| {
+        original_path_of_backup(p).is_some_and(|original| is_same_path(&original, source_path))
+    });
+    let Some(backup) = backups.next() else {
+        return Ok(false);
+    };
+    if backups.next().is_some() {
+        return Err(still_there(&backup));
+    }
+    rename_no_replace(&backup, source_path)?;
+    Ok(true)
+}
+
+/// Setzt die fertig kopierte Datei `tmp` an die Stelle des Originals.
+///
+/// Das Original wird erst beiseitegelegt, dann geprüft und ganz zum Schluss gelöscht. Bei jedem
+/// Fehler gilt: Nur löschen, was nachweislich doppelt da ist. Auf einem Netzlaufwerk kann ein
+/// Befehl gelingen und trotzdem einen Fehler melden, wenn die Verbindung genau dann abreißt.
+fn swap_in_new_file(
+    source: &Path,
+    tmp: &Path,
+    target: &Path,
+    backup: &Path,
+    expected_source: SourceFingerprint,
+    new_size: u64,
+) -> Result<(), AppError> {
+    let restore = |err: AppError| {
+        let restored = rename_no_replace(backup, source).is_ok()
+            || (matches!(source.try_exists(), Ok(true)) && matches!(backup.try_exists(), Ok(false)));
+        if restored {
+            let _ = std::fs::remove_file(tmp);
+            return err;
+        }
+        AppError::SourceProtected(format!(
+            "Ersetzen fehlgeschlagen ({err}). Das Original liegt jetzt unter '{}'.",
+            backup.display()
+        ))
+    };
+
+    rename_no_replace(source, backup).map_err(|e| restore(AppError::Io(e)))?;
+
+    // Erst jetzt kann kein anderes Programm die Datei mehr unter ihrem Namen austauschen.
+    match SourceFingerprint::read(backup) {
+        Ok(found) if found == expected_source => {}
+        Ok(_) => return Err(restore(source_changed_error(source))),
+        Err(err) => return Err(restore(AppError::Io(err))),
+    }
+
+    rename_no_replace(tmp, target).map_err(|e| {
+        restore(if e.kind() == std::io::ErrorKind::AlreadyExists {
+            name_conflict_error(target)
+        } else {
+            AppError::Io(e)
+        })
+    })?;
+    match std::fs::metadata(target) {
+        Ok(meta) if meta.len() == new_size => {}
+        Ok(meta) => {
+            return Err(restore(AppError::Internal(format!(
+                "Neue Datei hat nach dem Umbenennen {} statt {new_size} Bytes",
+                meta.len()
+            ))));
+        }
+        Err(err) => return Err(restore(AppError::Io(err))),
+    }
+
+    let Err(err) = std::fs::remove_file(backup) else {
+        return Ok(());
+    };
+    if matches!(backup.try_exists(), Ok(false)) {
+        return Ok(());
+    }
+    // Original lässt sich nicht löschen (z. B. gesperrt). Die neue Datei darf nur weg, wenn das
+    // Original nachweislich noch vollständig da ist.
+    if SourceFingerprint::read(backup).is_ok_and(|found| found == expected_source) {
+        let _ = std::fs::remove_file(target);
+    }
+    Err(restore(AppError::Io(err)))
+}
+
+fn source_changed_error(source: &Path) -> AppError {
+    AppError::SourceProtected(format!(
+        "'{}' wurde während des Kodierens geändert. Das Ergebnis der alten Fassung wird verworfen.",
+        source.display()
+    ))
+}
 
 /// Ergebnis der Verifizierung einer neu kodierten Datei vor dem NAS-Rückschreiben.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -158,13 +415,16 @@ async fn trim_overrun_streams(
 }
 
 /// Prüft die fertige lokale Datei per `ffprobe` (Videostream, Laufzeittoleranz, Größenschutz).
+#[allow(clippy::too_many_arguments)]
 pub async fn verify_encoded_file(
     ffmpeg_bin: &Path,
     ffprobe_bin: &Path,
+    source_path: &Path,
     source_probe: &ProbeResult,
     encoded_path: &Path,
     target_codec: VideoCodec,
-    min_savings_pct: f64,
+    settings: &AppSettings,
+    nas_lock: &NasIoLock,
 ) -> Result<VerificationReport, AppError> {
     let mut out_probe = probe_file(ffprobe_bin, encoded_path).await?;
     if let Some(cut_secs) = out_probe.trim_to_secs {
@@ -189,8 +449,25 @@ pub async fn verify_encoded_file(
     let (savings_bytes, savings_pct) = validate_size_guard(
         source_probe.file_size_bytes,
         out_probe.file_size_bytes,
-        min_savings_pct,
+        settings.min_savings_percent,
     )?;
+
+    let expected_audio = expected_audio_streams(source_probe, settings);
+    if out_probe.audio_streams.len() < expected_audio {
+        return Err(AppError::SourceProtected(format!(
+            "Das Ergebnis hat nur {} von {expected_audio} Tonspuren",
+            out_probe.audio_streams.len()
+        )));
+    }
+    ensure_reaches_source_end(
+        ffprobe_bin,
+        source_path,
+        source_probe,
+        encoded_path,
+        &out_probe,
+        nas_lock,
+    )
+    .await?;
 
     Ok(VerificationReport {
         output_size_bytes: out_probe.file_size_bytes,
@@ -205,7 +482,7 @@ pub async fn verify_encoded_file(
 /// (nur wenn Originale ersetzt werden). Sonst liefe das ganze Encoding umsonst und scheiterte
 /// erst beim Ersetzen mit „Zugriff verweigert“, z. B. bei NAS-Ordnern mit Rechten 755.
 pub fn ensure_source_dir_writable(source_path: &Path, settings: &AppSettings) -> Result<(), AppError> {
-    if settings.dry_run || !settings.replace_originals {
+    if !replaces_originals(settings) {
         return Ok(());
     }
     let Some(dir) = source_path.parent() else {
@@ -260,11 +537,14 @@ fn build_dry_run_target(source_path: &Path, settings: &AppSettings) -> Result<Pa
     let codec_ext = settings.video_codec.as_str();
     let container_ext = settings.output_format.extension();
     let candidate = target_dir.join(format!("{stem}.{codec_ext}.{container_ext}"));
-    if candidate == source_path {
-        Ok(target_dir.join(format!("{stem}.bitcrimp.{codec_ext}.{container_ext}")))
-    } else {
-        Ok(candidate)
+    // Vorhandene Dateien nie anfassen: Im Testmodus geht grundsätzlich nichts verloren.
+    if !candidate.exists() {
+        return Ok(candidate);
     }
+    (2..1000)
+        .map(|n| target_dir.join(format!("{stem}.{codec_ext} ({n}).{container_ext}")))
+        .find(|p| !p.exists())
+        .ok_or_else(|| name_conflict_error(&candidate))
 }
 
 /// Überträgt die verifizierte Datei sicher per NAS-I/O-Lock ans Ziel (Dry-Run oder Safe-Replace)
@@ -272,13 +552,14 @@ fn build_dry_run_target(source_path: &Path, settings: &AppSettings) -> Result<Pa
 ///
 /// Reihenfolge im Ersetzen-Modus:
 /// 1. Kopie nach `<ordner>/<stem>_tmp_<id>.mkv` unter dem NAS-I/O-Lock.
-/// 2. Exakter Byte-Größenvergleich zwischen lokaler Ausgabe und NAS-Temp-Datei.
-/// 3. Erst nach bestandenem Vergleich: Original löschen und Temp-Datei final umbenennen.
+/// 2. Vergleich der Dateigröße zwischen lokaler Ausgabe und NAS-Temp-Datei (kein Inhaltsvergleich:
+///    Zurücklesen kostet Zeit und käme meist nur aus dem Windows-Zwischenspeicher).
+/// 3. Quelle unverändert? Dann neue Datei auf ihren Namen setzen und erst danach das Original löschen.
 pub async fn finalize_output_with_progress<F>(
     nas_lock: &NasIoLock,
     source_path: &Path,
     encoded_local_path: &Path,
-    old_size_bytes: u64,
+    source_before: SourceFingerprint,
     job_id: &str,
     settings: &AppSettings,
     on_copy_progress: F,
@@ -287,16 +568,8 @@ where
     F: Fn(u64, u64) + Send + 'static,
 {
     let local_size = std::fs::metadata(encoded_local_path)?.len();
-    let short_id: String = job_id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(8)
-        .collect();
-    let short_id = if short_id.is_empty() {
-        "tmp".to_string()
-    } else {
-        short_id
-    };
+    let old_size_bytes = source_before.size;
+    let short_id = short_job_id(job_id);
 
     let stem = source_path
         .file_stem()
@@ -304,14 +577,12 @@ where
         .ok_or_else(|| AppError::InvalidConfig("Ungültiger Dateiname".to_string()))?;
 
     let container_ext = settings.output_format.extension();
-    let is_dry_run = settings.dry_run || !settings.replace_originals;
+    let is_dry_run = !replaces_originals(settings);
     let final_path = if is_dry_run {
         build_dry_run_target(source_path, settings)?
     } else {
-        let parent = source_path
-            .parent()
-            .ok_or_else(|| AppError::InvalidConfig("Kein Elternordner gefunden".to_string()))?;
-        parent.join(format!("{stem}.{container_ext}"))
+        ensure_no_name_conflict(source_path, settings)?;
+        replace_target_path(source_path, settings)?
     };
 
     let target_dir = final_path
@@ -336,10 +607,12 @@ where
         ))));
     }
 
-    // 2. Exakter Byte-Größenvergleich & atomare Finalisierung unter NAS-Lock
+    // 2. Größenvergleich & atomare Finalisierung unter NAS-Lock
     let source_owned = source_path.to_path_buf();
     let final_owned = final_path.clone();
     let tmp_owned = nas_tmp_path.clone();
+    let backup_owned = backup_path(source_path, job_id)
+        .ok_or_else(|| AppError::InvalidConfig("Ungültiger Dateiname".to_string()))?;
 
     nas_lock
         .run_exclusive(move || {
@@ -354,15 +627,12 @@ where
             if remote_size != local_size {
                 let _ = std::fs::remove_file(&tmp_owned);
                 return Err(AppError::Internal(format!(
-                    "Exakter Byte-Vergleich fehlgeschlagen: lokal {local_size} Bytes vs. NAS {remote_size} Bytes"
+                    "Größenvergleich fehlgeschlagen: lokal {local_size} Bytes vs. NAS {remote_size} Bytes"
                 )));
             }
 
             if is_dry_run {
-                if final_owned.exists() {
-                    let _ = std::fs::remove_file(&final_owned);
-                }
-                if let Err(err) = std::fs::rename(&tmp_owned, &final_owned) {
+                if let Err(err) = rename_no_replace(&tmp_owned, &final_owned) {
                     let _ = std::fs::remove_file(&tmp_owned);
                     return Err(AppError::Io(err));
                 }
@@ -375,19 +645,19 @@ where
                     )));
                 }
 
-                // Erst Original löschen, wenn Temp-Datei auf dem NAS bytegenau verifiziert wurde
-                if let Err(err) = std::fs::remove_file(&source_owned) {
+                if SourceFingerprint::read(&source_owned)? != source_before {
                     let _ = std::fs::remove_file(&tmp_owned);
-                    return Err(AppError::Io(err));
+                    return Err(source_changed_error(&source_owned));
                 }
 
-                if let Err(err) = std::fs::rename(&tmp_owned, &final_owned) {
-                    return Err(AppError::Internal(format!(
-                        "Original wurde entfernt, aber Umbenennen von '{}' nach '{}' fehlgeschlagen: {err}",
-                        tmp_owned.display(),
-                        final_owned.display()
-                    )));
-                }
+                swap_in_new_file(
+                    &source_owned,
+                    &tmp_owned,
+                    &final_owned,
+                    &backup_owned,
+                    source_before,
+                    local_size,
+                )?;
             }
 
             Ok(())
@@ -420,7 +690,7 @@ pub async fn finalize_output(
     nas_lock: &NasIoLock,
     source_path: &Path,
     encoded_local_path: &Path,
-    old_size_bytes: u64,
+    source_before: SourceFingerprint,
     job_id: &str,
     settings: &AppSettings,
 ) -> Result<FinalizeOutcome, AppError> {
@@ -428,7 +698,7 @@ pub async fn finalize_output(
         nas_lock,
         source_path,
         encoded_local_path,
-        old_size_bytes,
+        source_before,
         job_id,
         settings,
         |_, _| {},
@@ -440,6 +710,190 @@ pub async fn finalize_output(
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn fp(path: &Path) -> SourceFingerprint {
+        SourceFingerprint::read(path).expect("Quelle lesbar")
+    }
+
+    fn replace_settings() -> AppSettings {
+        AppSettings {
+            dry_run: false,
+            replace_originals: true,
+            ..AppSettings::default()
+        }
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn never_overwrites_another_file_with_the_target_name() {
+        let nas = tempdir().unwrap();
+        let local = tempdir().unwrap();
+        let source = nas.path().join("Film.mp4");
+        let other = nas.path().join("Film.mkv");
+        let encoded = local.path().join("out.mkv");
+        std::fs::write(&source, vec![1_u8; 4000]).unwrap();
+        std::fs::write(&encoded, vec![2_u8; 1500]).unwrap();
+        let settings = replace_settings();
+        assert!(ensure_no_name_conflict(&source, &settings).is_ok());
+
+        std::fs::write(&other, b"anderer Film").unwrap();
+        assert!(matches!(
+            ensure_no_name_conflict(&source, &settings),
+            Err(AppError::SourceProtected(_))
+        ));
+        let res = finalize_output(&NasIoLock::new(), &source, &encoded, fp(&source), "job1", &settings).await;
+        assert!(matches!(res, Err(AppError::SourceProtected(_))));
+        // auch wenn die Datei erst während des Kopierens auftaucht
+        let tmp = nas.path().join("Film_tmp_job1.mkv");
+        std::fs::write(&tmp, b"neu").unwrap();
+        let backup = backup_path(&source, "job1").unwrap();
+        assert!(swap_in_new_file(&source, &tmp, &other, &backup, fp(&source), 3).is_err());
+
+        assert_eq!(std::fs::read(&other).unwrap(), b"anderer Film");
+        assert_eq!(file_names(nas.path()), ["Film.mkv", "Film.mp4"]);
+    }
+
+    #[tokio::test]
+    async fn dry_run_never_overwrites_existing_files() {
+        let nas = tempdir().unwrap();
+        let local = tempdir().unwrap();
+        let source = nas.path().join("film.mp4");
+        let existing = nas.path().join("film.av1.mkv");
+        let encoded = local.path().join("out.mkv");
+        std::fs::write(&source, vec![1_u8; 4000]).unwrap();
+        std::fs::write(&existing, b"echte Datei").unwrap();
+        std::fs::write(&encoded, vec![2_u8; 1500]).unwrap();
+        let out = finalize_output(&NasIoLock::new(), &source, &encoded, fp(&source), "job1", &AppSettings::default())
+            .await
+            .unwrap();
+        assert_eq!(out.final_path, nas.path().join("film.av1 (2).mkv"));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"echte Datei");
+    }
+
+    #[tokio::test]
+    async fn keeps_a_source_that_changed_during_encoding() {
+        let nas = tempdir().unwrap();
+        let local = tempdir().unwrap();
+        let source = nas.path().join("folge.mkv");
+        let encoded = local.path().join("out.mkv");
+        std::fs::write(&source, vec![1_u8; 4000]).unwrap();
+        std::fs::write(&encoded, vec![2_u8; 1500]).unwrap();
+        let before = fp(&source);
+        std::fs::write(&source, vec![9_u8; 6000]).unwrap();
+        let res = finalize_output(&NasIoLock::new(), &source, &encoded, before, "job1", &replace_settings()).await;
+        assert!(matches!(res, Err(AppError::SourceProtected(_))));
+        assert_eq!(std::fs::read(&source).unwrap(), vec![9_u8; 6000]);
+        assert_eq!(file_names(nas.path()), ["folge.mkv"]);
+    }
+
+    #[tokio::test]
+    async fn treats_different_case_as_the_same_file() {
+        let nas = tempdir().unwrap();
+        let local = tempdir().unwrap();
+        let source = nas.path().join("Film.MKV");
+        let encoded = local.path().join("out.mkv");
+        std::fs::write(&source, vec![1_u8; 4000]).unwrap();
+        std::fs::write(&encoded, vec![2_u8; 1500]).unwrap();
+        finalize_output(&NasIoLock::new(), &source, &encoded, fp(&source), "job1", &replace_settings())
+            .await
+            .unwrap();
+        assert_eq!(file_names(nas.path()), ["Film.mkv"]);
+        assert_eq!(std::fs::metadata(&source).unwrap().len(), 1500);
+    }
+
+    #[test]
+    fn rolls_back_when_the_swap_fails() {
+        let nas = tempdir().unwrap();
+        let source = nas.path().join("film.mkv");
+        std::fs::write(&source, b"original").unwrap();
+        let backup = backup_path(&source, "job1").unwrap();
+        // Temp-Datei fehlt: zweites Umbenennen scheitert, Original muss zurück an seinen Platz.
+        let missing = nas.path().join("film_tmp_job1.mkv");
+        assert!(swap_in_new_file(&source, &missing, &source, &backup, fp(&source), 3).is_err());
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        assert_eq!(file_names(nas.path()), ["film.mkv"]);
+
+        // Original hat inzwischen eine andere Fassung: neue Datei weg, Original bleibt.
+        let old = SourceFingerprint { size: 1, modified: None };
+        std::fs::write(&missing, b"neu").unwrap();
+        assert!(matches!(
+            swap_in_new_file(&source, &missing, &source, &backup, old, 3),
+            Err(AppError::SourceProtected(_))
+        ));
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        assert_eq!(file_names(nas.path()), ["film.mkv"]);
+    }
+
+    /// Ein anderes Programm hält das Original offen, Umbenennen geht, Löschen nicht.
+    #[cfg(windows)]
+    #[test]
+    fn keeps_the_original_when_it_cannot_be_deleted() {
+        let nas = tempdir().unwrap();
+        let source = nas.path().join("film.avi");
+        let tmp = nas.path().join("film_tmp_job1.mkv");
+        std::fs::write(&source, b"original").unwrap();
+        std::fs::write(&tmp, b"neu").unwrap();
+        let mut perm = std::fs::metadata(&source).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&source, perm).unwrap();
+        let before = fp(&source);
+        // Neuere Rust-Versionen löschen auch schreibgeschützte Dateien: Beides ist in Ordnung,
+        // solange genau eine vollständige Fassung übrig bleibt.
+        let target = nas.path().join("film.mkv");
+        let backup = backup_path(&source, "job1").unwrap();
+        match swap_in_new_file(&source, &tmp, &target, &backup, before, 3) {
+            Ok(()) => assert_eq!(file_names(nas.path()), ["film.mkv"]),
+            Err(_) => assert_eq!(file_names(nas.path()), ["film.avi"]),
+        }
+    }
+
+    #[test]
+    fn rename_never_overwrites_even_with_long_paths() {
+        let nas = tempdir().unwrap();
+        let mut dir = nas.path().to_path_buf();
+        for _ in 0..4 {
+            dir.push("x".repeat(70));
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.mkv"), dir.join("b.mkv"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let err = rename_no_replace(&a, &b).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&b).unwrap(), b"b");
+        rename_no_replace(&a, &dir.join("c.mkv")).unwrap();
+        assert!(!a.exists());
+    }
+
+    #[test]
+    fn restores_the_original_after_a_crash() {
+        let nas = tempdir().unwrap();
+        let source = nas.path().join("film.mkv");
+        let backup = backup_path(&source, "job1").unwrap();
+        assert_eq!(original_path_of_backup(&backup), Some(source.clone()));
+        assert_eq!(original_path_of_backup(Path::new("film_tmp_job1.mkv")), None);
+        assert_eq!(original_path_of_backup(Path::new("Best_orig.mkv")), None);
+        assert!(!recover_interrupted_replace(&source, "job1").unwrap());
+        std::fs::write(&backup, b"original").unwrap();
+        assert!(recover_interrupted_replace(&source, "job1").unwrap());
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+        // Neu eingereiht, also andere Job-ID: trotzdem finden.
+        std::fs::rename(&source, &backup).unwrap();
+        assert!(recover_interrupted_replace(&source, "andere-id").unwrap());
+        assert!(source.exists() && !backup.exists());
+        // Beide vorhanden: nichts anfassen, melden.
+        std::fs::write(&backup, b"original").unwrap();
+        assert!(recover_interrupted_replace(&source, "job1").is_err());
+        assert!(backup.exists() && source.exists());
+    }
 
     #[test]
     fn duration_tolerance_rules() {
@@ -489,7 +943,7 @@ mod tests {
         let settings = AppSettings::default(); // dry_run = true
         let lock = NasIoLock::new();
 
-        let outcome = finalize_output(&lock, &source, &encoded, 2000, "abc12345", &settings)
+        let outcome = finalize_output(&lock, &source, &encoded, fp(&source), "abc12345", &settings)
             .await
             .expect("Dry-Run erfolgreich");
 
@@ -502,14 +956,14 @@ mod tests {
         // Auch HEVC-Ziel nutzt passende .hevc.mkv-Endung im Dry-Run
         let mut hevc_settings = settings.clone();
         hevc_settings.video_codec = VideoCodec::Hevc;
-        let hevc_out = finalize_output(&lock, &source, &encoded, 2000, "def67890", &hevc_settings)
+        let hevc_out = finalize_output(&lock, &source, &encoded, fp(&source), "def67890", &hevc_settings)
             .await
             .expect("Dry-Run HEVC erfolgreich");
         assert_eq!(hevc_out.final_path, nas_dir.path().join("film.hevc.mkv"));
 
         // Und MP4-Zielformat nutzt .hevc.mp4
         hevc_settings.output_format = crate::models::OutputFormat::Mp4;
-        let mp4_out = finalize_output(&lock, &source, &encoded, 2000, "ghi11111", &hevc_settings)
+        let mp4_out = finalize_output(&lock, &source, &encoded, fp(&source), "ghi11111", &hevc_settings)
             .await
             .expect("Dry-Run MP4 erfolgreich");
         assert_eq!(mp4_out.final_path, nas_dir.path().join("film.hevc.mp4"));
@@ -531,7 +985,7 @@ mod tests {
         let enc_1 = local_dir.path().join("serie_e01.av1.mkv");
         std::fs::write(&enc_1, vec![2_u8; 1500]).expect("Encode 1");
 
-        let out_1 = finalize_output(&lock, &src_mp4, &enc_1, 4000, "job11111", &settings)
+        let out_1 = finalize_output(&lock, &src_mp4, &enc_1, fp(&src_mp4), "job11111", &settings)
             .await
             .expect("Replace mp4->mkv");
         assert_eq!(out_1.status, HistoryStatus::Replaced);
@@ -546,7 +1000,7 @@ mod tests {
         let enc_2 = local_dir.path().join("film_alt.av1.mkv");
         std::fs::write(&enc_2, vec![4_u8; 2100]).expect("Encode 2");
 
-        let out_2 = finalize_output(&lock, &src_mkv, &enc_2, 5000, "job22222", &settings)
+        let out_2 = finalize_output(&lock, &src_mkv, &enc_2, fp(&src_mkv), "job22222", &settings)
             .await
             .expect("Replace mkv->mkv");
         assert_eq!(out_2.status, HistoryStatus::Replaced);
@@ -560,7 +1014,7 @@ mod tests {
         let enc_3 = local_dir.path().join("clip.av1.mp4");
         std::fs::write(&enc_3, vec![6_u8; 1600]).expect("Encode 3");
 
-        let out_3 = finalize_output(&lock, &src_3, &enc_3, 4000, "job33333", &settings)
+        let out_3 = finalize_output(&lock, &src_3, &enc_3, fp(&src_3), "job33333", &settings)
             .await
             .expect("Replace mkv->mp4");
         assert_eq!(out_3.status, HistoryStatus::Replaced);

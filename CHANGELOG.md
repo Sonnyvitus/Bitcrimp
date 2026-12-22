@@ -4,6 +4,28 @@ All notable changes to **Bitcrimp** at a glance.
 
 ## [Unreleased]
 
+## [1.6.3] – 2026-12-22
+
+> A safety release: replacing originals is now much stricter, and quality is measured more accurately.
+
+### ✨ Added
+- **Interrupted replace recovers itself:** If the PC or the network fails in the middle of replacing, Bitcrimp finds the original and gives it back its name.
+- **End-of-video check:** Before the original goes, Bitcrimp makes sure the new file really reaches the end of the source and has all audio tracks.
+- **Dolby Vision is skipped:** Encoding would drop the Dolby Vision data and could cause wrong colors. These videos stay untouched and go to the skip list.
+
+### 🔧 Improved
+- **Safer order:** The original is deleted only after the new file is in place under its final name and has the right size.
+- **Honest labels:** "Byte check" is now called "size check", because sizes are compared, not contents. The quality model is shown correctly as VMAF v0.6.1.
+
+### 🐛 Fixed
+- **Files with the same name:** Converting `Movie.mp4` could overwrite a different `Movie.mkv` that was added after the scan. Bitcrimp now stops and keeps both. Dry-Run no longer overwrites existing files either.
+- **Source changed while encoding:** If another program swaps the file in the meantime, the new version is kept and the outdated encode is discarded.
+- **Read errors on network drives:** An aborted read could go unnoticed and produce a slightly shorter video. It is now detected.
+- **Clean up temp folders:** No longer deletes the folders of running jobs.
+- **Subtitle fonts:** Fonts embedded in MKV files are kept. Film grain is skipped for these files.
+- **Quality measured too high:** Affected the "Balanced" and "Fast" (4K) search speeds and portrait videos. Files may turn out slightly larger, but now meet the quality target.
+- **Missing frames:** A single missing frame no longer ruins the quality score.
+
 ## [1.6.2] – 2026-12-20
 
 > Broken video files are now reported as what they are, and Bitcrimp can optionally clean them up.

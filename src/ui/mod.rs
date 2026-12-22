@@ -2115,7 +2115,6 @@ impl BitcrimpApp {
                     true,
                 ),
                 ConfirmModal::EnableReplaceMode => {
-                    let fmt = self.settings_state.draft.output_format.extension();
                     (
                         pick(
                             lang,
@@ -2124,11 +2123,11 @@ impl BitcrimpApp {
                         )
                         .to_string(),
                         match lang {
-                            AppLanguage::De => format!(
-                                "Wenn du den Testmodus verlässt, werden Originaldateien nach erfolgreicher Konvertierung und Prüfung (Laufzeit, Mindestersparnis, *_tmp.{fmt} + exakter Byte-Vergleich) endgültig gelöscht."
+                            AppLanguage::De => String::from(
+                                "Wenn du den Testmodus verlässt, werden Originaldateien nach erfolgreicher Konvertierung und Prüfung (Laufzeit, Mindestersparnis, vollständige Kopie) endgültig gelöscht."
                             ),
-                            AppLanguage::En => format!(
-                                "When leaving Dry-Run Mode, original files will be permanently deleted after conversion and verification (duration, minimum savings, *_tmp.{fmt} + exact byte comparison)."
+                            AppLanguage::En => String::from(
+                                "When leaving Dry-Run Mode, original files will be permanently deleted after conversion and verification (duration, minimum savings, complete copy)."
                             ),
                         },
                         pick(lang, "Ersetzen-Modus aktivieren", "Enable Replace Mode").to_string(),

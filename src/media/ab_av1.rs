@@ -8,6 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::sync::watch;
 
 use crate::error::AppError;
+use crate::media::resolution::{is_hd_for_vmaf, uses_4k_vmaf_model};
 use crate::media::encoders::ResolvedEncoder;
 use crate::media::ffprobe::ProbeResult;
 use crate::media::tools::silent_command;
@@ -460,22 +461,36 @@ pub fn build_crf_search_args(
     args.push("--max-encoded-percent".to_string());
     args.push(format!("{max_encoded_percent:.2}"));
 
-    let is_4k = probe.is_some_and(|p| p.width >= 3000 || p.height >= 1600);
-    let is_hd = probe.is_some_and(|p| p.width >= 1600 || p.height >= 900);
+    let is_4k = probe.is_some_and(|p| uses_4k_vmaf_model(p.width, p.height));
+    let is_hd = probe.is_some_and(|p| is_hd_for_vmaf(p.width, p.height));
     let duration = probe.map(|p| p.duration_secs).unwrap_or(0.0);
 
     // Gleiche VMAF-Messung wie die RAM-Voranalyse (`ram_crf::build_metric_filtergraph`):
     // klassisches v0.6.1-Modell (4K-Variante ab 3000x1600). Hochgerechnet wird nur bis 1,5-fach
-    // (`ram_crf::vmaf_upscale_target`): Das übernimmt ab-av1 selbst (`--vmaf-scale auto`), für
+    // (`ram_crf::vmaf_upscale_factor`): Das übernimmt ab-av1 selbst (`--vmaf-scale auto`), für
     // alles andere schalten wir es ab. Ohne festes Modell nähme ab-av1 ≥ 0.12 vmaf_v1.0.16.
     if settings.quality_metric == QualityMetric::Vmaf {
         let model = if is_4k { "vmaf_4k_v0.6.1" } else { "vmaf_v0.6.1" };
         args.extend(["--vmaf".to_string(), format!("model=version={model}")]);
-        if probe.is_some_and(|p| {
-            crate::media::ram_crf::vmaf_upscale_target(p.width, p.height, is_4k).is_none()
-        }) {
-            args.extend(["--vmaf-scale".to_string(), "none".to_string()]);
+        if let Some(p) = probe {
+            let scale = match crate::media::ram_crf::vmaf_upscale_factor(p.width, p.height, is_4k) {
+                None => Some("none"),
+                // `auto` kennt nur Querformat und würde Hochkant gar nicht hochrechnen.
+                Some(_) if p.height > p.width => {
+                    Some(if is_4k { "2160x3840" } else { "1080x1920" })
+                }
+                Some(_) => None,
+            };
+            if let Some(scale) = scale {
+                args.extend(["--vmaf-scale".to_string(), scale.to_string()]);
+            }
         }
+    }
+
+    if settings.quality_metric == QualityMetric::Vmaf
+        && let Some(n) = crate::media::ram_crf::vmaf_subsample(settings.search_speed, is_4k, is_hd)
+    {
+        args.extend(["--vmaf".to_string(), format!("n_subsample={n}")]);
     }
 
     match settings.search_speed {
@@ -507,13 +522,6 @@ pub fn build_crf_search_args(
                     tolerance.to_string(),
                 ]);
             }
-            if settings.quality_metric == QualityMetric::Vmaf {
-                if is_4k {
-                    args.extend(["--vmaf".to_string(), "n_subsample=4".to_string()]);
-                } else if is_hd {
-                    args.extend(["--vmaf".to_string(), "n_subsample=2".to_string()]);
-                }
-            }
         }
         SearchSpeed::Fast => {
             if duration <= 0.0 || duration >= 45.0 {
@@ -535,13 +543,6 @@ pub fn build_crf_search_args(
                     "--score-tolerance".to_string(),
                     tolerance.to_string(),
                 ]);
-            }
-            if settings.quality_metric == QualityMetric::Vmaf {
-                if is_4k {
-                    args.extend(["--vmaf".to_string(), "n_subsample=6".to_string()]);
-                } else if is_hd {
-                    args.extend(["--vmaf".to_string(), "n_subsample=3".to_string()]);
-                }
             }
         }
         SearchSpeed::Thorough => {
@@ -1332,6 +1333,8 @@ mod tests {
             color_space: is_hdr.then(|| "bt2020nc".to_string()),
             format_name: None,
             trim_to_secs: None,
+            has_attachments: false,
+            dolby_vision_profile: None,
         }
     }
 
@@ -1521,7 +1524,7 @@ mod tests {
         assert!(balanced.windows(2).any(|w| w == ["--min-crf", "18"]));
         assert!(balanced.windows(2).any(|w| w == ["--max-crf", "44"]));
         assert!(balanced.windows(2).any(|w| w == ["--score-tolerance", "0.3"]));
-        assert!(balanced.windows(2).any(|w| w == ["--vmaf", "n_subsample=4"]));
+        assert!(balanced.windows(2).any(|w| w == ["--vmaf", "n_subsample=3"]));
 
         // 2. Fast bei 4K
         settings.search_speed = SearchSpeed::Fast;
@@ -1535,7 +1538,7 @@ mod tests {
         );
         assert!(fast.windows(2).any(|w| w == ["--samples", "3"]));
         assert!(fast.windows(2).any(|w| w == ["--sample-duration", "8s"]));
-        assert!(fast.windows(2).any(|w| w == ["--vmaf", "n_subsample=6"]));
+        assert!(fast.windows(2).any(|w| w == ["--vmaf", "n_subsample=5"]));
 
         // 3. Thorough -> klassischer ab-av1-Standard ohne Beschleunigungs-Flags
         settings.search_speed = SearchSpeed::Thorough;

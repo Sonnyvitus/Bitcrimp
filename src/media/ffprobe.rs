@@ -64,6 +64,13 @@ pub struct ProbeResult {
     /// `duration_secs` ist dann schon die Bildlänge.
     #[serde(default)]
     pub trim_to_secs: Option<f64>,
+    /// Anhänge (Schriften), die sich in eine neue MKV übernehmen lassen. Ohne MIME-Typ lehnt
+    /// der Matroska-Muxer die ganze Datei ab, dann bleibt das hier `false`.
+    #[serde(default)]
+    pub has_attachments: bool,
+    /// Dolby-Vision-Profil der Videospur. AV1-/HEVC-Encodes verlieren diese Daten.
+    #[serde(default)]
+    pub dolby_vision_profile: Option<i32>,
 }
 
 impl ProbeResult {
@@ -127,6 +134,13 @@ struct RawStream {
     disposition: Option<RawDisposition>,
     #[serde(default)]
     tags: HashMap<String, String>,
+    #[serde(default)]
+    side_data_list: Vec<RawSideData>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawSideData {
+    dv_profile: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -382,6 +396,19 @@ pub fn parse_ffprobe_json(
         }
     }
 
+    let mut attachments = raw
+        .streams
+        .iter()
+        .filter(|s| s.codec_type.as_deref() == Some("attachment"))
+        .peekable();
+    let has_attachments = attachments.peek().is_some()
+        && attachments.all(|s| {
+            s.tags
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("mimetype") && !v.trim().is_empty())
+        });
+    let dolby_vision_profile = video_stream.side_data_list.iter().find_map(|d| d.dv_profile);
+
     Ok(ProbeResult {
         path: path.to_string_lossy().into_owned(),
         file_size_bytes: effective_size,
@@ -404,6 +431,8 @@ pub fn parse_ffprobe_json(
         color_space,
         format_name,
         trim_to_secs,
+        has_attachments,
+        dolby_vision_profile,
     })
 }
 
@@ -765,5 +794,23 @@ mod tests {
         assert_eq!(plausible_duration(0.0, Some(60.0)), (60.0, None));
         assert_eq!(parse_hms("01:02:03.500000000"), Some(3723.5));
         assert_eq!(parse_hms("kaputt"), None);
+    }
+
+    #[test]
+    fn detects_dolby_vision_and_usable_attachments() {
+        let json = |mime: &str| {
+            format!(
+                r#"{{"streams":[
+                {{"index":0,"codec_type":"video","codec_name":"hevc","width":3840,"height":2160,
+                  "side_data_list":[{{"side_data_type":"DOVI configuration record","dv_profile":5}}]}},
+                {{"index":1,"codec_type":"attachment","tags":{{"filename":"a.ttf"{mime}}}}}],
+                "format":{{"duration":"100.0","size":"5000000"}}}}"#
+            )
+        };
+        let probe = parse_ffprobe_json(&json(r#","mimetype":"font/ttf""#), Path::new("a.mkv"), 5_000_000).unwrap();
+        assert_eq!(probe.dolby_vision_profile, Some(5));
+        assert!(probe.has_attachments);
+        // Ohne MIME-Typ würde der Matroska-Muxer die ganze Ausgabe ablehnen.
+        assert!(!parse_ffprobe_json(&json(""), Path::new("a.mkv"), 5_000_000).unwrap().has_attachments);
     }
 }

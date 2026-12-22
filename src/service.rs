@@ -94,8 +94,9 @@ impl AppCore {
             );
         }
 
+        let staging = Arc::new(StagingManager::new());
         if let Ok(settings) = db.get_settings() {
-            let report = StagingManager::cleanup_orphaned_temp_dirs(
+            let report = staging.cleanup_orphaned_temp_dirs(
                 &settings.ramdisk_path,
                 &settings.ssd_fallback_path,
             );
@@ -109,7 +110,6 @@ impl AppCore {
         }
 
         let nas_lock = Arc::new(NasIoLock::new());
-        let staging = Arc::new(StagingManager::new());
         let scheduler = SchedulerEngine::new(
             Arc::clone(&db),
             Arc::clone(&nas_lock),
@@ -400,8 +400,9 @@ impl AppCore {
 
     pub async fn cleanup_temp_files(&self) -> Result<CleanupReport, AppError> {
         let settings = run_db(&self.db, |db| db.get_settings()).await?;
+        let staging = Arc::clone(&self.staging);
         tokio::task::spawn_blocking(move || {
-            StagingManager::cleanup_orphaned_temp_dirs(
+            staging.cleanup_orphaned_temp_dirs(
                 &settings.ramdisk_path,
                 &settings.ssd_fallback_path,
             )

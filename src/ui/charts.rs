@@ -1191,7 +1191,7 @@ impl<'a, M> canvas::Program<M> for PipelineFlowProgram<'a> {
         let deliver_sub = if self.settings.dry_run {
             pick(self.lang, "Dry-Run (.mkv/.mp4)", "Dry-Run output")
         } else {
-            pick(self.lang, "Byte-Check & Replace", "Byte-Check & Replace")
+            pick(self.lang, "Prüfen & Ersetzen", "Check & Replace")
         };
 
         let nodes = [

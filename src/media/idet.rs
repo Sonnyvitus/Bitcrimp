@@ -24,7 +24,7 @@ pub struct IdetResult {
 
 /// Prüft, ob die Auflösung 4K oder höher ist (Deinterlacing wird dort übersprungen).
 pub fn is_4k_or_above(width: i32, height: i32) -> bool {
-    width >= 3840 || height >= 2160
+    crate::media::resolution::is_uhd(width, height)
 }
 
 fn idet_multi_regex() -> &'static Regex {

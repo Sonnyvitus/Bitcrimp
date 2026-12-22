@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +31,8 @@ pub struct CleanupReport {
 struct StagingReservations {
     ram_reserved_bytes: u64,
     ssd_reserved_bytes: u64,
+    /// Ordnernamen laufender Jobs. Die Temp-Bereinigung lässt sie in Ruhe.
+    active_dirs: HashSet<OsString>,
 }
 
 /// Verwaltet RAM-Disk-Vorladen mit atomarer Platzprüfung und automatischem SSD-Fallback.
@@ -161,6 +165,7 @@ impl StagingManager {
                 if std::fs::create_dir_all(&job_dir).is_ok() {
                     guard.ram_reserved_bytes =
                         guard.ram_reserved_bytes.saturating_add(required_bytes);
+                    guard.active_dirs.insert(folder_name.into());
                     return Ok(StagingLease {
                         manager: Arc::clone(self),
                         job_dir,
@@ -193,6 +198,7 @@ impl StagingManager {
         let job_dir = ssd_root.join(&folder_name);
         std::fs::create_dir_all(&job_dir)?;
         guard.ssd_reserved_bytes = guard.ssd_reserved_bytes.saturating_add(required_bytes);
+        guard.active_dirs.insert(folder_name.into());
 
         Ok(StagingLease {
             manager: Arc::clone(self),
@@ -203,8 +209,11 @@ impl StagingManager {
         })
     }
 
-    fn release_reservation(&self, location: StagingLocation, bytes: u64) {
+    fn release_reservation(&self, location: StagingLocation, bytes: u64, job_dir: &Path) {
         if let Ok(mut guard) = self.reservations.lock() {
+            if let Some(name) = job_dir.file_name() {
+                guard.active_dirs.remove(name);
+            }
             match location {
                 StagingLocation::Ram => {
                     guard.ram_reserved_bytes = guard.ram_reserved_bytes.saturating_sub(bytes);
@@ -224,7 +233,9 @@ impl StagingManager {
     }
 
     /// Räumt verwaiste `mp_job_*`-Ordner auf RAM-Disk und SSD auf (z. B. nach Absturz/Abbruch).
+    /// Ordner laufender Jobs bleiben stehen.
     pub fn cleanup_orphaned_temp_dirs(
+        &self,
         ramdisk_path: &str,
         ssd_fallback_path: &str,
     ) -> CleanupReport {
@@ -254,6 +265,13 @@ impl StagingManager {
                 let name = entry.file_name();
                 let name_str = name.to_string_lossy();
                 if path.is_dir() && name_str.starts_with(JOB_DIR_PREFIX) {
+                    // Sperre halten, damit nicht gleichzeitig ein Job diesen Ordner belegt.
+                    let Ok(guard) = self.reservations.lock() else {
+                        continue;
+                    };
+                    if guard.active_dirs.contains(&name) {
+                        continue;
+                    }
                     let size = dir_size_bytes(&path);
                     match std::fs::remove_dir_all(&path) {
                         Ok(()) => {
@@ -321,7 +339,7 @@ impl StagingLease {
             Ok(())
         };
         self.manager
-            .release_reservation(self.location, self.reserved_bytes);
+            .release_reservation(self.location, self.reserved_bytes, &self.job_dir);
         self.released = true;
         res.map_err(AppError::from)
     }
@@ -330,11 +348,11 @@ impl StagingLease {
 impl Drop for StagingLease {
     fn drop(&mut self) {
         if !self.released {
-            self.manager
-                .release_reservation(self.location, self.reserved_bytes);
             if self.job_dir.exists() {
                 let _ = std::fs::remove_dir_all(&self.job_dir);
             }
+            self.manager
+                .release_reservation(self.location, self.reserved_bytes, &self.job_dir);
             self.released = true;
         }
     }
@@ -389,13 +407,29 @@ mod tests {
         std::fs::create_dir_all(&orphan).expect("Orphan dir");
         std::fs::write(orphan.join("leftover.mkv"), vec![1_u8; 4096]).expect("Orphan file");
 
-        let report = StagingManager::cleanup_orphaned_temp_dirs(
-            &ram_dir.path().to_string_lossy(),
-            &ssd_dir.path().to_string_lossy(),
-        );
+        // Ein laufender Job darf seinen Ordner nicht verlieren.
+        let manager = Arc::new(StagingManager::new());
+        let mut settings = AppSettings::default();
+        settings.ssd_fallback_path = ssd_dir.path().to_string_lossy().into_owned();
+        let lease = manager.allocate_job_dir("laeuft", 1024, 512, &settings).unwrap();
+        let running = lease.job_dir().to_path_buf();
+
+        let clean = || {
+            manager.cleanup_orphaned_temp_dirs(
+                &ram_dir.path().to_string_lossy(),
+                &ssd_dir.path().to_string_lossy(),
+            )
+        };
+        let report = clean();
         assert_eq!(report.removed_dirs, 1);
         assert_eq!(report.freed_bytes, 4096);
         assert!(!orphan.exists());
+        assert!(running.exists());
+
+        drop(lease);
+        assert!(!running.exists());
+        std::fs::create_dir_all(&running).unwrap();
+        assert_eq!(clean().removed_dirs, 1);
     }
 
     #[test]

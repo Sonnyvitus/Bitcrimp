@@ -43,6 +43,80 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.6.3",
+        date: "2026-12-22",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Sicherheits-Update: Originale werden viel strenger geprüft ersetzt, und die Qualität wird genauer gemessen.",
+            "A safety release: replacing originals is now much stricter, and quality is measured more accurately.",
+        ),
+        sections: &[
+            ChangelogSection {
+                section_type: ChangelogSectionType::Added,
+                items: &[
+                    LocalizedText::new(
+                        "Bricht das Ersetzen mittendrin ab (PC oder Netzwerk aus), findet Bitcrimp das Original wieder und gibt ihm seinen Namen zurück.",
+                        "If replacing is interrupted (PC or network down), Bitcrimp finds the original and gives it back its name.",
+                    ),
+                    LocalizedText::new(
+                        "Vor dem Ersetzen prüft Bitcrimp, ob das neue Video wirklich bis zum Ende der Quelle reicht und alle Tonspuren hat.",
+                        "Before replacing, Bitcrimp checks that the new video really reaches the end of the source and has all audio tracks.",
+                    ),
+                    LocalizedText::new(
+                        "Videos mit Dolby Vision werden übersprungen, weil es beim Kodieren verloren ginge.",
+                        "Dolby Vision videos are skipped, because it would be lost when encoding.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Changed,
+                items: &[
+                    LocalizedText::new(
+                        "Das Original wird erst gelöscht, wenn die neue Datei unter ihrem endgültigen Namen liegt und die richtige Größe hat.",
+                        "The original is deleted only after the new file is in place under its final name and has the right size.",
+                    ),
+                    LocalizedText::new(
+                        "„Byte-Vergleich“ heißt jetzt „Größenvergleich“, denn verglichen wird die Größe, nicht der Inhalt. Das Qualitätsmodell steht richtig als VMAF v0.6.1 da.",
+                        "“Byte check” is now called “size check”, because sizes are compared, not contents. The quality model is shown correctly as VMAF v0.6.1.",
+                    ),
+                ],
+            },
+            ChangelogSection {
+                section_type: ChangelogSectionType::Fixed,
+                items: &[
+                    LocalizedText::new(
+                        "Aus „Film.mp4“ wurde „Film.mkv“, auch wenn dort inzwischen ein anderer Film lag. Jetzt bleiben beide Dateien erhalten. Auch der Testmodus überschreibt nichts mehr.",
+                        "“Movie.mp4” became “Movie.mkv” even if a different movie had been added there. Both files are now kept. Dry-Run no longer overwrites anything either.",
+                    ),
+                    LocalizedText::new(
+                        "Tauscht ein anderes Programm die Quelle während des Kodierens aus, bleibt die neue Fassung erhalten.",
+                        "If another program swaps the source while encoding, the new version is kept.",
+                    ),
+                    LocalizedText::new(
+                        "Lesefehler auf Netzlaufwerken blieben manchmal unbemerkt und machten das Video etwas kürzer. Sie werden jetzt erkannt.",
+                        "Read errors on network drives could go unnoticed and make the video slightly shorter. They are now detected.",
+                    ),
+                    LocalizedText::new(
+                        "„Temp-Ordner aufräumen“ löscht keine Ordner laufender Jobs mehr.",
+                        "Cleaning up temp folders no longer deletes the folders of running jobs.",
+                    ),
+                    LocalizedText::new(
+                        "In MKV eingebettete Untertitel-Schriften bleiben erhalten. Filmkorn wird bei diesen Dateien übersprungen.",
+                        "Subtitle fonts embedded in MKV files are kept. Film grain is skipped for these files.",
+                    ),
+                    LocalizedText::new(
+                        "Qualität wurde bei „Ausgewogen“, bei „Schnell“ (4K) und bei Hochkant-Videos zu gut gemessen. Dateien können etwas größer werden, treffen dafür das Qualitätsziel.",
+                        "Quality was measured too high for “Balanced”, “Fast” (4K) and portrait videos. Files may turn out slightly larger, but now meet the quality target.",
+                    ),
+                    LocalizedText::new(
+                        "Ein einzelnes fehlendes Bild verdirbt die Qualitätsmessung nicht mehr.",
+                        "A single missing frame no longer ruins the quality score.",
+                    ),
+                ],
+            },
+        ],
+    },
+    ChangelogRelease {
         version: "1.6.2",
         date: "2026-12-20",
         is_preview: false,

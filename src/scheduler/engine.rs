@@ -273,7 +273,7 @@ impl SchedulerEngine {
         let _ = self.db.reset_interrupted_jobs();
 
         let report = match self.db.get_settings() {
-            Ok(settings) => StagingManager::cleanup_orphaned_temp_dirs(
+            Ok(settings) => self.staging.cleanup_orphaned_temp_dirs(
                 &settings.ramdisk_path,
                 &settings.ssd_fallback_path,
             ),
@@ -566,7 +566,11 @@ impl SchedulerEngine {
                 let probe_res = match tools::resolve_binary(&settings.ffprobe_path, "ffprobe") {
                     Some(ffprobe_bin) => {
                         let _guard = self.nas_lock.acquire().await;
-                        ffprobe::probe_file(&ffprobe_bin, Path::new(&job.source_path)).await
+                        let path = Path::new(&job.source_path);
+                        match media::safe_replace::recover_interrupted_replace(path, &job.id) {
+                            Ok(_) => ffprobe::probe_file(&ffprobe_bin, path).await,
+                            Err(err) => Err(err),
+                        }
                     }
                     None => Err(AppError::InvalidConfig(
                         "ffprobe.exe wurde nicht gefunden (bitte in den Einstellungen prüfen)"
@@ -938,6 +942,12 @@ impl SchedulerEngine {
                         Path::new(&job.source_path),
                         settings.language,
                     );
+                } else if matches!(err, AppError::SourceProtected(_)) {
+                    // Immer sichtbar melden, auch wenn das Original gerade anders heißt.
+                    self.record_job_failure(&job, &settings, &err.to_string());
+                    if let Ok(mut rt) = self.runtime.lock() {
+                        rt.session_completed_count += 1;
+                    }
                 } else if !Path::new(&job.source_path).exists() {
                     // Datei wurde nach dem Einreihen gelöscht/umbenannt: kein echter Fehler,
                     // Eintrag still aus der Warteschlange nehmen statt den Verlauf zu füllen.

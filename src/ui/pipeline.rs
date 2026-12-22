@@ -278,11 +278,11 @@ pub fn view<'a>(
             } else {
                 match lang {
                     AppLanguage::De => format!(
-                        "Ersetzen aktiv: *_tmp.{} + Byte-Vergleich -> Original ersetzen",
+                        "Ersetzen aktiv: *_tmp.{} + Größenvergleich -> Original ersetzen",
                         settings.output_format.as_str()
                     ),
                     AppLanguage::En => format!(
-                        "Replace active: *_tmp.{} + byte verification -> replace original",
+                        "Replace active: *_tmp.{} + size check -> replace original",
                         settings.output_format.as_str()
                     ),
                 }
@@ -517,7 +517,7 @@ pub fn view<'a>(
                         pick(lang, "Testmodus (Originale bleiben)", "Dry-Run (originals untouched)")
                             .to_string()
                     } else {
-                        pick(lang, "Ersetzen mit Byte-Check", "Replace with byte check")
+                        pick(lang, "Ersetzen nach Prüfung", "Replace after checks")
                             .to_string()
                     },
                 )),

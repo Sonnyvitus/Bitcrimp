@@ -23,6 +23,7 @@ use crate::media::ab_av1::{
 };
 use crate::media::encoders::ResolvedEncoder;
 use crate::media::ffprobe::ProbeResult;
+use crate::media::resolution::{is_hd_for_vmaf, uses_4k_vmaf_model};
 use crate::media::idet::{IdetResult, is_4k_or_above, parse_idet_output};
 use crate::media::nas_lock::NasIoLock;
 use crate::media::tools::{is_os_termination_exit_status, kill_child_process_tree, silent_command};
@@ -82,7 +83,7 @@ pub fn can_use_ram_sample_search(probe: &ProbeResult, free_ram_bytes: u64) -> bo
 /// Berechnet gleichmäßig verteilte Startzeitpunkte (in Sekunden) sowie die Clip-Dauer.
 pub fn plan_sample_timestamps(probe: &ProbeResult, speed: SearchSpeed) -> (Vec<f64>, f64) {
     let duration = probe.duration_secs.max(0.0);
-    let is_4k = probe.width >= 3000 || probe.height >= 1600;
+    let is_4k = uses_4k_vmaf_model(probe.width, probe.height);
 
     let (count, sample_dur) = match speed {
         SearchSpeed::Fast => (3_usize, 8.0_f64),
@@ -711,21 +712,46 @@ pub fn parse_xpsnr_score(stderr: &str) -> Option<f64> {
 /// Zeitstempel = Bildnummer (feste Zeitbasis 1 ms, 40 ms Abstand), identisch für Encode und Referenz.
 const FRAME_INDEX_PTS: &str = "settb=1/1000,setpts=N*40";
 
-/// Zielgröße für die VMAF-Messung kleiner Videos, genau wie ab-av1 (`--vmaf-scale auto`):
+/// Echte Zeitstempel, beide Seiten bei null beginnend.
+const FRAME_TIME_PTS: &str = "settb=1/1000,setpts=PTS-STARTPTS";
+
+fn decoded_frames_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"Input stream #([01]):\d+ \(video\):[^\n]*?(\d+) frames decoded")
+            .expect("Regex gültig")
+    })
+}
+
+/// Zahl der dekodierten Bilder von Encode und Referenz (`-loglevel verbose`).
+fn parse_decoded_frames(stderr: &str) -> Option<(u64, u64)> {
+    let count = |input: &str| {
+        decoded_frames_regex()
+            .captures_iter(stderr)
+            .filter(|c| &c[1] == input)
+            .last()
+            .and_then(|c| c[2].parse().ok())
+    };
+    Some((count("0")?, count("1")?))
+}
+
+/// Vergrößerungsfaktor für die VMAF-Messung kleiner Videos, genau wie ab-av1 (`--vmaf-scale auto`):
 /// Das 1080p-Modell wird für Videos unter 1728x972 auf 1080p hochgerechnet, das 4K-Modell unter
 /// 3456x1944 auf 4K (bikubisch, Seitenverhältnis bleibt). VMAF bewertet so, wie das Video auf
 /// einem großen Bildschirm aussieht; ohne Hochrechnen liegt der Wert bei SD fast immer um 99.
-pub fn vmaf_upscale_target(width: i32, height: i32, is_4k: bool) -> Option<(i32, i32)> {
+pub fn vmaf_upscale_factor(width: i32, height: i32, is_4k: bool) -> Option<f64> {
     if width <= 0 || height <= 0 {
         return None;
     }
-    let (tw, th) = if is_4k {
-        if width >= 3456 || height >= 1944 {
+    // Hochkant-Videos wie querformatige behandeln: Es zählen lange und kurze Seite.
+    let (long, short) = (width.max(height), width.min(height));
+    let (target_long, target_short) = if is_4k {
+        if long >= 3456 || short >= 1944 {
             return None;
         }
         (3840, 2160)
     } else {
-        if width >= 1728 || height >= 972 {
+        if long >= 1728 || short >= 972 {
             return None;
         }
         (1920, 1080)
@@ -735,77 +761,76 @@ pub fn vmaf_upscale_target(width: i32, height: i32, is_4k: bool) -> Option<(i32,
     // Rauschen alter Quellen. AV1 müsste die dann Bild für Bild nachbauen, und VMAF 95,5 wäre nur
     // mit einer Datei erreichbar, die größer ist als das Original (gemessen an 320x240-WMVs:
     // nativ 6–41 % Ersparnis, auf 1080p hochgerechnet bis zu dreimal so groß).
-    let factor = (f64::from(tw) / f64::from(width)).min(f64::from(th) / f64::from(height));
-    if factor > VMAF_MAX_UPSCALE {
-        return None;
-    }
-    // wie ab-av1 `minimally_scale`: die knappere Seite auf die Zielgröße, die andere folgt
-    if f64::from(height) / f64::from(th) > f64::from(width) / f64::from(tw) {
-        Some((-1, th))
-    } else {
-        Some((tw, -1))
-    }
+    let factor = (f64::from(target_long) / f64::from(long))
+        .min(f64::from(target_short) / f64::from(short));
+    (factor <= VMAF_MAX_UPSCALE).then_some(factor)
 }
 
 /// Größter Faktor, um den ein Video für die VMAF-Messung hochgerechnet wird.
 pub const VMAF_MAX_UPSCALE: f64 = 1.5;
+
+/// Nur jedes n-te Bild messen, um Zeit zu sparen. Immer eine **ungerade** Zahl: Encoder legen gute
+/// Referenzbilder in geraden Abständen ab. Mit 2, 4 oder 6 trifft die Messung vor allem diese
+/// Bilder und liegt bis zu 2,9 Punkte zu hoch (gemessen; mit 3 höchstens 0,2 daneben).
+pub fn vmaf_subsample(speed: SearchSpeed, is_4k: bool, is_hd: bool) -> Option<u32> {
+    match speed {
+        SearchSpeed::Fast if is_4k => Some(5),
+        SearchSpeed::Fast | SearchSpeed::Balanced if is_4k || is_hd => Some(3),
+        _ => None,
+    }
+}
+
+/// Wie die Bilder von Encode und Referenz einander zugeordnet werden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FramePairing {
+    /// Bild 1 zu Bild 1, Bild 2 zu Bild 2 (Normalfall, unabhängig von kaputten Zeitstempeln).
+    Index,
+    /// Nach Zeitstempel: nötig, wenn auf einer Seite Bilder fehlen und die Zählung verrutscht.
+    Timestamp,
+}
 
 /// Baut den FFmpeg-Filtergraph für VMAF oder XPSNR inkl. Subsampling & Deinterlacing.
 pub fn build_metric_filtergraph(
     settings: &AppSettings,
     interlaced: bool,
     probe: Option<&ProbeResult>,
+    pairing: FramePairing,
 ) -> String {
-    let is_4k = probe.is_some_and(|p| p.width >= 3000 || p.height >= 1600);
-    let is_hd = probe.is_some_and(|p| p.width >= 1600 || p.height >= 900);
+    let is_4k = probe.is_some_and(|p| uses_4k_vmaf_model(p.width, p.height));
+    let is_hd = probe.is_some_and(|p| is_hd_for_vmaf(p.width, p.height));
 
     // Bilder nach ihrer Reihenfolge paaren statt nach Zeitstempeln: Stream-Copy-Samples haben oft
     // unsaubere PTS, dann vergleicht libvmaf versetzte Bilder (Scores 0..50 statt ~99) und Videos
     // gelten fälschlich als „VMAF unerreichbar“. Feste Zeitbasis, damit es auch bei VFR funktioniert.
+    let pts = match pairing {
+        FramePairing::Index => FRAME_INDEX_PTS,
+        FramePairing::Timestamp => FRAME_TIME_PTS,
+    };
     let ref_chain = if interlaced {
-        format!("[1:v]bwdif=mode=0:parity=-1:deint=1,{FRAME_INDEX_PTS}[ref]")
+        format!("[1:v]bwdif=mode=0:parity=-1:deint=1,{pts}[ref]")
     } else {
-        format!("[1:v]{FRAME_INDEX_PTS}[ref]")
+        format!("[1:v]{pts}[ref]")
     };
 
     match settings.quality_metric {
         QualityMetric::Vmaf => {
             // Kleine Videos für die Messung hochrechnen (nach dem Deinterlacen, wie ab-av1)
             let scale = probe
-                .and_then(|p| vmaf_upscale_target(p.width, p.height, is_4k))
-                .map(|(w, h)| format!("scale={w}:{h}:flags=bicubic,"))
+                .and_then(|p| vmaf_upscale_factor(p.width, p.height, is_4k))
+                // Faktor statt fester Größe: stimmt auch bei gedreht gespeicherten Handyvideos.
+                .map(|f| format!("scale=round(iw*{f:.6}/2)*2:round(ih*{f:.6}/2)*2:flags=bicubic,"))
                 .unwrap_or_default();
             let ref_chain = if interlaced {
-                format!("[1:v]bwdif=mode=0:parity=-1:deint=1,{scale}{FRAME_INDEX_PTS}[ref]")
+                format!("[1:v]bwdif=mode=0:parity=-1:deint=1,{scale}{pts}[ref]")
             } else {
-                format!("[1:v]{scale}{FRAME_INDEX_PTS}[ref]")
+                format!("[1:v]{scale}{pts}[ref]")
             };
             let threads = std::thread::available_parallelism()
                 .map(|n| n.get())
                 .unwrap_or(4);
             let mut opts = vec![format!("n_threads={threads}")];
 
-            let subsample = match settings.search_speed {
-                SearchSpeed::Balanced => {
-                    if is_4k {
-                        Some(4)
-                    } else if is_hd {
-                        Some(2)
-                    } else {
-                        None
-                    }
-                }
-                SearchSpeed::Fast => {
-                    if is_4k {
-                        Some(6)
-                    } else if is_hd {
-                        Some(3)
-                    } else {
-                        None
-                    }
-                }
-                SearchSpeed::Thorough => None,
-            };
+            let subsample = vmaf_subsample(settings.search_speed, is_4k, is_hd);
             if let Some(sub) = subsample {
                 opts.push(format!("n_subsample={sub}"));
             }
@@ -813,28 +838,38 @@ pub fn build_metric_filtergraph(
                 opts.push("model=version=vmaf_4k_v0.6.1".to_string());
             }
 
+            if pairing == FramePairing::Timestamp {
+                opts.push("ts_sync_mode=nearest".to_string());
+            }
+
             format!(
-                "[0:v]{scale}{FRAME_INDEX_PTS}[dist];{ref_chain};[dist][ref]libvmaf={}",
+                "[0:v]{scale}{pts}[dist];{ref_chain};[dist][ref]libvmaf={}",
                 opts.join(":")
             )
         }
         QualityMetric::Xpsnr => {
-            format!("[0:v]{FRAME_INDEX_PTS}[dist];{ref_chain};[dist][ref]xpsnr")
+            let sync = match pairing {
+                FramePairing::Index => "",
+                FramePairing::Timestamp => "=ts_sync_mode=nearest",
+            };
+            format!("[0:v]{pts}[dist];{ref_chain};[dist][ref]xpsnr{sync}")
         }
     }
 }
 
 /// Misst VMAF oder XPSNR zweier im RAM liegender Sample-Puffer über Windows Named Pipes (0 Bytes SSD).
 #[cfg(windows)]
-async fn score_sample_in_ram(
+#[allow(clippy::too_many_arguments)]
+async fn measure_sample_in_ram(
     ffmpeg_bin: &Path,
     encoded_sample: &[u8],
     ref_sample: &[u8],
     settings: &AppSettings,
     interlaced: bool,
     probe: Option<&ProbeResult>,
+    pairing: FramePairing,
     cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<f64, AppError> {
+) -> Result<(f64, Option<(u64, u64)>), AppError> {
     use tokio::net::windows::named_pipe::ServerOptions;
 
     if *cancel_rx.borrow() {
@@ -859,11 +894,14 @@ async fn score_sample_in_ram(
         .out_buffer_size(256 * 1024)
         .create(&ref_pipe_name)?;
 
-    let filtergraph = build_metric_filtergraph(settings, interlaced, probe);
+    let filtergraph = build_metric_filtergraph(settings, interlaced, probe, pairing);
     let mut cmd = silent_command(ffmpeg_bin);
     cmd.args([
         "-hide_banner",
         "-nostdin",
+        "-nostats",
+        "-loglevel",
+        "verbose",
         "-f",
         "matroska",
         "-i",
@@ -960,28 +998,83 @@ async fn score_sample_in_ram(
         QualityMetric::Xpsnr => parse_xpsnr_score(&stderr),
     };
 
-    score.ok_or_else(|| {
+    let score = score.ok_or_else(|| {
         AppError::Internal(format!(
             "Konnte {} aus FFmpeg-Ausgabe nicht lesen: {}",
             settings.quality_metric.as_str().to_uppercase(),
             stderr.trim()
         ))
-    })
+    })?;
+    Ok((score, parse_decoded_frames(&stderr)))
 }
 
 #[cfg(not(windows))]
-async fn score_sample_in_ram(
+#[allow(clippy::too_many_arguments)]
+async fn measure_sample_in_ram(
     _ffmpeg_bin: &Path,
     _encoded_sample: &[u8],
     _ref_sample: &[u8],
     _settings: &AppSettings,
     _interlaced: bool,
     _probe: Option<&ProbeResult>,
+    _pairing: FramePairing,
     _cancel_rx: &mut watch::Receiver<bool>,
-) -> Result<f64, AppError> {
+) -> Result<(f64, Option<(u64, u64)>), AppError> {
     Err(AppError::Internal(
         "Named-Pipe-Qualitätsmessung wird unter Windows verwendet".to_string(),
     ))
+}
+
+/// Misst ein Sample. Fehlt auf einer Seite ein Bild, vergleicht die Zuordnung nach Bildnummer ab
+/// dort lauter falsche Paare (gemessen: ein fehlendes Bild macht aus VMAF 98 nur 47). Dann zählt
+/// zusätzlich eine zweite Messung nach Zeitstempeln. Falsche Paare senken den Wert immer, darum
+/// gilt der höhere der beiden.
+#[allow(clippy::too_many_arguments)]
+async fn score_sample_in_ram(
+    ffmpeg_bin: &Path,
+    encoded_sample: &[u8],
+    ref_sample: &[u8],
+    settings: &AppSettings,
+    interlaced: bool,
+    probe: Option<&ProbeResult>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> Result<f64, AppError> {
+    let (score, frames) = measure_sample_in_ram(
+        ffmpeg_bin,
+        encoded_sample,
+        ref_sample,
+        settings,
+        interlaced,
+        probe,
+        FramePairing::Index,
+        cancel_rx,
+    )
+    .await?;
+    let Some((encoded, reference)) = frames.filter(|(e, r)| e != r) else {
+        return Ok(score);
+    };
+    match measure_sample_in_ram(
+        ffmpeg_bin,
+        encoded_sample,
+        ref_sample,
+        settings,
+        interlaced,
+        probe,
+        FramePairing::Timestamp,
+        cancel_rx,
+    )
+    .await
+    {
+        Ok((by_time, _)) => {
+            tracing::info!(
+                "Bildzahl ungleich ({encoded} statt {reference}): {score:.2} nach Bildnummer, \
+                 {by_time:.2} nach Zeitstempel"
+            );
+            Ok(score.max(by_time))
+        }
+        Err(AppError::Cancelled) => Err(AppError::Cancelled),
+        Err(_) => Ok(score),
+    }
 }
 
 fn search_bounds(encoder: ResolvedEncoder, speed: SearchSpeed) -> (i32, i32, f64) {
@@ -1341,6 +1434,8 @@ mod tests {
             color_space: None,
             format_name: None,
             trim_to_secs: None,
+            has_attachments: false,
+            dolby_vision_profile: None,
         }
     }
 
@@ -1398,34 +1493,39 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-f", "matroska"]));
         assert_eq!(args.last().unwrap(), "pipe:1");
 
-        let fg = build_metric_filtergraph(&settings, false, Some(&probe));
+        let fg = build_metric_filtergraph(&settings, false, Some(&probe), FramePairing::Index);
         assert!(fg.contains("libvmaf="));
-        assert!(fg.contains("n_subsample=4"));
+        assert!(fg.contains("n_subsample=3"));
         assert!(fg.contains("model=version=vmaf_4k_v0.6.1"));
         // Encode und Referenz werden nach Bildnummer gepaart, nicht nach (unsauberen) Zeitstempeln.
         assert!(fg.starts_with("[0:v]settb=1/1000,setpts=N*40[dist];[1:v]settb=1/1000,setpts=N*40[ref]"));
         assert!(!fg.contains("PTS-STARTPTS"));
-        let fg_interlaced = build_metric_filtergraph(&settings, true, Some(&probe));
+        let fg_interlaced = build_metric_filtergraph(&settings, true, Some(&probe), FramePairing::Index);
         assert!(fg_interlaced.contains("bwdif=mode=0:parity=-1:deint=1,settb=1/1000,setpts=N*40[ref]"));
 
         // 720p wird für VMAF wie bei ab-av1 auf 1080p hochgerechnet (beide Seiten)
         let probe_720 = sample_probe(1200.0, 1280, 720);
-        let fg_720 = build_metric_filtergraph(&settings, false, Some(&probe_720));
-        assert!(fg_720.starts_with("[0:v]scale=1920:-1:flags=bicubic,settb=1/1000,setpts=N*40[dist];[1:v]scale=1920:-1:flags=bicubic,settb=1/1000,setpts=N*40[ref]"));
-        let fg_720_int = build_metric_filtergraph(&settings, true, Some(&probe_720));
-        assert!(fg_720_int.contains("bwdif=mode=0:parity=-1:deint=1,scale=1920:-1:flags=bicubic,"));
+        let fg_720 = build_metric_filtergraph(&settings, false, Some(&probe_720), FramePairing::Index);
+        let up = "scale=round(iw*1.500000/2)*2:round(ih*1.500000/2)*2:flags=bicubic,";
+        assert!(fg_720.starts_with(&format!(
+            "[0:v]{up}settb=1/1000,setpts=N*40[dist];[1:v]{up}settb=1/1000,setpts=N*40[ref]"
+        )));
+        let fg_720_int = build_metric_filtergraph(&settings, true, Some(&probe_720), FramePairing::Index);
+        assert!(fg_720_int.contains(&format!("bwdif=mode=0:parity=-1:deint=1,{up}")));
         // SD wird in echter Größe gemessen (Hochrechnen höchstens 1,5-fach)
         let probe_sd = sample_probe(1200.0, 640, 480);
-        let fg_sd = build_metric_filtergraph(&settings, false, Some(&probe_sd));
+        let fg_sd = build_metric_filtergraph(&settings, false, Some(&probe_sd), FramePairing::Index);
         assert!(!fg_sd.contains("scale="));
-        assert_eq!(vmaf_upscale_target(640, 480, false), None);
-        assert_eq!(vmaf_upscale_target(320, 240, false), None);
-        assert_eq!(vmaf_upscale_target(960, 540, false), None);
-        assert_eq!(vmaf_upscale_target(1280, 536, false), Some((1920, -1)));
-        assert_eq!(vmaf_upscale_target(1920, 1080, false), None);
-        assert_eq!(vmaf_upscale_target(1280, 720, false), Some((1920, -1)));
-        assert_eq!(vmaf_upscale_target(3840, 2160, true), None);
-        assert_eq!(vmaf_upscale_target(3000, 1600, true), Some((3840, -1)));
+        assert_eq!(vmaf_upscale_factor(720, 1280, false), Some(1.5));
+        assert_eq!(vmaf_upscale_factor(1080, 1920, false), None);
+        assert_eq!(vmaf_upscale_factor(640, 480, false), None);
+        assert_eq!(vmaf_upscale_factor(320, 240, false), None);
+        assert_eq!(vmaf_upscale_factor(960, 540, false), None);
+        assert_eq!(vmaf_upscale_factor(1280, 536, false), Some(1.5));
+        assert_eq!(vmaf_upscale_factor(1920, 1080, false), None);
+        assert_eq!(vmaf_upscale_factor(1280, 720, false), Some(1.5));
+        assert_eq!(vmaf_upscale_factor(3840, 2160, true), None);
+        assert_eq!(vmaf_upscale_factor(3000, 1600, true), Some(1.28));
     }
 
     #[test]
@@ -1452,5 +1552,57 @@ mod tests {
         if cfg!(windows) {
             assert!(can_use_ram_sample_search(&long_probe, 16 * 1024 * 1024 * 1024));
         }
+    }
+
+    #[test]
+    fn subsampling_never_uses_even_steps() {
+        for speed in [SearchSpeed::Fast, SearchSpeed::Balanced, SearchSpeed::Thorough] {
+            for (is_4k, is_hd) in [(false, false), (false, true), (true, true)] {
+                if let Some(n) = vmaf_subsample(speed, is_4k, is_hd) {
+                    assert_eq!(n % 2, 1, "{speed:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reads_decoded_frame_counts_of_both_inputs() {
+        let log = "\
+[in#0/matroska,webm @ 0001]   Input stream #0:0 (video): 199 packets read (3389265 bytes); 199 frames decoded; 0 decode errors; \n\
+[in#1/matroska,webm @ 0002]   Input stream #1:0 (video): 202 packets read (2933570 bytes); 202 frames decoded; 0 decode errors; \n";
+        assert_eq!(parse_decoded_frames(log), Some((199, 202)));
+        assert_eq!(parse_decoded_frames("VMAF score: 98.1"), None);
+    }
+
+    /// Echte Messung über die Named Pipes: Im Encode fehlt ein Bild.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "braucht ffmpeg im PATH"]
+    async fn a_missing_frame_does_not_ruin_the_score() {
+        let ffmpeg = crate::media::tools::resolve_binary("", "ffmpeg").expect("ffmpeg");
+        let dir = tempfile::tempdir().unwrap();
+        let encode = |name: &str, filter: &str| {
+            let path = dir.path().join(name);
+            let ok = std::process::Command::new(&ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=6"])
+                .args(["-vf", filter, "-fps_mode", "vfr", "-c:v", "libx264", "-crf", "16"])
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            std::fs::read(path).unwrap()
+        };
+        let reference = encode("ref.mkv", "null");
+        let gap = encode("gap.mkv", "select=not(eq(n\\,60))");
+        let settings = AppSettings::default();
+        let (_tx, mut rx) = watch::channel(false);
+        let good = score_sample_in_ram(&ffmpeg, &reference, &reference, &settings, false, None, &mut rx)
+            .await
+            .unwrap();
+        let fixed = score_sample_in_ram(&ffmpeg, &gap, &reference, &settings, false, None, &mut rx)
+            .await
+            .unwrap();
+        assert!(good - fixed < 2.0, "ohne Lücke {good}, mit Lücke {fixed}");
     }
 }

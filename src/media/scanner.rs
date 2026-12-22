@@ -10,6 +10,7 @@ use walkdir::WalkDir;
 
 use crate::db::{Database, normalize_path_key};
 use crate::error::AppError;
+use crate::media::safe_replace;
 use crate::media::nas_lock::NasIoLock;
 use crate::models::{AppSettings, QueueJob, QueueStatus, SkipListEntry, SkipReason};
 
@@ -324,7 +325,18 @@ where
                 }
 
                 let file_name = entry.file_name().to_string_lossy();
-                if is_bitcrimp_temp_file(&file_name) || !is_video_extension(path) {
+                // Original aus einem unterbrochenen Ersetzen: unter seinem richtigen Namen
+                // einreihen, der Job benennt es vor dem Start zurück.
+                let mut path = path.to_path_buf();
+                if let Some(original) = safe_replace::original_path_of_backup(&path) {
+                    if !matches!(original.try_exists(), Ok(false)) {
+                        continue;
+                    }
+                    path = original;
+                } else if is_bitcrimp_temp_file(&file_name) {
+                    continue;
+                }
+                if !is_video_extension(&path) {
                     continue;
                 }
 
@@ -343,7 +355,7 @@ where
                 }
 
                 files.push(DiscoveredVideoFile {
-                    path: path.to_path_buf(),
+                    path,
                     file_size: meta.len() as i64,
                     file_mtime: modified_unix_secs(&meta),
                 });
@@ -738,5 +750,21 @@ mod tests {
         let jobs = db.list_queue_jobs().unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].file_name, "brand_new.mkv");
+    }
+
+    #[tokio::test]
+    async fn finds_originals_left_behind_by_an_interrupted_replace() {
+        let dir = tempdir().unwrap();
+        let data = vec![1_u8; 2 * 1024 * 1024];
+        std::fs::write(dir.path().join("alt_tmp_ab12cd34_orig.avi"), &data).unwrap();
+        // Hier gibt es das richtige Video schon: Zwischendatei nicht anfassen.
+        std::fs::write(dir.path().join("neu.mkv"), &data).unwrap();
+        std::fs::write(dir.path().join("neu_tmp_ab12cd34_orig.mkv"), &data).unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        scan_folder(dir.path(), &db, &NasIoLock::new(), &AppSettings::default()).await.unwrap();
+        let mut names: Vec<_> =
+            db.list_queue_jobs().unwrap().into_iter().map(|j| j.file_name).collect();
+        names.sort();
+        assert_eq!(names, ["alt.avi", "neu.mkv"]);
     }
 }

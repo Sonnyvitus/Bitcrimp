@@ -152,6 +152,8 @@ mod tests {
             color_space: None,
             format_name: None,
             trim_to_secs: None,
+            has_attachments: false,
+            dolby_vision_profile: None,
         }
     }
 

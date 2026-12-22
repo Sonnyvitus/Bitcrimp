@@ -134,6 +134,7 @@ where
             probe.video_stream_index,
             &selection,
             settings.repair_audio,
+            probe.has_attachments,
             total_bytes,
             cancel_rx,
             on_progress,
@@ -168,6 +169,12 @@ where
                 on_progress(copied, len);
             }
         }
+        if copied < len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("Quelle unvollständig gelesen: {copied} von {len} Bytes"),
+            ));
+        }
         on_progress(copied, len.max(copied));
         Ok(out)
     });
@@ -190,6 +197,7 @@ async fn stream_remux_to_ram<F>(
     video_stream_index: usize,
     selection: &StreamSelection,
     repair_audio: bool,
+    has_attachments: bool,
     estimated_total_bytes: u64,
     cancel_rx: &mut watch::Receiver<bool>,
     on_progress: F,
@@ -229,6 +237,10 @@ where
                 args.extend(["-map".to_string(), format!("0:{idx}")]);
             }
         }
+    }
+
+    if has_attachments {
+        args.extend(crate::media::preprocess::attachment_args());
     }
 
     args.extend([
@@ -381,6 +393,11 @@ pub fn build_ffmpeg_pipe_encode_args(
         // Bild-Untertitel (PGS/VobSub) in MP4 auslassen, wie im ab-av1-Pfad.
     } else {
         args.extend(["-map".to_string(), "0:s?".to_string()]);
+    }
+
+    // Schriften für ASS-Untertitel mitnehmen (MP4 kann keine Anhänge).
+    if settings.output_format == OutputFormat::Mkv && probe.has_attachments {
+        args.extend(crate::media::preprocess::attachment_args());
     }
 
     args.extend([
@@ -733,6 +750,8 @@ mod tests {
             color_space: None,
             format_name: None,
             trim_to_secs: None,
+            has_attachments: false,
+            dolby_vision_profile: None,
         }
     }
 

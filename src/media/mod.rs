@@ -3,6 +3,7 @@
 pub mod ab_av1;
 pub mod audio_plan;
 pub mod color_tags;
+pub mod completeness;
 pub mod corrupt;
 pub mod film_grain;
 pub mod encoders;
@@ -12,6 +13,7 @@ pub mod nas_lock;
 pub mod preprocess;
 pub mod ram_crf;
 pub mod ram_encode;
+pub mod resolution;
 pub mod safe_replace;
 pub mod scanner;
 pub mod staging;
@@ -476,7 +478,7 @@ where
             )
             .await
             .map_err(|retry_err| match retry_err {
-                AppError::Cancelled => AppError::Cancelled,
+                AppError::Cancelled | AppError::SourceProtected(_) => retry_err,
                 other => AppError::Internal(format!(
                     "Auch der zweite Versuch mit Ton-Reparatur ist fehlgeschlagen: {other}"
                 )),
@@ -484,6 +486,60 @@ where
         }
         other => other,
     }
+}
+
+/// Dolby Vision geht beim Neukodieren verloren, und Profil 5 zeigt danach falsche Farben
+/// (grün/lila). Solche Videos bleiben unangetastet und kommen auf die Merkliste.
+fn skip_dolby_vision(
+    job: &QueueJob,
+    db: &Database,
+    settings: &AppSettings,
+    probe: &ffprobe::ProbeResult,
+    profile: i32,
+    started: Instant,
+) -> Result<JobProcessResult, AppError> {
+    let reason = match settings.language {
+        AppLanguage::De => format!(
+            "Übersprungen: Dolby Vision (Profil {profile}) ginge beim Kodieren verloren"
+        ),
+        AppLanguage::En => {
+            format!("Skipped: Dolby Vision (profile {profile}) would be lost when encoding")
+        }
+    };
+    let now = Utc::now().to_rfc3339();
+    db.add_skip_entry(&SkipListEntry {
+        source_path: job.source_path.clone(),
+        file_name: job.file_name.clone(),
+        file_size_bytes: probe.file_size_bytes as i64,
+        file_mtime: None,
+        reason: SkipReason::DolbyVision,
+        predicted_savings_pct: None,
+        details: Some(reason.clone()),
+        created_at: now.clone(),
+    })?;
+    db.record_job_history(&JobHistoryEntry {
+        id: Uuid::new_v4().to_string(),
+        source_path: job.source_path.clone(),
+        output_path: None,
+        file_name: job.file_name.clone(),
+        old_size_bytes: probe.file_size_bytes as i64,
+        new_size_bytes: None,
+        savings_bytes: 0,
+        savings_pct: None,
+        determined_cq: None,
+        quality_metric: Some(settings.quality_metric.as_str().to_string()),
+        quality_score: None,
+        encoder_profile: Some(settings.encoder_profile.as_str().to_string()),
+        duration_secs: started.elapsed().as_secs_f64(),
+        status: HistoryStatus::Skipped,
+        error_log: Some(reason.clone()),
+        finished_at: now,
+    })?;
+    let _ = db.complete_and_remove_queue_job(&job.id)?;
+    Ok(JobProcessResult::SkippedLowSavings {
+        predicted_savings_pct: None,
+        reason,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -507,6 +563,12 @@ where
     let resolved_encoder = encoders::resolve_active_encoder(&tools.ffmpeg, settings).await?;
     let source_path = Path::new(&job.source_path);
 
+    if safe_replace::recover_interrupted_replace(source_path, &job.id)? {
+        tracing::warn!(
+            "Original nach unterbrochenem Ersetzen wiederhergestellt: {}",
+            source_path.display()
+        );
+    }
     if !source_path.exists() {
         return Err(AppError::NotFound(format!(
             "Quelldatei '{}' nicht gefunden",
@@ -514,6 +576,8 @@ where
         )));
     }
     safe_replace::ensure_source_dir_writable(source_path, settings)?;
+    safe_replace::ensure_no_name_conflict(source_path, settings)?;
+    let source_before = safe_replace::SourceFingerprint::read(source_path)?;
 
     let lang = settings.language;
 
@@ -539,6 +603,17 @@ where
         }
     };
     ensure_not_cancelled(cancel_rx)?;
+
+    if probe.file_size_bytes != source_before.size {
+        return Err(AppError::SourceProtected(format!(
+            "'{}' wird gerade von einem anderen Programm geändert. Später erneut versuchen.",
+            source_path.display()
+        )));
+    }
+
+    if let Some(profile) = probe.dolby_vision_profile {
+        return skip_dolby_vision(job, db, settings, &probe, profile, started);
+    }
 
     // Einmaliger DB-Status-Write beim Start (reicht für Crash-Recovery via `reset_interrupted_jobs`;
     // alle weiteren Phasenwechsel bleiben zur SSD-Schonung rein im RAM über `on_update`).
@@ -1507,10 +1582,12 @@ where
     let verify_report = match safe_replace::verify_encoded_file(
         &tools.ffmpeg,
         &tools.ffprobe,
+        source_path,
         &probe,
         &staged_output,
         resolved_encoder.codec,
-        settings.min_savings_percent,
+        settings,
+        nas_lock,
     )
     .await
     {
@@ -1581,7 +1658,7 @@ where
         nas_lock,
         source_path,
         &staged_output,
-        probe.file_size_bytes,
+        source_before,
         &job.id,
         settings,
         move |copied, total| {
@@ -1813,5 +1890,120 @@ mod tests {
         assert!(en.starts_with("Not an error – video skipped to protect the original:"));
         assert!(en.contains("VMAF 95.5"));
         assert!(en.contains("CQ 18: VMAF 94.3"));
+    }
+
+    /// Ganze Pipeline mit echten Werkzeugen: Ersetzen, Schriften, Namenskonflikt, Absturz-Rest.
+    #[tokio::test]
+    #[ignore = "braucht ffmpeg, ffprobe, ab-av1 im PATH und einen AV1-Encoder"]
+    async fn full_job_replaces_safely() {
+        let ffmpeg = tools::resolve_binary("", "ffmpeg").expect("ffmpeg");
+        let dir = tempfile::tempdir().unwrap();
+        let nas_dir = dir.path().join("nas");
+        std::fs::create_dir_all(&nas_dir).unwrap();
+        let font = dir.path().join("a.ttf");
+        std::fs::write(&font, vec![7_u8; 20_000]).unwrap();
+
+        let settings = AppSettings {
+            dry_run: false,
+            replace_originals: true,
+            min_savings_percent: 1.0,
+            ssd_fallback_path: dir.path().join("tmp").to_string_lossy().into_owned(),
+            ..AppSettings::default()
+        };
+        std::fs::create_dir_all(&settings.ssd_fallback_path).unwrap();
+        let make = |name: &str, size: &str| {
+            let path = nas_dir.join(name);
+            let mut cmd = std::process::Command::new(&ffmpeg);
+            cmd.args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg(format!("testsrc2=s={size}:r=25:d=40,noise=alls=3:allf=t"))
+                .args(["-f", "lavfi", "-i", "sine=d=40", "-c:v", "libx264", "-crf", "8"])
+                .args(["-preset", "ultrafast", "-c:a", "aac"]);
+            if name.ends_with(".mkv") {
+                cmd.arg("-attach").arg(&font).args(["-metadata:s:t", "mimetype=font/ttf"]);
+            }
+            assert!(cmd.arg(&path).status().unwrap().success());
+            path
+        };
+        let run = async |path: &Path| {
+            let db = Database::open_in_memory().unwrap();
+            let now = Utc::now().to_rfc3339();
+            let job = QueueJob {
+                id: "e2e-job-1".to_string(),
+                source_path: path.to_string_lossy().into_owned(),
+                file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+                folder_group: String::new(),
+                source_size_bytes: 1,
+                priority: 0,
+                sort_order: 0,
+                status: QueueStatus::Pending,
+                width: None,
+                height: None,
+                codec: None,
+                bitrate: None,
+                duration_secs: None,
+                fps: None,
+                interlaced: None,
+                determined_cq: None,
+                predicted_vmaf: None,
+                predicted_savings_pct: None,
+                staging_location: None,
+                progress_pct: 0.0,
+                current_fps: None,
+                eta_secs: None,
+                error_message: None,
+                created_at: now.clone(),
+                updated_at: now,
+            };
+            db.enqueue_job(&job).unwrap();
+            let (_tx, mut rx) = watch::channel(false);
+            process_single_job_with_control(
+                &job,
+                &db,
+                &NasIoLock::new(),
+                &Arc::new(StagingManager::new()),
+                &settings,
+                None,
+                &mut rx,
+                |_| {},
+            )
+            .await
+        };
+        let names = || {
+            let mut v: Vec<String> = std::fs::read_dir(&nas_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+
+        // 1. MKV mit Schrift, hochkant; das Original liegt noch unter dem Zwischennamen.
+        let source = make("hoch.mkv", "720x1280");
+        std::fs::rename(&source, nas_dir.join("hoch_tmp_e2ejob1_orig.mkv")).unwrap();
+        let done = run(&source).await.unwrap();
+        println!("{done:?}");
+        assert!(matches!(done, JobProcessResult::Completed { .. }), "{done:?}");
+        assert_eq!(names(), ["hoch.mkv"]);
+        let probe = ffprobe::probe_file(&tools::resolve_binary("", "ffprobe").unwrap(), &source)
+            .await
+            .unwrap();
+        assert_eq!(probe.video_codec, "av1");
+        assert!(probe.has_attachments, "Schrift fehlt");
+        std::fs::remove_file(&source).unwrap();
+
+        // 2. MP4, dessen Zielname schon vergeben ist: nichts anfassen.
+        let source = make("film.mp4", "1280x720");
+        let size = std::fs::metadata(&source).unwrap().len();
+        std::fs::write(nas_dir.join("film.mkv"), b"anderer Film").unwrap();
+        assert!(matches!(run(&source).await, Err(AppError::SourceProtected(_))));
+        assert_eq!(std::fs::metadata(&source).unwrap().len(), size);
+        assert_eq!(std::fs::read(nas_dir.join("film.mkv")).unwrap(), b"anderer Film");
+
+        // 3. Ohne Konflikt wird aus der MP4 eine MKV.
+        std::fs::remove_file(nas_dir.join("film.mkv")).unwrap();
+        let done = run(&source).await.unwrap();
+        println!("{done:?}");
+        assert!(matches!(done, JobProcessResult::Completed { .. }), "{done:?}");
+        assert_eq!(names(), ["film.mkv"]);
     }
 }

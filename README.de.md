@@ -62,7 +62,7 @@ flowchart LR
     C --> D["4. idet + ab-av1<br/>Stichproben-Suche"]
     D -->|Ersparnis zu gering| S["Merkliste<br/>(Original geschützt)"]
     D -->|Optimaler CQ/CRF| E["5. GPU/CPU-Encode<br/>+ Smart Audio + HDR"]
-    E --> F["6. Verifizierung<br/>(Laufzeit, Größe, Byte-Check)"]
+    E --> F["6. Verifizierung<br/>(Laufzeit, Videoende, Größe)"]
     F --> G["Dry-Run oder<br/>Safe-Replace aufs NAS"]
 ```
 

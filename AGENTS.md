@@ -22,7 +22,7 @@ Diese Datei wird von KI-Assistenten (Antigravity/Gemini, Codex, Claude über `CL
   - **Verboten:** Übertriebene Farbverläufe, Neon-Glows, verspielte Deko-Animationen, generische „KI-Dashboard“-Effekte oder überladene Karten-Wüsten. Jedes UI-Element braucht einen echten Nutzen.
 
 ## 4. Datensicherheit & Absturzsicherheit
-- **Null Datenverlust:** Testmodus (`dry_run`) bleibt ab Werk aktiv. Originale dürfen niemals gelöscht werden, bevor Verifizierung (Codec, Laufzeit-Toleranz, Größenschutz) und der exakte Byte-Vergleich auf dem Zielspeicher bestanden sind.
+- **Null Datenverlust:** Testmodus (`dry_run`) bleibt ab Werk aktiv. Originale dürfen niemals gelöscht werden, bevor Verifizierung (Codec, Laufzeit-Toleranz, Größenschutz) und der exakte Größenvergleich auf dem Zielspeicher bestanden sind.
 - **Saubere Wiederherstellung:** Nach Absturz, Abbruch oder App-Neustart müssen unterbrochene Jobs sauber auf `pending` zurückgesetzt und verwaiste Temp-Ordner automatisch aufgeräumt werden.
 
 ## 5. Praxis-Robustheit bei echten Medienbibliotheken

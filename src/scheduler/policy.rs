@@ -10,8 +10,7 @@ pub enum ResolutionTier {
 impl ResolutionTier {
     pub fn from_dimensions(width: Option<i32>, height: Option<i32>) -> Self {
         match (width, height) {
-            (Some(w), _) if w >= 3840 => Self::Uhd4k,
-            (_, Some(h)) if h >= 2160 => Self::Uhd4k,
+            (Some(w), Some(h)) if crate::media::resolution::is_uhd(w, h) => Self::Uhd4k,
             _ => Self::HdOrSmaller,
         }
     }

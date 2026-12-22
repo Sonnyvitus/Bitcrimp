@@ -126,14 +126,9 @@ pub fn format_timestamp(iso: &str, lang: AppLanguage) -> String {
 pub fn format_resolution(width: Option<i32>, height: Option<i32>) -> String {
     match (width, height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => {
-            if w >= 3840 || h >= 2160 {
-                format!("4K ({w}×{h})")
-            } else if w >= 1920 || h >= 1080 {
-                format!("1080p ({w}×{h})")
-            } else if w >= 1280 || h >= 720 {
-                format!("720p ({w}×{h})")
-            } else {
-                format!("{w}×{h}")
+            match crate::media::resolution::label(w, h) {
+                Some(name) => format!("{name} ({w}×{h})"),
+                None => format!("{w}×{h}"),
             }
         }
         _ => "—".to_string(),
@@ -188,6 +183,7 @@ pub fn format_skip_reason(reason: SkipReason, lang: AppLanguage) -> &'static str
         (AppLanguage::En, SkipReason::DiscStructure) => "VIDEO_TS / BDMV",
         (AppLanguage::En, SkipReason::ManualSkip) => "Manually Skipped",
         (AppLanguage::En, SkipReason::VerificationFailed) => "Verification Failed",
+        (AppLanguage::En, SkipReason::DolbyVision) => "Dolby Vision",
 
         (AppLanguage::De, SkipReason::AlreadyTargetCodec) => "Bereits AV1/HEVC",
         (AppLanguage::De, SkipReason::LowSavings) => "Geringe Ersparnis",
@@ -195,6 +191,7 @@ pub fn format_skip_reason(reason: SkipReason, lang: AppLanguage) -> &'static str
         (AppLanguage::De, SkipReason::DiscStructure) => "VIDEO_TS / BDMV",
         (AppLanguage::De, SkipReason::ManualSkip) => "Manuell übersprungen",
         (AppLanguage::De, SkipReason::VerificationFailed) => "Prüfung fehlgeschlagen",
+        (AppLanguage::De, SkipReason::DolbyVision) => "Dolby Vision",
     }
 }
 
@@ -414,6 +411,9 @@ pub fn format_history_short_reason(
             return Some(
                 pick(lang, "Datei/Laufwerk nicht gefunden", "File/drive not found").to_string(),
             );
+        }
+        if normalized.contains("original geschützt") {
+            return Some(pick(lang, "Original geschützt", "Original protected").to_string());
         }
         if normalized.contains("defekte videodatei:")
             || normalized.contains("invalid data found")
