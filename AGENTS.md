@@ -19,7 +19,7 @@ Diese Datei wird von KI-Assistenten (Antigravity/Gemini, Codex, Claude über `CL
   - Fehlermeldungen und Statushinweise (z. B. übersprungene Dateien) immer klar, ruhig und in verständlicher Sprache statt roher Technik-Logs.
 - **Optisch ansprechend, aber kein AI Slop:**
   - Ruhiges, funktionales **Windows-11-Workstation-Design** mit klarer Typografie, `tabular-nums`, sauberem Kontrast und System-Light/Dark-Theme.
-  - **Aussehen seit 1.7.0:** Schwarz mit Hellgrün (hell: Weiß mit Dunkelgrün). Farben, Schriftgrößen und Radien nur aus `theme.rs`, Bausteine (`page_header`, `segments`, `equal_row`, `icon_action` …) aus `widgets.rs`.
+  - **Kein neues Design ohne ausdrücklichen Wunsch:** Das schwarz-grüne Design aus 1.7.0 gefiel nicht und wurde in 1.7.1 zurückgebaut.
   - **UI-Änderungen ansehen:** `BITCRIMP_PREVIEW_DIR=<Ordner> cargo test --lib preview -- --ignored` schreibt jede Seite mit erfundenen Daten als PNG (dunkel, hell, schmal, Dialoge).
   - **Verboten:** Übertriebene Farbverläufe, Neon-Glows, verspielte Deko-Animationen, generische „KI-Dashboard“-Effekte oder überladene Karten-Wüsten. Jedes UI-Element braucht einen echten Nutzen.
 

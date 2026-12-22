@@ -6,7 +6,7 @@ use tracing_subscriber::Layer;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
-use bitcrimp_lib::ui::{BitcrimpApp, START_WINDOW_WIDTH};
+use bitcrimp_lib::ui::BitcrimpApp;
 use bitcrimp_lib::ui::theme::UI_FONT;
 
 /// Ab dieser Größe wird `bitcrimp.log` beim Start nach `bitcrimp.log.old` verschoben.
@@ -57,7 +57,7 @@ fn main() -> iced::Result {
         .theme(BitcrimpApp::theme)
         .subscription(BitcrimpApp::subscription)
         .window(window::Settings {
-            size: Size::new(START_WINDOW_WIDTH, 900.0),
+            size: Size::new(1260.0, 820.0),
             min_size: Some(Size::new(980.0, 660.0)),
             icon,
             exit_on_close_request: false,

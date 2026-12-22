@@ -43,6 +43,32 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.7.1",
+        date: "2026-12-22",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Das gewohnte Aussehen ist zurück. Kleinere Dateien, Szenen-Schutz und alle Korrekturen aus 1.7.0 bleiben.",
+            "The familiar look is back. The smaller files, the protection for weak scenes and all fixes from 1.7.0 stay.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Changed,
+            items: &[
+                LocalizedText::new(
+                    "Das schwarz-grüne Design aus 1.7.0 ist wieder weg. Alle Seiten sehen aus und funktionieren wie in 1.6.3.",
+                    "The black and green redesign from 1.7.0 is gone. All pages look and work as they did in 1.6.3.",
+                ),
+                LocalizedText::new(
+                    "Aus 1.7.0 bleiben: feinere Qualitätsstufen, Schutz für schwache Szenen und die Korrekturen für hineingezogene Dateien, neue Versuche, ungespeicherte Optionen und Disc-Ordner.",
+                    "Kept from 1.7.0: finer quality steps, protection for weak scenes, and the fixes for dropped files, retries, unsaved settings and disc folders.",
+                ),
+                LocalizedText::new(
+                    "Steht in einem Zahlenfeld der Einstellungen keine gültige Zahl, bricht das Speichern mit einem Hinweis ab.",
+                    "If a settings field does not contain a valid number, saving now stops with a message.",
+                ),
+            ],
+        }],
+    },
+    ChangelogRelease {
         version: "1.7.0",
         date: "2026-12-22",
         is_preview: false,

@@ -1,31 +1,12 @@
 use iced::border::{self, Radius};
 use iced::theme::Palette;
-use iced::widget::{button, checkbox, container, overlay::menu, pick_list, scrollable, text_input, toggler};
+use iced::widget::{button, checkbox, container, overlay::menu, pick_list, scrollable, text_input};
 use iced::{Background, Border, Color, Font, Shadow, Theme, Vector};
 
 use crate::models::ThemePreference;
 
 pub const UI_FONT: Font = Font::with_name("Segoe UI");
 pub const MONO_FONT: Font = Font::with_name("Consolas");
-/// Halbfette Schrift für Überschriften und wichtige Zahlen.
-pub const STRONG_FONT: Font = Font {
-    weight: iced::font::Weight::Semibold,
-    ..UI_FONT
-};
-
-// Fünf Schriftgrößen für die ganze Oberfläche.
-pub const TEXT_SMALL: f32 = 12.0;
-pub const TEXT_BODY: f32 = 13.0;
-pub const TEXT_HEAD: f32 = 15.0;
-pub const TEXT_TITLE: f32 = 22.0;
-pub const TEXT_FIGURE: f32 = 26.0;
-
-/// Abstand zwischen Karten.
-pub const CARD_GAP: f32 = 14.0;
-/// Radius großer Flächen (Karten, Dialoge).
-pub const RADIUS_CARD: f32 = 12.0;
-/// Radius von Knöpfen, Eingabefeldern und Flächen innerhalb einer Karte.
-pub const RADIUS_CONTROL: f32 = 8.0;
 
 const fn hex(rgb: u32) -> Color {
     let r = ((rgb >> 16) & 0xff) as f32 / 255.0;
@@ -83,22 +64,22 @@ pub struct PaletteTokens {
 impl PaletteTokens {
     pub const LIGHT: Self = Self {
         is_dark: false,
-        canvas: hex(0xf4f5f1),
+        canvas: hex(0xf3f3f3),
         surface: hex(0xffffff),
-        surface_subtle: hex(0xf6f7f3),
-        surface_hover: hex(0xeceee7),
-        surface_pressed: hex(0xdfe2d8),
-        border: hex(0xe0e3d9),
-        border_strong: hex(0xc4c9ba),
-        text: hex(0x181a15),
-        text_muted: hex(0x565c4e),
-        accent: hex(0x47740c),
-        accent_hover: hex(0x558a10),
-        accent_pressed: hex(0x3a5f0a),
+        surface_subtle: hex(0xfafafa),
+        surface_hover: hex(0xededf0),
+        surface_pressed: hex(0xe4e4e8),
+        border: hex(0xe2e2e5),
+        border_strong: hex(0xcbcbcf),
+        text: hex(0x18181b),
+        text_muted: hex(0x52525b),
+        accent: hex(0x245c99),
+        accent_hover: hex(0x2b6cb0),
+        accent_pressed: hex(0x1d4b7d),
         accent_fg: hex(0xffffff),
-        accent_soft: hex(0xecf5da),
-        status_ok: hex(0x47740c),
-        status_ok_bg: hex(0xecf5da),
+        accent_soft: hex(0xe8f0f8),
+        status_ok: hex(0x15803d),
+        status_ok_bg: hex(0xecfdf5),
         status_warn: hex(0xb45309),
         status_warn_bg: hex(0xfffbeb),
         status_deep_warn: hex(0xc2410c),
@@ -107,9 +88,9 @@ impl PaletteTokens {
         status_purple_bg: hex(0xf5f3ff),
         status_err: hex(0xb91c1c),
         status_err_bg: hex(0xfef2f2),
-        chart_vram: hex(0x1d6fa5),
-        scroll_track: hex(0xeceee7),
-        scroll_thumb: hex(0xa3a99a),
+        chart_vram: hex(0x6366f1),
+        scroll_track: hex(0xececee),
+        scroll_thumb: hex(0xa1a1aa),
         backdrop: Color {
             r: 0.0,
             g: 0.0,
@@ -120,33 +101,33 @@ impl PaletteTokens {
 
     pub const DARK: Self = Self {
         is_dark: true,
-        canvas: hex(0x0b0c0b),
-        surface: hex(0x151715),
-        surface_subtle: hex(0x1f221e),
-        surface_hover: hex(0x282c26),
-        surface_pressed: hex(0x363b32),
-        border: hex(0x2a2e28),
-        border_strong: hex(0x454b41),
-        text: hex(0xf3f5ef),
-        text_muted: hex(0xa9afa3),
-        accent: hex(0xa3e635),
-        accent_hover: hex(0xb4ee55),
-        accent_pressed: hex(0x8ecb2a),
-        accent_fg: hex(0x141a07),
-        accent_soft: hex(0x222c12),
-        status_ok: hex(0xa3e635),
-        status_ok_bg: hex(0x222c12),
-        status_warn: hex(0xf7bd6d),
-        status_warn_bg: hex(0x2a2113),
+        canvas: hex(0x18181b),
+        surface: hex(0x202024),
+        surface_subtle: hex(0x27272b),
+        surface_hover: hex(0x2e2e34),
+        surface_pressed: hex(0x36363d),
+        border: hex(0x323238),
+        border_strong: hex(0x46464f),
+        text: hex(0xf4f4f5),
+        text_muted: hex(0xa1a1aa),
+        accent: hex(0x5a9ad6),
+        accent_hover: hex(0x6da9e0),
+        accent_pressed: hex(0x4a86bf),
+        accent_fg: hex(0x0f172a),
+        accent_soft: hex(0x1e2d3d),
+        status_ok: hex(0x4ade80),
+        status_ok_bg: hex(0x142a1e),
+        status_warn: hex(0xfbbf24),
+        status_warn_bg: hex(0x2b2112),
         status_deep_warn: hex(0xfb923c),
         status_deep_warn_bg: hex(0x2c1c12),
         status_purple: hex(0xa78bfa),
         status_purple_bg: hex(0x221b33),
         status_err: hex(0xf87171),
         status_err_bg: hex(0x2d1719),
-        chart_vram: hex(0x72c0f8),
-        scroll_track: hex(0x121411),
-        scroll_thumb: hex(0x454b41),
+        chart_vram: hex(0x818cf8),
+        scroll_track: hex(0x1e1e22),
+        scroll_thumb: hex(0x52525b),
         backdrop: Color {
             r: 0.0,
             g: 0.0,
@@ -162,20 +143,20 @@ impl PaletteTokens {
     pub fn tone_colors(&self, tone: Tone) -> (Color, Color, Color) {
         match tone {
             Tone::Neutral => (self.surface_subtle, self.border, self.text_muted),
-            Tone::Accent => (self.accent_soft, self.accent.scale_alpha(0.35), self.accent),
-            Tone::Ok => (self.status_ok_bg, self.status_ok.scale_alpha(0.35), self.status_ok),
-            Tone::Warn => (self.status_warn_bg, self.status_warn.scale_alpha(0.35), self.status_warn),
+            Tone::Accent => (self.accent_soft, self.accent, self.accent),
+            Tone::Ok => (self.status_ok_bg, self.border, self.status_ok),
+            Tone::Warn => (self.status_warn_bg, self.status_warn, self.status_warn),
             Tone::DeepWarn => (
                 self.status_deep_warn_bg,
-                self.status_deep_warn.scale_alpha(0.35),
+                self.status_deep_warn,
                 self.status_deep_warn,
             ),
             Tone::Purple => (
                 self.status_purple_bg,
-                self.status_purple.scale_alpha(0.35),
+                self.status_purple,
                 self.status_purple,
             ),
-            Tone::Err => (self.status_err_bg, self.status_err.scale_alpha(0.35), self.status_err),
+            Tone::Err => (self.status_err_bg, self.status_err, self.status_err),
         }
     }
 }
@@ -221,6 +202,11 @@ pub fn canvas_style(tokens: PaletteTokens) -> impl Fn(&Theme) -> container::Styl
 pub fn sidebar_style(tokens: PaletteTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
         background: Some(tokens.surface.into()),
+        border: Border {
+            color: tokens.border,
+            width: 1.0,
+            radius: Radius::from(0.0),
+        },
         text_color: Some(tokens.text),
         ..Default::default()
     }
@@ -232,7 +218,7 @@ pub fn card_style(tokens: PaletteTokens) -> impl Fn(&Theme) -> container::Style 
         border: Border {
             color: tokens.border,
             width: 1.0,
-            radius: Radius::from(RADIUS_CARD),
+            radius: Radius::from(6.0),
         },
         text_color: Some(tokens.text),
         ..Default::default()
@@ -245,7 +231,7 @@ pub fn subtle_card_style(tokens: PaletteTokens) -> impl Fn(&Theme) -> container:
         border: Border {
             color: tokens.border,
             width: 1.0,
-            radius: Radius::from(RADIUS_CONTROL),
+            radius: Radius::from(5.0),
         },
         text_color: Some(tokens.text),
         ..Default::default()
@@ -269,7 +255,7 @@ pub fn dropzone_card_style(
                 tokens.border
             },
             width: if highlighted { 1.5 } else { 1.0 },
-            radius: Radius::from(RADIUS_CARD),
+            radius: Radius::from(6.0),
         },
         text_color: Some(tokens.text),
         ..Default::default()
@@ -284,7 +270,7 @@ pub fn banner_style(tokens: PaletteTokens, tone: Tone) -> impl Fn(&Theme) -> con
             border: Border {
                 color: border_color,
                 width: 1.0,
-                radius: Radius::from(RADIUS_CARD),
+                radius: Radius::from(6.0),
             },
             text_color: Some(tokens.text),
             ..Default::default()
@@ -308,7 +294,7 @@ pub fn badge_style(tokens: PaletteTokens, tone: Tone) -> impl Fn(&Theme) -> cont
             border: Border {
                 color: border,
                 width: 1.0,
-                radius: Radius::from(10.0),
+                radius: Radius::from(4.0),
             },
             text_color: Some(fg),
             ..Default::default()
@@ -316,45 +302,41 @@ pub fn badge_style(tokens: PaletteTokens, tone: Tone) -> impl Fn(&Theme) -> cont
     }
 }
 
-/// Tabellenzeile: ruhig, nur ausgewählte Zeilen sind hinterlegt.
-pub fn table_row_style(
-    tokens: PaletteTokens,
-    selected: bool,
-) -> impl Fn(&Theme) -> container::Style {
+pub fn table_header_style(tokens: PaletteTokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: selected.then(|| tokens.accent_soft.into()),
-        text_color: Some(tokens.text),
+        background: Some(tokens.surface_subtle.into()),
+        border: Border {
+            color: tokens.border,
+            width: 1.0,
+            radius: Radius::from(0.0),
+        },
+        text_color: Some(tokens.text_muted),
         ..Default::default()
     }
 }
 
-/// Schalter (an/aus).
-pub fn toggler_style(
+pub fn table_row_style(
     tokens: PaletteTokens,
-) -> impl Fn(&Theme, toggler::Status) -> toggler::Style {
-    move |_, status| {
-        let (on, hovered, disabled) = match status {
-            toggler::Status::Active { is_toggled } => (is_toggled, false, false),
-            toggler::Status::Hovered { is_toggled } => (is_toggled, true, false),
-            toggler::Status::Disabled { is_toggled } => (is_toggled, false, true),
+    selected: bool,
+    zebra: bool,
+) -> impl Fn(&Theme) -> container::Style {
+    move |_| {
+        let bg = if selected {
+            tokens.accent_soft
+        } else if zebra {
+            tokens.surface_subtle
+        } else {
+            tokens.surface
         };
-        let alpha = if disabled { 0.4 } else { 1.0 };
-        let (track, border, knob) = match (on, hovered) {
-            (true, false) => (tokens.accent, tokens.accent, tokens.accent_fg),
-            (true, true) => (tokens.accent_hover, tokens.accent_hover, tokens.accent_fg),
-            (false, false) => (tokens.surface_subtle, tokens.border_strong, tokens.text_muted),
-            (false, true) => (tokens.surface_hover, tokens.text_muted, tokens.text),
-        };
-        toggler::Style {
-            background: track.scale_alpha(alpha).into(),
-            background_border_width: 1.0,
-            background_border_color: border.scale_alpha(alpha),
-            foreground: knob.scale_alpha(alpha).into(),
-            foreground_border_width: 0.0,
-            foreground_border_color: Color::TRANSPARENT,
+        container::Style {
+            background: Some(bg.into()),
+            border: Border {
+                color: tokens.border,
+                width: 0.5,
+                radius: Radius::from(0.0),
+            },
             text_color: Some(tokens.text),
-            border_radius: None,
-            padding_ratio: 0.2,
+            ..Default::default()
         }
     }
 }
@@ -372,7 +354,7 @@ pub fn tooltip_style(tokens: PaletteTokens) -> impl Fn(&Theme) -> container::Sty
         border: Border {
             color: tokens.border_strong,
             width: 1.0,
-            radius: Radius::from(RADIUS_CONTROL),
+            radius: Radius::from(6.0),
         },
         shadow: Shadow {
             color: Color {
@@ -402,7 +384,7 @@ pub fn modal_surface_style(tokens: PaletteTokens) -> impl Fn(&Theme) -> containe
         border: Border {
             color: tokens.border_strong,
             width: 1.0,
-            radius: Radius::from(RADIUS_CARD),
+            radius: Radius::from(8.0),
         },
         shadow: Shadow {
             color: Color {
@@ -438,7 +420,7 @@ pub fn primary_button_style(
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 1.0,
-                radius: Radius::from(RADIUS_CONTROL),
+                radius: Radius::from(4.0),
             },
             shadow: Shadow::default(),
             snap: true,
@@ -466,7 +448,7 @@ pub fn secondary_button_style(
             border: Border {
                 color: border_c,
                 width: 1.0,
-                radius: Radius::from(RADIUS_CONTROL),
+                radius: Radius::from(4.0),
             },
             shadow: Shadow::default(),
             snap: true,
@@ -502,7 +484,7 @@ pub fn danger_button_style(
             border: Border {
                 color: border_c,
                 width: 1.0,
-                radius: Radius::from(RADIUS_CONTROL),
+                radius: Radius::from(4.0),
             },
             shadow: Shadow::default(),
             snap: true,
@@ -526,71 +508,8 @@ pub fn icon_button_style(
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 1.0,
-                radius: Radius::from(RADIUS_CONTROL),
+                radius: Radius::from(4.0),
             },
-            shadow: Shadow::default(),
-            snap: true,
-        }
-    }
-}
-
-/// Hervorgehobene Karte in der Akzentfarbe. Höchstens eine pro Seite.
-pub fn highlight_card_style(tokens: PaletteTokens) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(tokens.accent.into()),
-        border: border::rounded(RADIUS_CARD),
-        text_color: Some(tokens.accent_fg),
-        ..Default::default()
-    }
-}
-
-/// Knopf auf der hervorgehobenen Karte (umgekehrte Farben).
-pub fn on_highlight_button_style(
-    tokens: PaletteTokens,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| button::Style {
-        background: Some(
-            tokens
-                .accent_fg
-                .scale_alpha(match status {
-                    button::Status::Hovered => 0.88,
-                    button::Status::Pressed => 0.76,
-                    button::Status::Active | button::Status::Disabled => 1.0,
-                })
-                .into(),
-        ),
-        text_color: tokens.accent,
-        border: border::rounded(RADIUS_CONTROL),
-        shadow: Shadow::default(),
-        snap: true,
-    }
-}
-
-/// Rahmen um eine Gruppe von Umschaltern.
-pub fn segment_group_style(tokens: PaletteTokens) -> impl Fn(&Theme) -> container::Style {
-    move |_| container::Style {
-        background: Some(tokens.surface_subtle.into()),
-        border: border::rounded(RADIUS_CONTROL + 2.0).width(1.0).color(tokens.border),
-        ..Default::default()
-    }
-}
-
-/// Einzelner Umschalter, der gewählte ist gefüllt.
-pub fn segment_style(
-    tokens: PaletteTokens,
-    active: bool,
-) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |_, status| {
-        let (background, text_color) = match (active, status) {
-            (true, _) => (tokens.accent, tokens.accent_fg),
-            (false, button::Status::Hovered) => (tokens.surface_hover, tokens.text),
-            (false, button::Status::Pressed) => (tokens.surface_pressed, tokens.text),
-            (false, _) => (Color::TRANSPARENT, tokens.text_muted),
-        };
-        button::Style {
-            background: Some(background.into()),
-            text_color,
-            border: border::rounded(RADIUS_CONTROL),
             shadow: Shadow::default(),
             snap: true,
         }
@@ -622,7 +541,7 @@ pub fn nav_button_style(
 ) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let (bg, fg) = if active {
-            (tokens.surface_subtle, tokens.accent)
+            (tokens.accent_soft, tokens.accent)
         } else {
             match status {
                 button::Status::Active => (Color::TRANSPARENT, tokens.text),
@@ -637,7 +556,7 @@ pub fn nav_button_style(
             border: Border {
                 color: Color::TRANSPARENT,
                 width: 0.0,
-                radius: Radius::from(RADIUS_CONTROL),
+                radius: Radius::from(5.0),
             },
             shadow: Shadow::default(),
             snap: true,
@@ -672,7 +591,7 @@ pub fn chip_button_style(
             border: Border {
                 color: border_c,
                 width: 1.0,
-                radius: Radius::from(RADIUS_CONTROL),
+                radius: Radius::from(4.0),
             },
             shadow: Shadow::default(),
             snap: true,
@@ -699,7 +618,7 @@ pub fn text_input_style(
             border: Border {
                 color: border_c,
                 width: 1.0,
-                radius: Radius::from(RADIUS_CONTROL),
+                radius: Radius::from(4.0),
             },
             icon: tokens.text_muted,
             placeholder: tokens.text_muted.scale_alpha(0.75),
@@ -730,7 +649,7 @@ pub fn pick_list_style(
             border: Border {
                 color: border_c,
                 width: 1.0,
-                radius: Radius::from(RADIUS_CONTROL),
+                radius: Radius::from(4.0),
             },
         }
     }
@@ -742,7 +661,7 @@ pub fn menu_style(tokens: PaletteTokens) -> impl Fn(&Theme) -> menu::Style {
         border: Border {
             color: tokens.border_strong,
             width: 1.0,
-            radius: Radius::from(RADIUS_CONTROL),
+            radius: Radius::from(5.0),
         },
         text_color: tokens.text,
         selected_text_color: tokens.accent_fg,
@@ -794,7 +713,7 @@ pub fn checkbox_style(
                     tokens.border_strong
                 },
                 width: 1.0,
-                radius: Radius::from(5.0),
+                radius: Radius::from(3.5),
             },
             text_color: Some(if disabled {
                 tokens.text_muted

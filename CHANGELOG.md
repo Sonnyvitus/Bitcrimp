@@ -4,6 +4,15 @@ All notable changes to **Bitcrimp** at a glance.
 
 ## [Unreleased]
 
+## [1.7.1] – 2026-12-22
+
+> The familiar look is back. The smaller files, the protection for weak scenes and all fixes from 1.7.0 stay.
+
+### 🔧 Improved
+- **Previous design restored:** The black and green redesign from 1.7.0 is gone. All pages look and work as they did in 1.6.3.
+- **Kept from 1.7.0:** Finer quality steps, protection for weak scenes, and the fixes for dropped files, retries, unsaved settings and disc folders.
+- **Invalid numbers:** If a settings field does not contain a valid number, saving now stops with a message.
+
 ## [1.7.0] – 2026-12-22
 
 > A completely new look, slightly smaller files at the same quality target, and protection for single weak scenes.

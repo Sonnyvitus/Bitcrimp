@@ -1,18 +1,15 @@
 use iced::border::Radius;
-use iced::widget::{Column, Space, button, column, container, row, stack, text};
+use iced::widget::{Column, Space, button, column, container, row, text};
 use iced::{Alignment, Border, Element, Length};
 
-use crate::models::AppLanguage;
-use crate::ui::i18n::pick;
+use crate::models::{AppLanguage, SchedulerState};
+use crate::ui::i18n::{format_scheduler_state, pick};
 use crate::ui::icons::{Icon, render_icon};
 use crate::ui::theme::{
-    PaletteTokens, RADIUS_CONTROL, chip_button_style, icon_button_style, nav_button_style,
-    sidebar_style,
+    MONO_FONT, PaletteTokens, Tone, badge_style, chip_button_style, divider_style,
+    icon_button_style, nav_button_style, sidebar_style,
 };
-use crate::ui::widgets::{logo_mark, tooltip_wrap};
-
-/// Breite der Leiste, damit Seiten ihren verfügbaren Platz berechnen können.
-pub const SIDEBAR_WIDTH: f32 = 96.0;
+use crate::ui::widgets::tooltip_wrap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NavSection {
@@ -35,164 +32,188 @@ pub fn view<'a>(
     version: &'a str,
     dry_run: bool,
     queue_open_count: i64,
+    scheduler_state: SchedulerState,
     update_available: bool,
     language: AppLanguage,
     tokens: PaletteTokens,
 ) -> Element<'a, SidebarMsg> {
+    let header = container(
+        row![
+            column![
+                text("Bitcrimp").size(15).color(tokens.text),
+                text(format!(
+                    "v{version} · {}",
+                    format_scheduler_state(scheduler_state, language)
+                ))
+                .size(11)
+                .font(MONO_FONT)
+                .color(tokens.text_muted),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            tooltip_wrap(
+                button(render_icon(Icon::ScrollText, 14.0, tokens.text_muted))
+                    .padding(5)
+                    .style(icon_button_style(tokens))
+                    .on_press(SidebarMsg::OpenChangelog),
+                pick(
+                    language,
+                    "Changelog / Was ist neu anzeigen",
+                    "Show changelog / What's new"
+                ),
+                tokens,
+            ),
+        ]
+        .align_y(Alignment::Center)
+        .spacing(6),
+    )
+    .padding([12, 14]);
+
     let nav_items: &[(NavSection, &str, Icon)] = &[
+        (NavSection::Dashboard, "Dashboard", Icon::Activity),
         (
-            NavSection::Dashboard,
-            pick(language, "Übersicht", "Overview"),
-            Icon::Dashboard,
+            NavSection::Queue,
+            pick(language, "Warteschlange", "Queue"),
+            Icon::ListOrdered,
         ),
-        (NavSection::Queue, pick(language, "Liste", "Queue"), Icon::ListOrdered),
-        (NavSection::History, pick(language, "Verlauf", "History"), Icon::History),
-        (NavSection::Pipeline, pick(language, "Ablauf", "Workflow"), Icon::Workflow),
-        (NavSection::Settings, pick(language, "Optionen", "Settings"), Icon::Settings),
+        (
+            NavSection::History,
+            pick(language, "Verlauf & Statistik", "History & Stats"),
+            Icon::History,
+        ),
+        (
+            NavSection::Pipeline,
+            pick(language, "Ablauf & Logik", "Workflow & Logic"),
+            Icon::Workflow,
+        ),
+        (
+            NavSection::Settings,
+            pick(language, "Einstellungen & Updates", "Settings & Updates"),
+            Icon::Settings,
+        ),
     ];
 
-    let mut nav_col = Column::new().spacing(4).width(Length::Fill);
+    let mut nav_col = Column::new().spacing(3).padding(8);
     for &(sec, label, icon) in nav_items {
         let is_active = sec == active_section;
-        let icon_color = if is_active { tokens.accent } else { tokens.text_muted };
-
-        // Zähler bzw. Update-Punkt sitzen rechts oben am Symbol.
-        let marker: Option<Element<'a, SidebarMsg>> = match sec {
-            NavSection::Queue if queue_open_count > 0 => Some(
-                container(
-                    text(if queue_open_count > 999 {
-                        "999+".to_string()
-                    } else {
-                        queue_open_count.to_string()
-                    })
-                    .size(11)
-                    .color(tokens.text),
-                )
-                .padding([0, 5])
-                .style(move |_| container::Style {
-                    background: Some(tokens.surface_pressed.into()),
-                    border: Border {
-                        radius: Radius::from(8.0),
-                        ..Border::default()
-                    },
-                    ..Default::default()
-                })
-                .into(),
-            ),
-            NavSection::Settings if update_available => Some(
-                container(Space::new().width(8).height(8))
-                    .style(move |_| container::Style {
-                        background: Some(tokens.accent.into()),
-                        border: Border {
-                            radius: Radius::from(4.0),
-                            ..Border::default()
-                        },
-                        ..Default::default()
-                    })
-                    .into(),
-            ),
-            _ => None,
+        let icon_color = if is_active {
+            tokens.accent
+        } else {
+            tokens.text_muted
         };
 
-        let content = column![
-            render_icon(icon, 20.0, icon_color),
-            text(label).size(12).color(if is_active { tokens.accent } else { tokens.text_muted }),
+        let mut content = row![
+            render_icon(icon, 15.0, icon_color),
+            text(label).size(13),
+            Space::new().width(Length::Fill),
         ]
-        .spacing(6)
-        .width(Length::Fill)
-        .align_x(Alignment::Center);
+        .spacing(9)
+        .align_y(Alignment::Center);
+
+        if sec == NavSection::Queue && queue_open_count > 0 {
+            content = content.push(
+                container(
+                    text(queue_open_count.to_string())
+                        .size(10)
+                        .font(MONO_FONT)
+                        .color(tokens.text_muted),
+                )
+                .padding([2, 6])
+                .style(badge_style(tokens, Tone::Neutral)),
+            );
+        }
+
+        if sec == NavSection::Settings && update_available {
+            content = content.push(
+                container(Space::new().width(7).height(7)).style(move |_| container::Style {
+                    background: Some(tokens.accent.into()),
+                    border: Border {
+                        color: tokens.accent,
+                        width: 0.0,
+                        radius: Radius::from(4.0),
+                    },
+                    ..Default::default()
+                }),
+            );
+        }
 
         let btn = button(content)
             .width(Length::Fill)
-            .padding([11, 4])
+            .padding([8, 10])
             .style(nav_button_style(tokens, is_active))
             .on_press(SidebarMsg::Select(sec));
 
-        nav_col = nav_col.push(match marker {
-            Some(marker) => Element::from(stack![
-                btn,
-                container(marker)
-                    .width(Length::Fill)
-                    .align_x(Alignment::End)
-                    .padding([6, 8]),
-            ]),
-            None => btn.into(),
-        });
+        nav_col = nav_col.push(btn);
     }
 
-    let lang_btn = |label: &'static str, value: AppLanguage| {
-        button(text(label).size(12))
-            .padding([4, 7])
-            .style(chip_button_style(tokens, language == value))
-            .on_press(SidebarMsg::ChangeLanguage(value))
-    };
+    let lang_switch = row![
+        text(pick(language, "Sprache", "Language"))
+            .size(11)
+            .color(tokens.text_muted),
+        Space::new().width(Length::Fill),
+        row![
+            button(text("DE").size(11))
+                .padding([3, 8])
+                .style(chip_button_style(tokens, language == AppLanguage::De))
+                .on_press(SidebarMsg::ChangeLanguage(AppLanguage::De)),
+            button(text("EN").size(11))
+                .padding([3, 8])
+                .style(chip_button_style(tokens, language == AppLanguage::En))
+                .on_press(SidebarMsg::ChangeLanguage(AppLanguage::En)),
+        ]
+        .spacing(4),
+    ]
+    .align_y(Alignment::Center);
 
-    let (mode_icon, mode_color, mode_label, mode_tip) = if dry_run {
+    let (sec_icon, sec_color, sec_title, sec_sub, sec_tone) = if dry_run {
         (
             Icon::ShieldCheck,
-            tokens.status_ok,
-            pick(language, "Testmodus", "Dry run"),
-            pick(
-                language,
-                "Testmodus: Originale bleiben unberührt.",
-                "Dry-run mode: originals stay untouched.",
-            ),
+            tokens.status_warn,
+            pick(language, "Testmodus aktiv", "Dry-Run active"),
+            pick(language, "Originale bleiben unberührt", "Originals stay untouched"),
+            Tone::Warn,
         )
     } else {
         (
             Icon::ShieldAlert,
-            tokens.status_warn,
-            pick(language, "Ersetzen", "Replace"),
-            pick(
-                language,
-                "Ersetzen aktiv: Nach erfolgreicher Prüfung wird das Original gelöscht.",
-                "Replace mode: the original is deleted after successful verification.",
-            ),
+            tokens.status_ok,
+            pick(language, "Ersetzen aktiv", "Replace active"),
+            pick(language, "Originale werden ersetzt", "Originals will be replaced"),
+            Tone::Ok,
         )
     };
-    let mode = tooltip_wrap(
-        column![
-            render_icon(mode_icon, 18.0, mode_color),
-            text(mode_label).size(12).color(mode_color),
-        ]
-        .spacing(4)
-        .width(Length::Fill)
-        .align_x(Alignment::Center),
-        mode_tip,
-        tokens,
-    );
 
-    let changelog = tooltip_wrap(
-        button(text(format!("v{version}")).size(12))
-            .padding([4, 8])
-            .style(icon_button_style(tokens))
-            .on_press(SidebarMsg::OpenChangelog),
-        pick(language, "Was ist neu?", "What's new?"),
-        tokens,
-    );
+    let safety_card = container(
+        row![
+            render_icon(sec_icon, 16.0, sec_color),
+            column![
+                text(sec_title).size(12).color(sec_color),
+                text(sec_sub).size(11).color(tokens.text_muted),
+            ]
+            .spacing(2),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .width(Length::Fill)
+    .padding([8, 10])
+    .style(badge_style(tokens, sec_tone));
+
+    let footer = container(column![lang_switch, safety_card].spacing(10)).padding(12);
 
     container(
         column![
-            container(logo_mark(38.0, tokens))
-                .width(Length::Fill)
-                .align_x(Alignment::Center)
-                .padding(iced::Padding::ZERO.top(4).bottom(12)),
+            header,
+            container(Space::new().width(Length::Fill).height(1)).style(divider_style(tokens)),
             nav_col,
             Space::new().height(Length::Fill),
-            mode,
-            row![lang_btn("DE", AppLanguage::De), lang_btn("EN", AppLanguage::En)].spacing(4),
-            changelog,
+            container(Space::new().width(Length::Fill).height(1)).style(divider_style(tokens)),
+            footer,
         ]
-        .spacing(12)
-        .align_x(Alignment::Center)
         .height(Length::Fill),
     )
-    .width(Length::Fixed(SIDEBAR_WIDTH))
+    .width(Length::Fixed(226.0))
     .height(Length::Fill)
-    .padding([14, 10])
     .style(sidebar_style(tokens))
     .into()
 }
-
-/// Radius der Navigationsknöpfe, passend zu den übrigen Bedienelementen.
-pub const NAV_RADIUS: f32 = RADIUS_CONTROL;

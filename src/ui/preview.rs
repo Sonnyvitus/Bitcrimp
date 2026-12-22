@@ -233,7 +233,6 @@ fn shoot(app: &mut BitcrimpApp, name: &str, width: f32, height: f32) {
     let Ok(dir) = std::env::var("BITCRIMP_PREVIEW_DIR") else {
         return;
     };
-    app.window_width = width;
     let settings = Settings {
         default_font: UI_FONT,
         ..Settings::default()

@@ -1,268 +1,535 @@
-use iced::widget::{Column, Space, column, container, row, text};
-use iced::{Alignment, Color, Element, Length};
+use iced::widget::{Column, Row, Space, button, column, container, row, text};
+use iced::{Alignment, Element, Length};
 
 use crate::models::{
-    AppLanguage, AppSettings, AudioMode, EncoderBackend, QualityMetric, SmartAudioSurround,
+    AppLanguage, AppSettings, AudioMode, EncoderBackend, EncoderProfile, OutputFormat,
+    QualityMetric, SmartAudioSurround, VideoCodec,
 };
+use crate::ui::charts::pipeline_flow_chart;
 use crate::ui::i18n::{format_decimal, pick};
-use crate::ui::icons::Icon;
+use crate::ui::icons::{Icon, render_icon};
 use crate::ui::theme::{
-    CARD_GAP, PaletteTokens, RADIUS_CONTROL, STRONG_FONT, TEXT_BODY, card_style,
-    secondary_button_style,
+    MONO_FONT, PaletteTokens, Tone, banner_style, card_style,
+    secondary_button_style, subtle_card_style,
 };
-use crate::ui::widgets::{action_button, divider, equal_row, heading, muted, page_header};
+use crate::ui::widgets::badge;
 
 #[derive(Debug, Clone)]
 pub enum PipelineMsg {
     OpenSettings,
 }
 
-/// Erklärt in einfachen Worten, was mit einem Video passiert, mit den Werten aus den Optionen.
 pub fn view<'a>(
     settings: &'a AppSettings,
-    width: f32,
     lang: AppLanguage,
     tokens: PaletteTokens,
 ) -> Element<'a, PipelineMsg> {
-    let percent = |v: f64| match lang {
-        AppLanguage::De => format!("{} %", format_decimal(v, 0, lang)),
-        AppLanguage::En => format!("{}%", format_decimal(v, 0, lang)),
+    let metric_label = match settings.quality_metric {
+        QualityMetric::Vmaf => "VMAF",
+        QualityMetric::Xpsnr => "XPSNR",
     };
-    let target = match settings.quality_metric {
-        QualityMetric::Vmaf => format!("VMAF {}", format_decimal(settings.vmaf_target, 1, lang)),
-        QualityMetric::Xpsnr => {
-            format!("XPSNR {}", format_decimal(settings.xpsnr_target, 1, lang))
-        }
+    let metric_target = match settings.quality_metric {
+        QualityMetric::Vmaf => format_decimal(settings.vmaf_target, 1, lang),
+        QualityMetric::Xpsnr => format_decimal(settings.xpsnr_target, 1, lang),
     };
-    let min_savings = percent(settings.min_savings_percent);
-    let codec = settings.video_codec.display_label();
-    let backend = match settings.encoder_backend {
-        EncoderBackend::Auto => pick(lang, "schnellste Hardware", "fastest hardware"),
-        EncoderBackend::Nvenc => "NVIDIA",
-        EncoderBackend::Qsv => "Intel",
-        EncoderBackend::Amf => "AMD",
-        EncoderBackend::Cpu => pick(lang, "Prozessor", "processor"),
+    let max_encoded_pct = (100.0 - settings.min_savings_percent).max(10.0);
+    let min_save_str = format_decimal(settings.min_savings_percent, 0, lang);
+
+    let codec_label = settings.video_codec.display_label();
+    let backend_label = match settings.encoder_backend {
+        EncoderBackend::Auto => pick(lang, "Automatisch (GPU/CPU)", "Automatic (GPU/CPU)"),
+        EncoderBackend::Nvenc => "NVIDIA NVENC",
+        EncoderBackend::Qsv => "Intel QSV",
+        EncoderBackend::Amf => "AMD AMF",
+        EncoderBackend::Cpu => "CPU (Software)",
     };
-    let audio = match (settings.audio_mode, settings.smart_audio_surround) {
-        (AudioMode::Auto, SmartAudioSurround::Copy) => {
-            pick(lang, "Surround bleibt", "surround stays")
-        }
-        (AudioMode::Auto, SmartAudioSurround::Opus) => {
-            pick(lang, "Surround als Opus", "surround as Opus")
-        }
-        (AudioMode::Passthrough, _) => pick(lang, "Ton unverändert", "audio unchanged"),
-        (AudioMode::Opus96, _) => pick(lang, "Ton klein in Stereo", "small stereo audio"),
-    };
-    let skipped = if settings.skip_codecs.is_empty() {
-        "AV1, HEVC".to_string()
+    let bit_label = if settings.video_codec.supports_10bit() {
+        "10-Bit"
     } else {
-        settings.skip_codecs.join(", ").to_uppercase()
+        "8-Bit"
+    };
+    let profile_label = match settings.encoder_profile {
+        EncoderProfile::Uhq => "UHQ",
+        EncoderProfile::Hq => "HQ",
+    };
+    let container_label = match settings.output_format {
+        OutputFormat::Mkv => "MKV",
+        OutputFormat::Mp4 => "MP4",
+    };
+    let audio_label = match settings.audio_mode {
+        AudioMode::Auto => {
+            if settings.smart_audio_surround == SmartAudioSurround::Copy {
+                pick(lang, "Smart (5.1 Kopie)", "Smart (5.1 Copy)")
+            } else {
+                pick(lang, "Smart (Opus)", "Smart (Opus)")
+            }
+        }
+        AudioMode::Opus96 => "Opus 96k",
+        AudioMode::Passthrough => "Passthrough",
     };
 
-    // Titel, Erklärung, Wert aus den Optionen
-    let steps: [(&str, &str, String); 6] = [
-        (
-            pick(lang, "Ansehen", "Look"),
-            pick(
-                lang,
-                "Bitcrimp liest Codec, Auflösung, Länge und Tonspuren. Videos, die schon sparsam sind, überspringt es sofort.",
-                "Bitcrimp reads codec, resolution, length and audio tracks. Videos that are already efficient are skipped right away.",
-            ),
-            format!("{} {skipped}", pick(lang, "Überspringt", "Skips")),
-        ),
-        (
-            pick(lang, "Stichproben testen", "Test samples"),
-            pick(
-                lang,
-                "Kurze Ausschnitte werden mit verschiedenen Stärken kodiert und mit dem Original verglichen. Das läuft im Arbeitsspeicher.",
-                "Short clips are encoded at different strengths and compared with the original. This happens in memory.",
-            ),
-            format!("{} {target}", pick(lang, "Ziel", "Target")),
-        ),
-        (
-            pick(lang, "Entscheiden", "Decide"),
-            pick(
-                lang,
-                "Bitcrimp nimmt die kleinste Datei, die das Ziel noch erreicht. Lohnt es sich nicht, bleibt das Original.",
-                "Bitcrimp takes the smallest file that still reaches the target. If it is not worth it, the original stays.",
-            ),
-            format!("{} {min_savings}", pick(lang, "Spart mindestens", "Saves at least")),
-        ),
-        (
-            pick(lang, "Kodieren", "Encode"),
-            pick(
-                lang,
-                "Erst jetzt wird das ganze Video verarbeitet. Tonspuren, Untertitel und Kapitel kommen mit.",
-                "Only now is the whole video processed. Audio tracks, subtitles and chapters come along.",
-            ),
-            format!("{codec}, {backend}, {audio}"),
-        ),
-        (
-            pick(lang, "Prüfen", "Check"),
-            pick(
-                lang,
-                "Stimmen Länge, Videoende, Tonspuren und Größe? Wenn etwas nicht passt, wird die neue Datei verworfen.",
-                "Do length, end of video, audio tracks and size match? If anything is off, the new file is thrown away.",
-            ),
-            pick(lang, "Original bleibt bis zum Schluss", "Original stays until the end").to_string(),
-        ),
-        if settings.dry_run {
-            (
-                pick(lang, "Ablegen", "Store"),
-                pick(
-                    lang,
-                    "Die neue Datei wird zusätzlich gespeichert. So kannst Du in Ruhe vergleichen.",
-                    "The new file is stored in addition, so you can compare at your leisure.",
-                ),
-                pick(lang, "Testmodus, nichts wird gelöscht", "Dry run, nothing is deleted")
-                    .to_string(),
-            )
+    let lang_filter_label = {
+        let mut parts = Vec::new();
+        if !settings.keep_audio_languages.is_empty() {
+            parts.push(format!(
+                "Audio: {}",
+                settings.keep_audio_languages.join(",")
+            ));
+        }
+        if !settings.keep_subtitle_languages.is_empty() {
+            parts.push(format!(
+                "Subs: {}",
+                settings.keep_subtitle_languages.join(",")
+            ));
+        }
+        if parts.is_empty() {
+            String::new()
         } else {
-            (
-                pick(lang, "Ersetzen", "Replace"),
-                pick(
-                    lang,
-                    "Die neue Datei nimmt den Platz des Originals ein. Erst danach wird das Original gelöscht.",
-                    "The new file takes the place of the original. Only then is the original deleted.",
-                ),
-                pick(lang, "Ersetzen ist aktiv", "Replace mode is active").to_string(),
-            )
-        },
-    ];
+            format!(" · {}", parts.join(" · "))
+        }
+    };
 
-    let mut page = Column::new().spacing(CARD_GAP).push(page_header(
-        pick(lang, "So arbeitet Bitcrimp", "How Bitcrimp works"),
-        muted(
-            pick(
-                lang,
-                "Sechs Schritte für jedes Video, mit Deinen Einstellungen.",
-                "Six steps for every video, using your settings.",
-            ),
-            tokens,
-        ),
-        action_button(Icon::Settings, pick(lang, "Optionen", "Settings"), tokens.text)
+    let hdr_label = if settings.preserve_hdr_metadata {
+        pick(lang, "HDR-Erhalt aktiv", "HDR preservation on")
+    } else {
+        pick(lang, "HDR-Erhalt aus", "HDR preservation off")
+    };
+
+    let skip_str = if settings.skip_codecs.is_empty() {
+        "av1, hevc".to_string()
+    } else {
+        settings.skip_codecs.join(", ")
+    };
+
+    let header = container(
+        row![
+            column![
+                text(pick(
+                    lang,
+                    "Ablauf & Logik – So arbeitet Bitcrimp",
+                    "Workflow & Logic – How Bitcrimp Works"
+                ))
+                .size(16)
+                .color(tokens.text),
+                text(pick(
+                    lang,
+                    "Vereinfachte Übersicht, wie aus jedem Video die beste Qualität bei hoher Platzersparnis ermittelt wird – live mit deinen Einstellungen.",
+                    "Simplified overview of how Bitcrimp finds maximum quality with high space savings for each video – live with your settings."
+                ))
+                .size(12)
+                .color(tokens.text_muted),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            button(
+                row![
+                    render_icon(Icon::Settings, 13.0, tokens.text),
+                    text(pick(lang, "Einstellungen anpassen", "Adjust Settings")).size(12),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .padding([6, 12])
             .style(secondary_button_style(tokens))
             .on_press(PipelineMsg::OpenSettings),
-        tokens,
-    ));
-
-    let columns = if width >= 1000.0 { 3 } else { 2 };
-    for (line, chunk) in steps.chunks(columns).enumerate() {
-        page = page.push(equal_row(
-            0.0,
-            chunk
-                .iter()
-                .enumerate()
-                .map(|(i, step)| (step_card(line * columns + i + 1, step, tokens), 1))
-                .collect(),
-        ));
-    }
-
-    let why = container(
-        column![
-            heading(
-                pick(lang, "Warum nicht einfach ein fester Wert?", "Why not just a fixed value?"),
-                tokens
-            ),
-            text(match lang {
-                AppLanguage::De => format!(
-                    "Jedes Video ist anders. Ein Zeichentrickfilm lässt sich stark verkleinern, ein körniger Actionfilm viel weniger. Mit einem festen Wert wäre das eine Video unnötig groß und das andere matschig. Darum misst Bitcrimp jedes Video einzeln und hält überall dasselbe Ziel ein: {target}."
-                ),
-                AppLanguage::En => format!(
-                    "Every video is different. A cartoon can be shrunk a lot, a grainy action movie much less. With one fixed value, one video would be needlessly large and the other blurry. That is why Bitcrimp measures every video and keeps the same target everywhere: {target}."
-                ),
-            })
-            .size(TEXT_BODY)
-            .color(tokens.text_muted),
         ]
-        .spacing(8),
+        .spacing(12)
+        .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .height(Length::Fill)
-    .padding(18)
+    .padding([12, 16])
     .style(card_style(tokens));
 
-    let (saves, stays) = (tokens.accent, tokens.status_warn);
-    let examples: [(&str, String, Color); 4] = [
-        (
-            pick(lang, "Älterer Film in H.264, 12 GB", "Older H.264 movie, 12 GB"),
-            pick(lang, "wird etwa 4 GB", "becomes about 4 GB").to_string(),
-            saves,
-        ),
-        (
-            pick(lang, "Körniger Film in 4K, 25 GB", "Grainy 4K movie, 25 GB"),
-            pick(lang, "wird etwa 17 GB", "becomes about 17 GB").to_string(),
-            saves,
-        ),
-        (
-            pick(lang, "Schon sparsames Video, 2 GB", "Already efficient video, 2 GB"),
-            match lang {
-                AppLanguage::De => format!("spart unter {min_savings}, bleibt"),
-                AppLanguage::En => format!("saves under {min_savings}, stays"),
-            },
-            stays,
-        ),
-        (
-            pick(lang, "Alte, kleine AVI-Datei", "Old, small AVI file"),
-            pick(lang, "würde größer, bleibt", "would grow, stays").to_string(),
-            stays,
-        ),
-    ];
-    let mut list = Column::new()
-        .push(heading(pick(lang, "Typische Beispiele", "Typical examples"), tokens))
-        .push(Space::new().height(8));
-    for (source, result, color) in examples {
-        list = list.push(divider(tokens)).push(
-            row![
-                text(source).size(TEXT_BODY).color(tokens.text).width(Length::Fill),
-                text(result).size(TEXT_BODY).color(color),
-            ]
-            .spacing(12)
-            .padding([9, 0]),
-        );
-    }
-    let examples = container(list)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .padding(18)
-        .style(card_style(tokens));
-
-    page.push(equal_row(0.0, vec![(why.into(), 1), (examples.into(), 1)]))
-        .into()
-}
-
-fn step_card<'a>(
-    number: usize,
-    (title, explanation, value): &(&'a str, &'a str, String),
-    tokens: PaletteTokens,
-) -> Element<'a, PipelineMsg> {
-    let badge = container(
-        text(number.to_string())
-            .size(TEXT_BODY)
-            .font(STRONG_FONT)
-            .color(tokens.accent),
-    )
-    .center_x(28)
-    .center_y(28)
-    .style(move |_| container::Style {
-        background: Some(tokens.accent_soft.into()),
-        border: iced::border::rounded(RADIUS_CONTROL),
-        ..Default::default()
-    });
-    container(
+    // Visuelles Flussdiagramm
+    let flow_card = container(
         column![
-            row![badge, heading(*title, tokens)]
-                .spacing(12)
-                .align_y(Alignment::Center),
-            muted(*explanation, tokens),
-            Space::new().height(Length::Fill),
-            text(value.clone()).size(TEXT_BODY).color(tokens.accent),
+            text(pick(lang, "PIPELINE-ÜBERSICHT", "PIPELINE OVERVIEW"))
+                .size(11)
+                .color(tokens.text_muted),
+            pipeline_flow_chart(settings, lang, tokens),
         ]
-        .spacing(12),
+        .spacing(6),
     )
     .width(Length::Fill)
-    .height(Length::Fill)
-    .padding(18)
-    .style(card_style(tokens))
-    .into()
+    .padding([12, 14])
+    .style(card_style(tokens));
+
+    // Kernprinzip
+    let core_card = container(
+        row![
+            render_icon(Icon::ShieldCheck, 16.0, tokens.accent),
+            column![
+                text(pick(
+                    lang,
+                    "DAS KERNPRINZIP: QUALITÄTSZIEL STATT BLINDEM CQ-WERT",
+                    "CORE PRINCIPLE: QUALITY TARGET INSTEAD OF BLIND CQ GUESSING"
+                ))
+                .size(11)
+                .color(tokens.text_muted),
+                text(pick(
+                    lang,
+                    "Jeder Film verhält sich anders: Ein sauberer Animationsfilm lässt sich extrem stark komprimieren, ein körniger Actionfilm braucht dagegen mehr Datenrate. Ein fester CQ-Wert wäre deshalb beim einen Video unnötig groß und beim nächsten sichtbar matschig.",
+                    "Every video behaves differently: a clean animated film compresses heavily, while grainy live action needs more bitrate. A fixed CQ would waste space on one file and blur details on the next."
+                ))
+                .size(12)
+                .color(tokens.text),
+                text(match lang {
+                    AppLanguage::De => format!(
+                        "Darum zieht Bitcrimp vor dem Kopieren der großen Datei zuerst nur 3–5 kurze Stichproben (8–10 s) direkt in deinen Arbeitsspeicher (RAM) und sucht dort mit 0 Bytes SSD-Schreiblast genau den sparsamsten CQ-Wert, der dein Qualitätsziel {metric_label} ≥ {metric_target} noch hält. Würde die fertige Datei größer als {max_encoded_pct:.0} % des Originals werden (also weniger als {min_save_str} % sparen), bricht Bitcrimp sofort im RAM ab – ohne die große Datei je auf die SSD zu kopieren."
+                    ),
+                    AppLanguage::En => format!(
+                        "That is why Bitcrimp first pulls only 3–5 short samples (8–10 s) directly into system RAM before copying the full file, finding the leanest CQ value that still meets {metric_label} ≥ {metric_target} with 0 bytes written to SSD. If the predicted output exceeds {max_encoded_pct:.0}% of the original (saving less than {min_save_str}%), Bitcrimp skips immediately in RAM without ever copying the large file."
+                    ),
+                })
+                .size(12)
+                .color(tokens.text),
+            ]
+            .spacing(6),
+        ]
+        .spacing(10),
+    )
+    .width(Length::Fill)
+    .padding(14)
+    .style(card_style(tokens));
+
+    // 6-Schritte-Grid (2 Zeilen à 3 Karten)
+    let steps = [
+        (
+            1,
+            pick(lang, "Schnell-Einreihen & Just-in-Time-Scan", "Fast Enqueue & Just-in-Time Scan"),
+            pick(
+                lang,
+                "Beim Ordner-Hinzufügen werden alle Videos sofort ohne Wartezeit eingereiht. Erst direkt vor dem Start prüft ffprobe Codec, Auflösung, Dauer, HDR-Farbraum und Tonspuren.",
+                "When adding folders, all videos are queued immediately without waiting. Only right before encoding does ffprobe check codec, resolution, duration, HDR color space, and audio tracks."
+            ),
+            format!(
+                "{}: {skip_str}",
+                pick(lang, "Überspringt sofort", "Skips immediately")
+            ),
+        ),
+        (
+            2,
+            pick(lang, "Sample-First-Qualitätsmessung im RAM", "Sample-First Quality Search in RAM"),
+            pick(
+                lang,
+                "Zieht vorab nur 3–5 kurze Ausschnitte (8–10 s) direkt in den System-RAM, prüft Halbbilder (idet) und testet CQ/VMAF/XPSNR komplett über Pipes im RAM – 0 Bytes SSD-Schreiblast für verworfene Messungen oder übersprungene Videos.",
+                "Extracts only 3–5 short clips (8–10 s) into system RAM first, runs interlace detection (idet), and evaluates CQ/VMAF/XPSNR entirely via in-memory pipes – 0 bytes written to SSD for discarded tests or skipped videos."
+            ),
+            format!(
+                "{metric_label} ≥ {metric_target} · ≥ {min_save_str}% {}",
+                pick(lang, "Ersparnis (im RAM)", "savings (in RAM)")
+            ),
+        ),
+        (
+            3,
+            pick(lang, "RAM-Quellpuffer & Laufwerksschutz", "RAM Source Buffer & Storage Guard"),
+            pick(
+                lang,
+                "Erst nach bestandener Qualitätsprüfung wird das Video unter der sequenziellen I/O-Sperre geladen. Passt die Quelle mit 8 GiB Sicherheitsreserve in den freien System-RAM, wird sie direkt aus dem RAM kodiert – sonst greift automatisch der SSD-Fallback mit Single-Pass-Remux.",
+                "Only after passing quality analysis is the full video loaded under the sequential I/O lock. If the source fits into free system RAM with an 8 GiB safety reserve, it encodes directly from RAM – otherwise the SSD fallback with single-pass remux takes over."
+            ),
+            format!(
+                "{} → {}",
+                pick(lang, "Dynamischer RAM-Puffer (≥ 8 GiB frei)", "Dynamic RAM buffer (≥ 8 GiB free)"),
+                settings.ssd_fallback_path
+            ),
+        ),
+        (
+            4,
+            pick(lang, "Halbbild- & Container-Schutz", "Interlace & Container Protection"),
+            pick(
+                lang,
+                "Erkennt TV-Halbbilder (< 4K → bwdif), entfernt eingebettete Cover-Bilder, glättet alte Container (AVI/WMV/MPG) und wendet Sprachfilter verlustfrei direkt beim Einlesen an – ohne doppelte Schreibvorgänge.",
+                "Detects interlaced TV video (< 4K → bwdif), strips embedded cover art, remuxes legacy containers (AVI/WMV/MPG), and applies language filters losslessly on the fly without double writes."
+            ),
+            pick(lang, "bwdif < 4K · Single-Pass-Remux", "bwdif < 4K · single-pass remux").to_string(),
+        ),
+        (
+            5,
+            pick(lang, "Transcode & Smart Audio", "Transcode & Smart Audio"),
+            pick(
+                lang,
+                "Erst wenn die Stichprobe genug Ersparnis verspricht, kodiert der gewählte Hardware- oder CPU-Encoder das Video – inklusive Smart Audio und optionalem HDR-Farbraum-Erhalt.",
+                "Only after sample search confirms sufficient savings does the selected GPU or CPU encoder transcode the video – including Smart Audio and optional HDR color preservation."
+            ),
+            format!("{codec_label} · {backend_label} · {profile_label} · {audio_label}{lang_filter_label}"),
+        ),
+        (
+            6,
+            pick(lang, "Verifizierung & Auslieferung", "Verification & Delivery"),
+            pick(
+                lang,
+                "Prüft fertigen Stream, Laufzeit (max. 3 % / 5 s Toleranz) und echte Dateigröße. Erst nach bestandenem Check wird die Datei ins Zielverzeichnis gespeichert.",
+                "Checks the finished stream, duration (max 3% / 5s tolerance), and final file size. Only after passing all checks is the file saved to the destination folder."
+            ),
+            if settings.dry_run {
+                match lang {
+                    AppLanguage::De => format!(
+                        "Testmodus aktiv: .{}.{} (Original bleibt unberührt)",
+                        settings.video_codec.as_str(),
+                        settings.output_format.as_str()
+                    ),
+                    AppLanguage::En => format!(
+                        "Dry-Run active: .{}.{} (original stays untouched)",
+                        settings.video_codec.as_str(),
+                        settings.output_format.as_str()
+                    ),
+                }
+            } else {
+                match lang {
+                    AppLanguage::De => format!(
+                        "Ersetzen aktiv: *_tmp.{} + Größenvergleich -> Original ersetzen",
+                        settings.output_format.as_str()
+                    ),
+                    AppLanguage::En => format!(
+                        "Replace active: *_tmp.{} + size check -> replace original",
+                        settings.output_format.as_str()
+                    ),
+                }
+            },
+        ),
+    ];
+
+    let step_card = |(nr, title, summary, active_cfg): (i32, &str, &str, String)| {
+        container(
+            column![
+                row![
+                    badge(nr.to_string(), Tone::Accent, tokens),
+                    text(title.to_string()).size(12).color(tokens.text),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+                text(summary.to_string())
+                    .size(12)
+                    .color(tokens.text_muted),
+                Space::new().height(Length::Fill),
+                container(text(active_cfg).size(11).font(MONO_FONT).color(tokens.text))
+                    .width(Length::Fill)
+                    .padding([6, 8])
+                    .style(subtle_card_style(tokens)),
+            ]
+            .spacing(8)
+            .height(Length::Fill),
+        )
+        .width(Length::Fill)
+        .height(Length::Fixed(185.0))
+        .padding(12)
+        .style(card_style(tokens))
+    };
+
+    let grid_row1 = row![step_card(steps[0].clone()), step_card(steps[1].clone()), step_card(steps[2].clone())]
+        .spacing(12)
+        .width(Length::Fill);
+    let grid_row2 = row![step_card(steps[3].clone()), step_card(steps[4].clone()), step_card(steps[5].clone())]
+        .spacing(12)
+        .width(Length::Fill);
+
+    // 4 Praxisbeispiele
+    let examples = [
+        (
+            pick(lang, "Älterer H.264-Film (1080p, 12 GB)", "Older H.264 Movie (1080p, 12 GB)"),
+            match lang {
+                AppLanguage::De => format!("CQ 31 erreicht {metric_label} {metric_target}, geschätzte Größe ~35 % (−65 % Platz)."),
+                AppLanguage::En => format!("CQ 31 reaches {metric_label} {metric_target}, estimated size ~35% (-65% space)."),
+            },
+            pick(
+                lang,
+                "Wird mit CQ 31 kodiert → ca. 4,2 GB bei gleicher Optik.",
+                "Encoded at CQ 31 → approx. 4.2 GB with identical visual quality."
+            ).to_string(),
+            tokens.status_ok,
+        ),
+        (
+            pick(lang, "Sehr körniger 4K-HDR-Film (25 GB)", "Grainy 4K HDR Movie (25 GB)"),
+            match lang {
+                AppLanguage::De => format!("Braucht CQ 24 für {metric_label} {metric_target}, spart ~32 %. aq-strength={} & HDR halten Korn und Farben sauber.", settings.aq_strength),
+                AppLanguage::En => format!("Needs CQ 24 for {metric_label} {metric_target}, saves ~32%. aq-strength={} & HDR preserve grain and colors.", settings.aq_strength),
+            },
+            match lang {
+                AppLanguage::De => format!("Wird mit CQ 24 kodiert; max. {} 4K-Worker parallel (VRAM-Schutz).", settings.max_workers_4k),
+                AppLanguage::En => format!("Encoded at CQ 24; max {} 4K workers in parallel (VRAM guard).", settings.max_workers_4k),
+            },
+            tokens.status_ok,
+        ),
+        (
+            pick(lang, "Bereits sparsam kodiertes Video (2 GB)", "Already Efficiently Encoded Video (2 GB)"),
+            match lang {
+                AppLanguage::De => format!("Für {metric_label} {metric_target} wäre nur ~6 % Ersparnis möglich (unter Minimum von {min_save_str} %)."),
+                AppLanguage::En => format!("For {metric_label} {metric_target}, only ~6% savings possible (below your {min_save_str}% minimum)."),
+            },
+            pick(
+                lang,
+                "Kein Fehler – sofort übersprungen & auf Merkliste gesetzt (Original bleibt).",
+                "Not an error – skipped immediately & added to Skip List (original untouched)."
+            ).to_string(),
+            tokens.status_warn,
+        ),
+        (
+            pick(lang, "Stark komprimierte alte SD-.avi-Datei (450 MB)", "Heavily Compressed Old SD .avi (450 MB)"),
+            match lang {
+                AppLanguage::De => format!("Für {metric_label} {metric_target} müsste der Encoder mehr Bitrate vergeben als das Original hat (z. B. +15 % größer)."),
+                AppLanguage::En => format!("To hit {metric_label} {metric_target}, the encoder would need more bitrate than the original (e.g. +15% larger)."),
+            },
+            pick(
+                lang,
+                "Sofort nach Stichprobe abgebrochen – das Original bleibt unverändert.",
+                "Aborted right after sampling – original remains untouched."
+            ).to_string(),
+            tokens.status_warn,
+        ),
+    ];
+
+    let mut ex_col = Column::new().spacing(0);
+    ex_col = ex_col.push(
+        container(
+            row![
+                text(pick(lang, "Ausgangsvideo", "Source Video"))
+                    .size(12)
+                    .color(tokens.text_muted)
+                    .width(Length::FillPortion(2)),
+                text(pick(lang, "Was Stichproben ermitteln", "What Sample Analysis Finds"))
+                    .size(12)
+                    .color(tokens.text_muted)
+                    .width(Length::FillPortion(3)),
+                text(pick(lang, "Ergebnis", "Outcome"))
+                    .size(12)
+                    .color(tokens.text_muted)
+                    .width(Length::FillPortion(3)),
+            ]
+            .spacing(12),
+        )
+        .padding([8, 12])
+        .style(subtle_card_style(tokens)),
+    );
+
+    for (src, probe, out, out_color) in examples {
+        ex_col = ex_col.push(
+            container(
+                row![
+                    text(src).size(12).color(tokens.text).width(Length::FillPortion(2)),
+                    text(probe)
+                        .size(12)
+                        .color(tokens.text_muted)
+                        .width(Length::FillPortion(3)),
+                    text(out)
+                        .size(12)
+                        .color(out_color)
+                        .width(Length::FillPortion(3)),
+                ]
+                .spacing(12),
+            )
+            .padding([9, 12]),
+        );
+    }
+
+    let examples_card = container(
+        column![
+            text(pick(
+                lang,
+                "WIE DIE LOGIK IM ALLTAG ENTSCHEIDET (4 BEISPIELE)",
+                "HOW THE LOGIC DECIDES IN EVERYDAY USE (4 EXAMPLES)"
+            ))
+            .size(11)
+            .color(tokens.text_muted),
+            ex_col,
+            container(
+                row![
+                    render_icon(Icon::Info, 14.0, tokens.accent),
+                    text(pick(
+                        lang,
+                        "Gut zu wissen: Am meisten Platz sparst du bei H.264/MPEG-2/VC-1-Dateien (oft 40–70 %). Alte, stark komprimierte SD-.avi-Videos (z. B. 640×480) bieten dagegen kaum Sparpotenzial und werden automatisch übersprungen.",
+                        "Good to know: Largest savings come from H.264/MPEG-2/VC-1 files (often 40–70%). Old, heavily compressed SD .avi clips (e.g. 640×480) have little room to shrink and are safely skipped automatically."
+                    ))
+                    .size(12)
+                    .color(tokens.text),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            )
+            .width(Length::Fill)
+            .padding([8, 12])
+            .style(banner_style(tokens, Tone::Accent)),
+        ]
+        .spacing(10),
+    )
+    .width(Length::Fill)
+    .padding(14)
+    .style(card_style(tokens));
+
+    // Aktive Kurz-Zusammenfassung (vollständig dynamisch!)
+    let rule_item = |label: &str, value: String| {
+        container(
+            column![
+                text(label.to_string()).size(11).color(tokens.text_muted),
+                text(value).size(12).font(MONO_FONT).color(tokens.text),
+            ]
+            .spacing(3),
+        )
+        .width(Length::Fill)
+        .padding([8, 10])
+        .style(subtle_card_style(tokens))
+    };
+
+    let codec_bit_desc = match settings.video_codec {
+        VideoCodec::Av1 | VideoCodec::Hevc => format!("{codec_label} ({bit_label})"),
+        VideoCodec::H264 => format!("{codec_label} (8-Bit)"),
+    };
+
+    let summary_card = container(
+        column![
+            text(pick(
+                lang,
+                "AKTIVE KONFIGURATION AUF EINEN BLICK",
+                "ACTIVE CONFIGURATION AT A GLANCE"
+            ))
+            .size(11)
+            .color(tokens.text_muted),
+            Row::new()
+                .spacing(10)
+                .push(rule_item(
+                    pick(lang, "Video-Encoder", "Video Encoder"),
+                    format!("{codec_bit_desc} · {backend_label} · {profile_label}"),
+                ))
+                .push(rule_item(
+                    pick(lang, "Farbraum & Feinstruktur", "Color & Detail"),
+                    format!("{hdr_label} · aq-strength={}", settings.aq_strength),
+                ))
+                .push(rule_item(
+                    pick(lang, "Qualitätsziel & Grenze", "Quality Target & Floor"),
+                    format!("{metric_label} ≥ {metric_target} · min. {min_save_str}%"),
+                )),
+            Row::new()
+                .spacing(10)
+                .push(rule_item(
+                    pick(lang, "Worker-Limits (VRAM)", "Worker Limits (VRAM)"),
+                    format!(
+                        "max {} (4K) / {} (HD)",
+                        settings.max_workers_4k, settings.max_workers_hd
+                    ),
+                ))
+                .push(rule_item(
+                    pick(lang, "Ton & Container", "Audio & Container"),
+                    format!("{audio_label} → {container_label}{lang_filter_label}"),
+                ))
+                .push(rule_item(
+                    pick(lang, "Sicherheitsmodus", "Safety Mode"),
+                    if settings.dry_run {
+                        pick(lang, "Testmodus (Originale bleiben)", "Dry-Run (originals untouched)")
+                            .to_string()
+                    } else {
+                        pick(lang, "Ersetzen nach Prüfung", "Replace after checks")
+                            .to_string()
+                    },
+                )),
+        ]
+        .spacing(10),
+    )
+    .width(Length::Fill)
+    .padding(14)
+    .style(card_style(tokens));
+
+    column![header, flow_card, core_card, grid_row1, grid_row2, examples_card, summary_card]
+        .spacing(14)
+        .width(Length::Fill)
+        .into()
 }
