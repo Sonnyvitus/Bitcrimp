@@ -12,6 +12,9 @@
 //! Alles hier ist „best effort“: Jeder Fehler lässt das Encode ohne Korn weiterlaufen.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tokio::sync::Semaphore;
 
 use crate::error::AppError;
 use crate::media::ffprobe::ProbeResult;
@@ -44,6 +47,15 @@ const MIN_BPP_HD: f64 = 0.05;
 /// Darunter passen Original und Encode im Ausschnitt nicht zusammen (versetzte Bilder).
 const MIN_ALIGNED_PSNR: f64 = 30.0;
 const DEFAULT_SEED: u32 = 7391;
+/// So viele Stellen werden höchstens gleichzeitig gemessen, über alle Jobs zusammen.
+/// `grav1synth diff` nutzt nur einen Kern und ist mit Abstand der langsamste Schritt.
+const MAX_PARALLEL_CLIPS: usize = 4;
+static CLIP_SLOTS: Semaphore = Semaphore::const_new(MAX_PARALLEL_CLIPS);
+/// So viele Zugriffe auf einen Ausschnitt im RAM sind gleichzeitig möglich.
+#[cfg(windows)]
+const PIPE_READERS: usize = 4;
+/// So viel Arbeitsspeicher bleibt für alles andere frei.
+const RAM_RESERVE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
 pub fn grain_tool_dir() -> PathBuf {
     app_tools_dir().join(GRAIN_TOOL_DIR)
@@ -377,7 +389,88 @@ fn s(v: impl AsRef<std::ffi::OsStr>) -> String {
     v.as_ref().to_string_lossy().into_owned()
 }
 
-async fn extract_clip(ffmpeg: &Path, input: &Path, start: f64, out: &Path) -> Result<(), AppError> {
+/// Ein verlustfreier Ausschnitt, den `ffmpeg` und `grav1synth` über `path` lesen.
+struct Clip {
+    path: PathBuf,
+    /// Liegt der Ausschnitt im RAM, reicht dieser Task ihn über eine Named Pipe weiter.
+    server: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Clip {
+    fn drop(&mut self) {
+        match self.server.take() {
+            Some(server) => server.abort(),
+            None => {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
+/// Stellt `data` unter einem Pipe-Namen bereit. Jedes Öffnen liefert den Ausschnitt von vorn,
+/// weil `grav1synth` das Original zweimal öffnet.
+#[cfg(windows)]
+fn serve_from_ram(data: Vec<u8>) -> std::io::Result<Clip> {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::windows::named_pipe::ServerOptions;
+
+    let name = format!(r"\\.\pipe\bitcrimp_grain_{}", uuid::Uuid::new_v4().simple());
+    let path = PathBuf::from(&name);
+    let open = move |first: bool| {
+        ServerOptions::new()
+            .first_pipe_instance(first)
+            .access_inbound(false)
+            .access_outbound(true)
+            .out_buffer_size(1024 * 1024)
+            .create(&name)
+    };
+    // Alle Zugänge sofort anlegen: Ist gerade keiner frei, scheitert das Öffnen.
+    let mut pipes = Vec::with_capacity(PIPE_READERS);
+    for i in 0..PIPE_READERS {
+        pipes.push(open(i == 0)?);
+    }
+    let data = Arc::new(data);
+    let server = tokio::spawn(async move {
+        // Endet mit dem Task, damit nach dem Messen kein RAM belegt bleibt.
+        let mut readers = tokio::task::JoinSet::new();
+        for mut pipe in pipes {
+            let (data, open) = (Arc::clone(&data), open.clone());
+            readers.spawn(async move {
+                while pipe.connect().await.is_ok() {
+                    // Hört der Leser früher auf, ist das kein Fehler.
+                    let _ = pipe.write_all(&data).await;
+                    let _ = pipe.flush().await;
+                    match open(false) {
+                        Ok(next) => pipe = next,
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+        while readers.join_next().await.is_some() {}
+    });
+    Ok(Clip { path, server: Some(server) })
+}
+
+#[cfg(not(windows))]
+fn serve_from_ram(_data: Vec<u8>) -> std::io::Result<Clip> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// Obergrenze für den RAM-Bedarf einer Messstelle: beide Ausschnitte unkomprimiert (10 Bit, 4:2:0).
+fn clip_pair_ram_bytes(probe: &ProbeResult) -> u64 {
+    let pixels = u64::try_from(probe.width).unwrap_or(0) * u64::try_from(probe.height).unwrap_or(0);
+    let frames = (probe.fps.unwrap_or(30.0).clamp(1.0, 120.0) * SAMPLE_SECS).ceil() as u64;
+    pixels * 3 * frames * 2
+}
+
+/// Schneidet einen Ausschnitt in den RAM oder, wenn `file` angegeben ist, in diese Datei.
+async fn extract_clip(
+    ffmpeg: &Path,
+    input: &Path,
+    start: f64,
+    file: Option<PathBuf>,
+) -> Result<Clip, AppError> {
     let mut args = vec![
         s("-hide_banner"), s("-nostdin"), s("-loglevel"), s("error"), s("-y"),
         s("-ss"), format!("{start:.3}"),
@@ -388,9 +481,18 @@ async fn extract_clip(ffmpeg: &Path, input: &Path, start: f64, out: &Path) -> Re
     args.extend(crate::media::tools::frame_timing_args());
     args.extend([
         s("-c:v"), s("ffv1"), s("-pix_fmt"), s("yuv420p10le"),
-        s(out),
+        s("-f"), s("matroska"),
     ]);
-    run(ffmpeg, &args).await.map(|_| ())
+    if let Some(path) = file {
+        args.push(s(&path));
+        // Vor dem Schreiben anlegen: So wird auch ein halber Ausschnitt wieder gelöscht.
+        let clip = Clip { path, server: None };
+        run(ffmpeg, &args).await?;
+        return Ok(clip);
+    }
+    args.push(s("pipe:1"));
+    let out = run(ffmpeg, &args).await?;
+    Ok(serve_from_ram(out.stdout)?)
 }
 
 async fn clip_psnr(ffmpeg: &Path, a: &Path, b: &Path) -> Result<f64, AppError> {
@@ -437,6 +539,7 @@ pub async fn restore_film_grain(
 }
 
 /// Misst einen Ausschnitt. `None` = Bilder von Original und Encode passen nicht zusammen.
+#[allow(clippy::too_many_arguments)]
 async fn measure_clip(
     ffmpeg: &Path,
     tool: &Path,
@@ -445,28 +548,64 @@ async fn measure_clip(
     start: f64,
     i: usize,
     work: &Path,
+    ram_needed: u64,
 ) -> Result<Option<Vec<GrainEntry>>, AppError> {
-    let src_clip = work.join(format!("src_{i}.mkv"));
-    let enc_clip = work.join(format!("enc_{i}.mkv"));
+    let _slot = CLIP_SLOTS
+        .acquire()
+        .await
+        .map_err(|_| AppError::Internal("Filmkorn-Messung beendet".to_string()))?;
+    // Bei 4K sind das einige hundert MB je Stelle: in den RAM, auf die Platte nur zur Not. Für
+    // alle Plätze rechnen, weil die anderen Messungen ihren Speicher vielleicht noch belegen.
+    let in_ram = cfg!(windows)
+        && crate::media::ram_crf::query_available_ram_bytes()
+            > RAM_RESERVE_BYTES + ram_needed * MAX_PARALLEL_CLIPS as u64;
+    let file = |name: &str| (!in_ram).then(|| work.join(format!("{name}_{i}.mkv")));
+
+    let (src_clip, enc_clip) = tokio::try_join!(
+        extract_clip(ffmpeg, source, start, file("src")),
+        extract_clip(ffmpeg, encoded, start, file("enc")),
+    )?;
+    let psnr = clip_psnr(ffmpeg, &src_clip.path, &enc_clip.path).await?;
+    if psnr < MIN_ALIGNED_PSNR {
+        tracing::warn!("Filmkorn: Ausschnitt bei {start:.1}s versetzt (PSNR {psnr:.1}), übersprungen");
+        return Ok(None);
+    }
     let table = work.join(format!("t_{i}.tbl"));
-    let result = async {
-        extract_clip(ffmpeg, source, start, &src_clip).await?;
-        extract_clip(ffmpeg, encoded, start, &enc_clip).await?;
-        let psnr = clip_psnr(ffmpeg, &src_clip, &enc_clip).await?;
-        if psnr < MIN_ALIGNED_PSNR {
-            tracing::warn!("Filmkorn: Ausschnitt bei {start:.1}s versetzt (PSNR {psnr:.1}), übersprungen");
-            return Ok(None);
+    let args = vec![s("diff"), s(&src_clip.path), s(&enc_clip.path), s("-o"), s(&table), s("-y")];
+    run(tool, &args).await?;
+    Ok(Some(parse_grain_table(&std::fs::read_to_string(&table)?)))
+}
+
+/// Misst alle Stellen, mehrere gleichzeitig. Die Reihenfolge der Ergebnisse bleibt wie `starts`.
+async fn measure_clips(
+    ffmpeg: &Path,
+    tool: &Path,
+    source: &Path,
+    encoded: &Path,
+    starts: &[f64],
+    work: &Path,
+    ram_needed: u64,
+) -> Vec<Result<Option<Vec<GrainEntry>>, AppError>> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for (i, start) in starts.iter().copied().enumerate() {
+        let [ffmpeg, tool, source, encoded, work] =
+            [ffmpeg, tool, source, encoded, work].map(Path::to_path_buf);
+        tasks.spawn(async move {
+            let result =
+                measure_clip(&ffmpeg, &tool, &source, &encoded, start, i, &work, ram_needed).await;
+            (i, result)
+        });
+    }
+    let mut results: Vec<_> = starts
+        .iter()
+        .map(|_| Err(AppError::Internal("Messung abgebrochen".to_string())))
+        .collect();
+    while let Some(done) = tasks.join_next().await {
+        if let Ok((i, result)) = done {
+            results[i] = result;
         }
-        let args = vec![s("diff"), s(&src_clip), s(&enc_clip), s("-o"), s(&table), s("-y")];
-        run(tool, &args).await?;
-        Ok(Some(parse_grain_table(&std::fs::read_to_string(&table)?)))
     }
-    .await;
-    // Ausschnitte sofort löschen: bei 4K sind das schnell einige hundert MB je Stelle.
-    for f in [&src_clip, &enc_clip, &table] {
-        let _ = std::fs::remove_file(f);
-    }
-    result
+    results
 }
 
 async fn measure_and_apply(
@@ -481,9 +620,11 @@ async fn measure_and_apply(
     let starts = sample_starts(probe.duration_secs);
     let mut samples: Vec<WeightedEntry> = Vec::new();
     let mut usable_clips = 0_usize;
-    for (i, start) in starts.iter().copied().enumerate() {
+    let ram_needed = clip_pair_ram_bytes(probe);
+    let results = measure_clips(ffmpeg, tool, source, encoded, &starts, work, ram_needed).await;
+    for (start, result) in starts.iter().zip(results) {
         // Ein einzelner kaputter Ausschnitt soll die Messung nicht abbrechen.
-        match measure_clip(ffmpeg, tool, source, encoded, start, i, work).await {
+        match result {
             Ok(Some(entries)) => {
                 usable_clips += 1;
                 samples.extend(weigh_clip_entries(entries, SAMPLE_SECS));
@@ -725,6 +866,26 @@ E 333666648 9223372036854775807 0 0 1
         let without_audio = h264_equivalent_bpp(&p).unwrap();
         assert!(without_audio < plain);
         assert!((without_audio - 2_360_000.0 / (1920.0 * 1080.0 * 25.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ram_need_covers_uncompressed_clips() {
+        // 4K, 24 Bilder/s, 2 s, 10 Bit 4:2:0 = 3 Byte je Bildpunkt, zwei Ausschnitte
+        let p = probe(3840, 2160, "h264", None, 24.0);
+        assert_eq!(clip_pair_ram_bytes(&p), 3840 * 2160 * 3 * 48 * 2);
+    }
+
+    /// Jedes Öffnen muss den ganzen Ausschnitt liefern, auch zweimal gleichzeitig.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn ram_clip_can_be_read_more_than_once() {
+        let data: Vec<u8> = (0..5_000_000_u32).map(|n| (n % 251) as u8).collect();
+        let clip = serve_from_ram(data.clone()).unwrap();
+        let read = |path: PathBuf| tokio::task::spawn_blocking(move || std::fs::read(path).unwrap());
+        for _ in 0..2 {
+            let (a, b) = tokio::join!(read(clip.path.clone()), read(clip.path.clone()));
+            assert!(a.unwrap() == data && b.unwrap() == data);
+        }
     }
 
     /// Live-Test mit echten Dateien: `BITCRIMP_GRAIN_SRC` (Original) und `BITCRIMP_GRAIN_ENC`

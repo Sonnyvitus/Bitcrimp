@@ -4,6 +4,16 @@ All notable changes to **Bitcrimp** at a glance.
 
 ## [Unreleased]
 
+## [1.7.2] – 2026-12-22
+
+> Videos finish noticeably faster and far less is written to the SSD, with the same quality.
+
+### 🔧 Improved
+- **Faster quality search:** The graphics card already encodes the next sample while the current one is measured, decodes the frames for the measurement (NVIDIA), and the search needs fewer attempts. In a test with 5 real videos it took 40% less time and picked exactly the same settings.
+- **Faster film grain:** Up to four spots are measured at the same time. In the test this took less than half the time, with the same grain.
+- **Less written to the SSD:** The large clips for measuring film grain now stay in memory. They only go to the drive if memory is low.
+- **Earlier stop:** If a video is already too large before it reaches the quality target, the search ends right away. More quality would only make it larger.
+
 ## [1.7.1] – 2026-12-22
 
 > The familiar look is back. The smaller files, the protection for weak scenes and all fixes from 1.7.0 stay.

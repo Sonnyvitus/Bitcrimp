@@ -4,6 +4,7 @@ Diese Datei wird von KI-Assistenten (Antigravity/Gemini, Codex, Claude über `CL
 
 ## 1. Kernziel des Tools
 - **Beste Bildqualität bei maximaler Platzersparnis:** Jedes Video wird per Stichprobe (`ab-av1 crf-search`) auf das konfigurierte VMAF- oder XPSNR-Ziel optimiert. Wenn sich ein Encode nicht lohnt oder das Ergebnis größer wäre, bleibt das Original unangetastet.
+- **Jobs so schnell und effizient wie möglich, bei gleicher Qualität:** Zuerst Wartezeit, doppelte Arbeit und unnötige Schreibzugriffe streichen. Nie an Qualitätsziel, Probenzahl oder Messgenauigkeit sparen. Jede Beschleunigung vorher alt gegen neu an echten Videos vergleichen.
 - **Universell nutzbar:** Unterstützt alle gängigen Grafikkarten (**NVIDIA NVENC**, **Intel QSV**, **AMD AMF**) sowie **CPU-Software-Encoding** (`libsvtav1`, `libx265`, `libx264`), wählbare Ziel-Codecs (**AV1**, **HEVC**, **H.264**), Zielformate (`.mkv`, `.mp4`) und optionale Sprachfilter.
 
 ## 2. Technik & Ressourcenschonung

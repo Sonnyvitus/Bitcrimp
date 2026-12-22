@@ -904,6 +904,14 @@ fn weakest_second(vmaf_json: &[u8], fps: f64) -> Option<f64> {
         .min_by(f64::total_cmp)
 }
 
+/// Ob die Grafikkarte die Bilder für die Messung dekodiert. Nur bei Formaten, die jeder Decoder
+/// bitgenau gleich ausgibt: Der Messwert bleibt derselbe, 4K misst rund ein Viertel schneller.
+fn decode_on_gpu(encoder: ResolvedEncoder, interlaced: bool, probe: Option<&ProbeResult>) -> bool {
+    encoder.backend == EncoderBackend::Nvenc
+        && !interlaced
+        && probe.is_some_and(|p| matches!(p.video_codec.as_str(), "h264" | "hevc" | "av1" | "vp9"))
+}
+
 /// Misst VMAF oder XPSNR zweier im RAM liegender Sample-Puffer über Windows Named Pipes (0 Bytes SSD).
 #[cfg(windows)]
 #[allow(clippy::too_many_arguments)]
@@ -915,6 +923,7 @@ async fn measure_sample_in_ram(
     interlaced: bool,
     probe: Option<&ProbeResult>,
     pairing: FramePairing,
+    gpu_decode: bool,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<SampleMeasurement, AppError> {
     use tokio::net::windows::named_pipe::ServerOptions;
@@ -966,33 +975,18 @@ async fn measure_sample_in_ram(
     } else {
         None
     };
+    // Gilt je Eingabe. Kann die Karte ein Format nicht, dekodiert ffmpeg von selbst per CPU.
+    let decoder: &[&str] = if gpu_decode { &["-hwaccel", "cuda"] } else { &[] };
     let mut cmd = silent_command(ffmpeg_bin);
-    cmd.args([
-        "-hide_banner",
-        "-nostdin",
-        "-nostats",
-        "-loglevel",
-        "verbose",
-        "-f",
-        "matroska",
-        "-i",
-        &dist_pipe_name,
-        "-f",
-        "matroska",
-        "-i",
-        &ref_pipe_name,
-        "-lavfi",
-        &filtergraph,
-        "-an",
-        "-sn",
-        "-dn",
-        "-f",
-        "null",
-        "NUL",
-    ])
-    .stdout(Stdio::null())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
+    cmd.args(["-hide_banner", "-nostdin", "-nostats", "-loglevel", "verbose"])
+        .args(decoder)
+        .args(["-f", "matroska", "-i", &dist_pipe_name])
+        .args(decoder)
+        .args(["-f", "matroska", "-i", &ref_pipe_name])
+        .args(["-lavfi", &filtergraph, "-an", "-sn", "-dn", "-f", "null", "NUL"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     let mut child = cmd.spawn()?;
     let stderr_pipe = child.stderr.take();
@@ -1113,6 +1107,7 @@ async fn measure_sample_in_ram(
     _interlaced: bool,
     _probe: Option<&ProbeResult>,
     _pairing: FramePairing,
+    _gpu_decode: bool,
     _cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<SampleMeasurement, AppError> {
     Err(AppError::Internal(
@@ -1132,6 +1127,7 @@ async fn score_sample_in_ram(
     settings: &AppSettings,
     interlaced: bool,
     probe: Option<&ProbeResult>,
+    gpu_decode: bool,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Result<(f64, Option<f64>), AppError> {
     let SampleMeasurement {
@@ -1146,6 +1142,7 @@ async fn score_sample_in_ram(
         interlaced,
         probe,
         FramePairing::Index,
+        gpu_decode,
         cancel_rx,
     )
     .await?;
@@ -1160,6 +1157,7 @@ async fn score_sample_in_ram(
         interlaced,
         probe,
         FramePairing::Timestamp,
+        gpu_decode,
         cancel_rx,
     )
     .await
@@ -1279,6 +1277,20 @@ pub fn predict_full_encode_metrics(
     (predicted_total_bytes, predicted_pct, predicted_secs)
 }
 
+/// So viele Punkte ändert eine CQ-Stufe das Ergebnis im Schnitt. Nur für den zweiten Versuch,
+/// danach zählt der gemessene Verlauf des Videos.
+const TYPICAL_SCORE_PER_CRF: f64 = 0.3;
+
+/// Je höher der CQ, desto schneller fällt die Qualität. Die Schätzung über das Gemessene hinaus
+/// rechnet darum mit einem steileren Verlauf, sonst schießt sie über das Ziel.
+const SCORE_CURVE_STEEPENING: f64 = 1.4;
+
+/// Ob sich weiteres Suchen sicher nicht lohnt: Das Ziel ist verfehlt, und die Datei wäre schon
+/// jetzt zu groß. Jeder CQ-Wert, der das Ziel erreicht, ist niedriger und macht sie noch größer.
+fn cannot_save_enough(score: f64, target: f64, encoded_pct: f64, max_encoded_pct: f64) -> bool {
+    score < target && encoded_pct > max_encoded_pct
+}
+
 /// Wählt per linearer Interpolation (mit Binärsuche-Fallback) den nächsten zu testenden CQ-Wert.
 pub fn pick_next_crf(
     lo: i32,
@@ -1312,6 +1324,30 @@ pub fn pick_next_crf(
                     }
                 }
             }
+        }
+    }
+
+    // Bisher liegen alle Werte auf derselben Seite des Ziels: aus dem Abstand schätzen, statt den
+    // Bereich blind zu halbieren. Nach drei Schätzungen wieder halbieren, das endet immer.
+    if (1..=3).contains(&tried.len())
+        && let Some((crf, score)) = tried
+            .iter()
+            .copied()
+            .min_by(|a, b| (a.1 - target).abs().total_cmp(&(b.1 - target).abs()))
+    {
+        // Punkte je CQ-Stufe: aus zwei Messungen, sonst der übliche Wert.
+        let slope = tried
+            .iter()
+            .filter(|(c, _)| *c != crf)
+            .map(|(c, s)| (score - s) / f64::from(c - crf))
+            .filter(|slope| slope.is_finite())
+            .max_by(f64::total_cmp)
+            .map_or(TYPICAL_SCORE_PER_CRF, |slope| slope * SCORE_CURVE_STEEPENING)
+            .clamp(0.2, 2.0);
+        let distance = ((score - target) / slope).round().clamp(-17.0, 17.0) as i32;
+        let guess = (crf + distance).clamp(lo, hi);
+        if !is_tried(guess) {
+            return Some(guess);
         }
     }
 
@@ -1415,34 +1451,50 @@ where
     let mut scores: Vec<f64> = Vec::with_capacity(total_samples);
     let mut weakest_second: Option<f64> = None;
 
-    for (s_idx, ref_sample) in sample_set.samples.iter().enumerate() {
-        let (encoded_bytes, enc_secs) = encode_sample_in_ram(
-            ffmpeg_bin,
-            ref_sample,
-            crf,
-            encoder,
-            settings,
-            interlaced,
-            Some(probe),
-            cancel_rx,
-        )
-        .await?;
+    // Während der Prozessor einen Ausschnitt misst, kodiert die Grafikkarte schon den nächsten.
+    // Am Ergebnis ändert das nichts, es entfällt nur die Wartezeit.
+    let encode = |index: usize, mut cancel_rx: watch::Receiver<bool>| async move {
+        match sample_set.samples.get(index) {
+            Some(sample) => encode_sample_in_ram(
+                ffmpeg_bin,
+                sample,
+                crf,
+                encoder,
+                settings,
+                interlaced,
+                Some(probe),
+                &mut cancel_rx,
+            )
+            .await
+            .map(Some),
+            None => Ok(None),
+        }
+    };
+    let gpu_decode = decode_on_gpu(encoder, interlaced, Some(probe));
+    let mut ready = encode(0, cancel_rx.clone()).await?;
 
+    for (s_idx, ref_sample) in sample_set.samples.iter().enumerate() {
+        let Some((encoded_bytes, enc_secs)) = ready.take() else {
+            break;
+        };
         total_encoded_bytes = total_encoded_bytes.saturating_add(encoded_bytes.len() as u64);
         total_encode_secs += enc_secs;
 
-        let (score, weakest) = score_sample_in_ram(
-            ffmpeg_bin,
-            &encoded_bytes,
-            ref_sample,
-            settings,
-            interlaced,
-            Some(probe),
-            cancel_rx,
-        )
-        .await?;
-        // `encoded_bytes` wird hier sofort wieder freigegeben (RAM bleibt sauber).
-        drop(encoded_bytes);
+        let next_cancel = cancel_rx.clone();
+        let ((score, weakest), next) = tokio::try_join!(
+            score_sample_in_ram(
+                ffmpeg_bin,
+                &encoded_bytes,
+                ref_sample,
+                settings,
+                interlaced,
+                Some(probe),
+                gpu_decode,
+                cancel_rx,
+            ),
+            encode(s_idx + 1, next_cancel),
+        )?;
+        ready = next;
 
         scores.push(score);
         weakest_second = match (weakest_second, weakest) {
@@ -1577,6 +1629,14 @@ where
             lo = crf + 1;
         } else {
             // Qualität zu niedrig -> kleinerer CRF (bessere Qualität) nötig.
+            if cannot_save_enough(
+                measured.score,
+                target,
+                measured.attempt.predicted_encode_percent,
+                max_encoded_pct,
+            ) {
+                break;
+            }
             hi = crf - 1;
         }
     }
@@ -1889,10 +1949,10 @@ mod tests {
         let gap = encode("gap.mkv", "select=not(eq(n\\,60))");
         let settings = AppSettings::default();
         let (_tx, mut rx) = watch::channel(false);
-        let (good, weakest) = score_sample_in_ram(&ffmpeg, &reference, &reference, &settings, false, None, &mut rx)
+        let (good, weakest) = score_sample_in_ram(&ffmpeg, &reference, &reference, &settings, false, None, false, &mut rx)
             .await
             .unwrap();
-        let (fixed, unknown) = score_sample_in_ram(&ffmpeg, &gap, &reference, &settings, false, None, &mut rx)
+        let (fixed, unknown) = score_sample_in_ram(&ffmpeg, &gap, &reference, &settings, false, None, false, &mut rx)
             .await
             .unwrap();
         assert!(good - fixed < 2.0, "ohne Lücke {good}, mit Lücke {fixed}");
@@ -1931,6 +1991,12 @@ mod tests {
             (SearchSpeed::Thorough, false),
             (SearchSpeed::Thorough, true),
         ] {
+            // `BITCRIMP_TEST_SPEED=thorough` misst nur die gründliche Suche mit Schutz.
+            if std::env::var("BITCRIMP_TEST_SPEED").is_ok_and(|only| {
+                !(protect && only.eq_ignore_ascii_case(&format!("{speed:?}")))
+            }) {
+                continue;
+            }
             let settings = AppSettings {
                 search_speed: speed,
                 protect_weak_scenes: protect,
@@ -1960,6 +2026,70 @@ mod tests {
             );
             assert!(found.best.vmaf.unwrap() >= settings.vmaf_target);
         }
+    }
+
+    /// Sucht auf einer gedachten Kurve und liefert Ergebnis und Zahl der Versuche.
+    fn search_on_curve(score: impl Fn(i32) -> f64, target: f64) -> (Option<i32>, usize) {
+        let (mut lo, mut hi) = (14, 48);
+        let mut tried = Vec::new();
+        let mut best = None;
+        for _ in 0..8 {
+            let Some(crf) = pick_next_crf(lo, hi, target, &tried) else { break };
+            assert!((lo..=hi).contains(&crf) && !tried.iter().any(|(c, _)| *c == crf));
+            tried.push((crf, score(crf)));
+            if score(crf) >= target {
+                best = best.max(Some(crf));
+                lo = crf + 1;
+            } else {
+                hi = crf - 1;
+            }
+        }
+        (best, tried.len())
+    }
+
+    #[test]
+    fn search_always_finds_the_highest_step_that_reaches_the_target() {
+        for slope in [0.15, 0.3, 0.5, 0.7, 1.0, 1.6, 2.5] {
+            for curve in [0.0, 0.01, 0.03] {
+                for best in 14..=48 {
+                    // Bei `best` knapp erreicht, eine Stufe darüber knapp verfehlt.
+                    let score = |crf: i32| {
+                        let d = f64::from(crf - best) - 0.5;
+                        95.0 - slope * d - curve * d * d.abs()
+                    };
+                    let (found, tries) = search_on_curve(score, 95.0);
+                    assert_eq!(found, Some(best), "Steigung {slope}, Krümmung {curve}");
+                    assert!(tries <= 7, "{tries} Versuche bei {best}, {slope}, {curve}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn decodes_on_the_gpu_only_when_the_result_is_identical() {
+        let encoder = |backend| ResolvedEncoder {
+            codec: VideoCodec::Av1,
+            backend,
+            ffmpeg_name: "av1_nvenc",
+        };
+        let mut probe = sample_probe(600.0, 1920, 1080);
+        probe.video_codec = "h264".to_string();
+        assert!(decode_on_gpu(encoder(EncoderBackend::Nvenc), false, Some(&probe)));
+        assert!(!decode_on_gpu(encoder(EncoderBackend::Nvenc), true, Some(&probe)));
+        assert!(!decode_on_gpu(encoder(EncoderBackend::Cpu), false, Some(&probe)));
+        // Alte Formate dürfen je nach Decoder leicht abweichen.
+        probe.video_codec = "mpeg4".to_string();
+        assert!(!decode_on_gpu(encoder(EncoderBackend::Nvenc), false, Some(&probe)));
+    }
+
+    #[test]
+    fn stops_only_when_the_file_can_never_get_small_enough() {
+        // Ziel verfehlt und schon zu groß: Mehr Qualität macht die Datei nur größer.
+        assert!(cannot_save_enough(94.0, 95.0, 101.0, 98.0));
+        // Ziel erreicht: Ein höherer CQ kann die Datei noch klein genug machen.
+        assert!(!cannot_save_enough(96.0, 95.0, 101.0, 98.0));
+        // Noch Platz bis zur Grenze.
+        assert!(!cannot_save_enough(94.0, 95.0, 90.0, 98.0));
     }
 
     #[test]

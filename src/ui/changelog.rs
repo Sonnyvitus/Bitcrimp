@@ -43,6 +43,36 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.7.2",
+        date: "2026-12-22",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "Videos werden spürbar schneller fertig, und auf die SSD wird viel weniger geschrieben, bei gleicher Qualität.",
+            "Videos finish noticeably faster and far less is written to the SSD, with the same quality.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Changed,
+            items: &[
+                LocalizedText::new(
+                    "Die Qualitätssuche ist schneller: Die Grafikkarte kodiert schon die nächste Probe, während die aktuelle gemessen wird, dekodiert die Bilder für die Messung (NVIDIA), und es sind weniger Versuche nötig. Im Test mit 5 echten Videos 40 % weniger Zeit bei exakt gleichen Einstellungen.",
+                    "The quality search is faster: the graphics card already encodes the next sample while the current one is measured, decodes the frames for the measurement (NVIDIA), and fewer attempts are needed. In a test with 5 real videos it took 40% less time and picked exactly the same settings.",
+                ),
+                LocalizedText::new(
+                    "Filmkorn wird an bis zu vier Stellen gleichzeitig gemessen. Im Test dauerte das weniger als halb so lang, bei gleichem Korn.",
+                    "Film grain is measured at up to four spots at the same time. In the test this took less than half the time, with the same grain.",
+                ),
+                LocalizedText::new(
+                    "Weniger Schreiblast für die SSD: Die großen Ausschnitte für die Korn-Messung bleiben im Arbeitsspeicher. Nur wenn er knapp ist, landen sie auf dem Laufwerk.",
+                    "Less written to the SSD: the large clips for measuring film grain now stay in memory. They only go to the drive if memory is low.",
+                ),
+                LocalizedText::new(
+                    "Ist ein Video schon zu groß, bevor es das Qualitätsziel erreicht, endet die Suche sofort. Mehr Qualität würde es nur größer machen.",
+                    "If a video is already too large before it reaches the quality target, the search ends right away. More quality would only make it larger.",
+                ),
+            ],
+        }],
+    },
+    ChangelogRelease {
         version: "1.7.1",
         date: "2026-12-22",
         is_preview: false,

@@ -100,6 +100,15 @@ pub fn diagnose_failed_crf_search(
         .max_by(|(a, sa), (b, sb)| sa.total_cmp(sb).then_with(|| b.crf.total_cmp(&a.crf)));
 
     if let Some((best_attempt, best_score)) = best_overall {
+        // Schon mit zu wenig Qualität zu groß: Es scheitert an der Ersparnis, nicht am Ziel.
+        if best_attempt.predicted_encode_percent
+            > crate::media::ram_crf::pre_encode_max_encoded_pct(settings)
+        {
+            return CrfSearchSkipDiagnosis::InsufficientSavings {
+                predicted_savings_pct: Some(best_attempt.predicted_savings_pct()),
+                best_qualifying_attempt: None,
+            };
+        }
         return CrfSearchSkipDiagnosis::QualityTargetUnreachable {
             best_attempt: best_attempt.clone(),
             best_score,
@@ -1867,6 +1876,16 @@ mod tests {
                 assert!((best_score - 94.8).abs() < 0.001);
             }
             other => panic!("Erwartet QualityTargetUnreachable, erhalten: {other:?}"),
+        }
+
+        // Szenario B2: Ziel verfehlt, aber schon größer als erlaubt. Dann liegt es an der Ersparnis.
+        let mut too_big = attempts_b.clone();
+        too_big[1].predicted_encode_percent = 120.0;
+        match diagnose_failed_crf_search(&too_big, &settings) {
+            CrfSearchSkipDiagnosis::InsufficientSavings { predicted_savings_pct, .. } => {
+                assert!((predicted_savings_pct.unwrap() + 20.0).abs() < 0.001);
+            }
+            other => panic!("Erwartet InsufficientSavings, erhalten: {other:?}"),
         }
 
         // Szenario C: Leere Versuchsliste.
