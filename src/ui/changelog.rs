@@ -43,6 +43,28 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.7.5",
+        date: "2026-12-31",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "„Im Explorer anzeigen“ führt jetzt auch bei sehr langen Pfaden direkt zum Video.",
+            "\"Reveal in Explorer\" now takes you to the video, even when its path is very long.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Fixed,
+            items: &[
+                LocalizedText::new(
+                    "Im Explorer anzeigen: Bei Videos mit sehr langem Pfad (ab 260 Zeichen) ging nur die Startseite des Explorers auf. Jetzt öffnet sich der richtige Ordner und das Video ist markiert.",
+                    "Reveal in Explorer: for videos with a very long path (260 characters or more), only the Explorer start page opened. Now the right folder opens and the video is selected.",
+                ),
+                LocalizedText::new(
+                    "Ordner mit einem Komma im Namen öffnen sich jetzt ebenfalls zuverlässig.",
+                    "Folders with a comma in the name now open reliably as well.",
+                ),
+            ],
+        }],
+    },
+    ChangelogRelease {
         version: "1.7.4",
         date: "2026-12-31",
         is_preview: false,

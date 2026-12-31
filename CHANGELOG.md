@@ -4,6 +4,14 @@ All notable changes to **Bitcrimp** at a glance.
 
 ## [Unreleased]
 
+## [1.7.5] – 2026-12-31
+
+> "Reveal in Explorer" now takes you to the video, even when its path is very long.
+
+### 🐛 Fixed
+- **Reveal in Explorer:** For videos with a very long path (260 characters or more), only the Explorer start page opened. Now the right folder opens and the video is selected.
+- **Folders with a comma in the name:** These now open reliably as well.
+
 ## [1.7.4] – 2026-12-31
 
 > AV1 encoding on NVIDIA cards is about 2.5 times as fast, with practically the same quality and file size.

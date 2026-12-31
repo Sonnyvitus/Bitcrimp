@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+#[cfg(not(target_os = "windows"))]
 use std::process::Command;
 use std::sync::Arc;
 
@@ -453,20 +454,13 @@ impl AppCore {
 
             #[cfg(target_os = "windows")]
             {
-                use std::os::windows::process::CommandExt;
-
-                if target.is_file() {
-                    Command::new("explorer.exe")
-                        .raw_arg(format!("/select,\"{clean}\""))
-                        .spawn()?;
+                if target.is_file() && crate::explorer::select(target).is_ok() {
                     return Ok(());
                 }
-                if target.is_dir() {
-                    Command::new("explorer.exe").arg(&clean).spawn()?;
-                    return Ok(());
-                }
-                if let Some(parent) = target.parent().filter(|p| p.is_dir()) {
-                    Command::new("explorer.exe").arg(parent).spawn()?;
+                // Datei fehlt oder lässt sich nicht markieren: wenigstens den Ordner zeigen.
+                let dir = if target.is_dir() { Some(target) } else { target.parent() };
+                if let Some(dir) = dir.filter(|d| d.is_dir()) {
+                    crate::explorer::open_dir(dir)?;
                     return Ok(());
                 }
             }
