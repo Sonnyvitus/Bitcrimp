@@ -86,7 +86,7 @@ fn history_entry(i: usize) -> JobHistoryEntry {
         determined_cq: done.then_some(29.0 + (i * 3 % 11) as f64 + (i % 4) as f64 * 0.25),
         quality_metric: done.then(|| "vmaf".to_string()),
         quality_score: done.then_some(95.0 + (i % 9) as f64 * 0.1),
-        encoder_profile: Some("av1_nvenc p7".to_string()),
+        encoder_profile: Some("av1_nvenc p4".to_string()),
         duration_secs: 640.0 + i as f64 * 37.0,
         status,
         error_log: match status {

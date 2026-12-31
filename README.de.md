@@ -42,7 +42,7 @@ Wähle deinen gewünschten Ziel-Codec (`AV1`, `HEVC`, `H.264`) und überlasse di
 
 | Hardware / Backend | AV1 | HEVC (H.265) | H.264 (AVC) | Typische Presets & Extras |
 |---|---|---|---|---|
-| **NVIDIA (NVENC)** | `av1_nvenc` *(RTX 40/50)* | `hevc_nvenc` *(GTX 10+ / RTX)* | `h264_nvenc` | `p7`/`p6`, `tune=uhq`/`hq`, `multipass=fullres`, `spatial-aq`, `rc-lookahead=32` |
+| **NVIDIA (NVENC)** | `av1_nvenc` *(RTX 40/50)* | `hevc_nvenc` *(GTX 10+ / RTX)* | `h264_nvenc` | AV1: `p4`/`p6`, `tune=uhq`/`hq`; HEVC/H.264: `p7`/`p6`, `multipass=fullres`; alle: `spatial-aq`, `rc-lookahead=32` |
 | **Intel (Quick Sync / Arc)** | `av1_qsv` *(Arc / Core Ultra)* | `hevc_qsv` | `h264_qsv` | `slow`/`medium`, `extbrc=1`, `look_ahead_depth=32` |
 | **AMD (AMF / Radeon)** | `av1_amf` *(RX 7000+)* | `hevc_amf` | `h264_amf` | `quality`/`balanced`, 10-Bit für AV1 & HEVC |
 | **CPU (Software)** | `libsvtav1` | `libx265` | `libx264` | Läuft auf jedem PC (`4`/`6` bzw. `slow`/`medium`, gedrosselter Worker-Schutz) |

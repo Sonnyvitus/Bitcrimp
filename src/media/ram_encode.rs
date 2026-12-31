@@ -431,24 +431,15 @@ pub fn build_ffmpeg_pipe_encode_args(
     let crf_value = crate::media::encoders::crf_arg(crf, encoder);
     match encoder.backend {
         EncoderBackend::Nvenc => {
-            let preset = match settings.encoder_profile {
-                EncoderProfile::Uhq => "p7",
-                EncoderProfile::Hq => "p6",
-            };
-            let tune = if encoder.codec == VideoCodec::Av1
-                && settings.encoder_profile == EncoderProfile::Uhq
-            {
-                "uhq"
-            } else {
-                "hq"
-            };
+            let tuning =
+                crate::media::encoders::nvenc_tuning(encoder.codec, settings.encoder_profile);
             args.extend([
                 "-preset".to_string(),
-                preset.to_string(),
+                tuning.preset.to_string(),
                 "-tune".to_string(),
-                tune.to_string(),
+                tuning.tune.to_string(),
                 "-multipass".to_string(),
-                "fullres".to_string(),
+                tuning.multipass.to_string(),
                 "-rc-lookahead".to_string(),
                 "32".to_string(),
                 "-spatial-aq".to_string(),

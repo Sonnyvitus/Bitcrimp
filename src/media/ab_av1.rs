@@ -251,27 +251,18 @@ fn push_encoder_common_args(
 
     match encoder.backend {
         EncoderBackend::Nvenc => {
-            let preset = match settings.encoder_profile {
-                EncoderProfile::Uhq => "p7",
-                EncoderProfile::Hq => "p6",
-            };
-            let tune = if encoder.codec == VideoCodec::Av1
-                && settings.encoder_profile == EncoderProfile::Uhq
-            {
-                "tune=uhq"
-            } else {
-                "tune=hq"
-            };
+            let tuning =
+                crate::media::encoders::nvenc_tuning(encoder.codec, settings.encoder_profile);
 
             args.extend([
                 "--preset".to_string(),
-                preset.to_string(),
+                tuning.preset.to_string(),
                 "--pix-format".to_string(),
                 pix_fmt.to_string(),
                 "--enc".to_string(),
-                tune.to_string(),
+                format!("tune={}", tuning.tune),
                 "--enc".to_string(),
-                "multipass=fullres".to_string(),
+                format!("multipass={}", tuning.multipass),
                 "--enc".to_string(),
                 "rc-lookahead=32".to_string(),
                 "--enc".to_string(),
@@ -1291,7 +1282,8 @@ mod tests {
         assert!(args.contains(&"yuv420p10le".to_string()));
         assert!(!args.contains(&"pix_fmt=p010le".to_string()));
         assert!(args.contains(&"tune=uhq".to_string()));
-        assert!(args.contains(&"p7".to_string()));
+        assert!(args.contains(&"p4".to_string()));
+        assert!(args.contains(&"multipass=disabled".to_string()));
         assert!(args.contains(&"bwdif=mode=0:parity=-1:deint=1".to_string()));
         assert!(args.contains(&"--min-vmaf".to_string()));
         // Minimum 12 % mit 10 Punkten Puffer für die Vorhersage: bis 98 % der Originalgröße

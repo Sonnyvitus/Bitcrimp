@@ -10,7 +10,8 @@ use tokio::task::JoinSet;
 use crate::error::AppError;
 use crate::media::tools::silent_command;
 use crate::models::{
-    AppLanguage, AppSettings, EncoderBackend, EncoderCapabilities, EncoderProbeInfo, VideoCodec,
+    AppLanguage, AppSettings, EncoderBackend, EncoderCapabilities, EncoderProbeInfo,
+    EncoderProfile, VideoCodec,
 };
 
 const ALL_CODECS: [VideoCodec; 3] = [VideoCodec::Av1, VideoCodec::Hevc, VideoCodec::H264];
@@ -252,6 +253,31 @@ pub fn crf_arg(crf: f64, encoder: ResolvedEncoder) -> String {
     format!("{}", ((crf / step).round() * step).clamp(1.0, 63.0))
 }
 
+/// Tempo- und Qualitätsstufe für NVENC. Eine Stelle für Probe und Encode, damit der gemessene
+/// Qualitätswert immer zum fertigen Video passt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NvencTuning {
+    pub preset: &'static str,
+    pub tune: &'static str,
+    pub multipass: &'static str,
+}
+
+/// AV1 läuft mit einfachem Durchlauf, `uhq` dazu mit p4: an 4 echten Videos (RTX 5080) rund 2,5-mal
+/// so schnell wie p7 mit `fullres`, bei gleichem VMAF höchstens 3 % größer. HEVC und H.264 wurden
+/// nicht gemessen und bleiben beim doppelten Durchlauf.
+pub fn nvenc_tuning(codec: VideoCodec, profile: EncoderProfile) -> NvencTuning {
+    match (codec, profile) {
+        (VideoCodec::Av1, EncoderProfile::Uhq) => {
+            NvencTuning { preset: "p4", tune: "uhq", multipass: "disabled" }
+        }
+        (VideoCodec::Av1, EncoderProfile::Hq) => {
+            NvencTuning { preset: "p6", tune: "hq", multipass: "disabled" }
+        }
+        (_, EncoderProfile::Uhq) => NvencTuning { preset: "p7", tune: "hq", multipass: "fullres" },
+        (_, EncoderProfile::Hq) => NvencTuning { preset: "p6", tune: "hq", multipass: "fullres" },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +391,20 @@ mod tests {
             encoder(VideoCodec::Hevc, EncoderBackend::Amf),
         ] {
             assert_eq!(crf_arg(29.25, ganz), "29");
+        }
+    }
+
+    #[test]
+    fn nvenc_av1_uses_single_pass_and_other_codecs_stay_unchanged() {
+        let t = |codec, profile| {
+            let t = nvenc_tuning(codec, profile);
+            (t.preset, t.tune, t.multipass)
+        };
+        assert_eq!(t(VideoCodec::Av1, EncoderProfile::Uhq), ("p4", "uhq", "disabled"));
+        assert_eq!(t(VideoCodec::Av1, EncoderProfile::Hq), ("p6", "hq", "disabled"));
+        for codec in [VideoCodec::Hevc, VideoCodec::H264] {
+            assert_eq!(t(codec, EncoderProfile::Uhq), ("p7", "hq", "fullres"));
+            assert_eq!(t(codec, EncoderProfile::Hq), ("p6", "hq", "fullres"));
         }
     }
 }

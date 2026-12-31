@@ -466,24 +466,15 @@ pub fn build_ffmpeg_sample_encode_args(
 
     match encoder.backend {
         EncoderBackend::Nvenc => {
-            let preset = match settings.encoder_profile {
-                EncoderProfile::Uhq => "p7",
-                EncoderProfile::Hq => "p6",
-            };
-            let tune = if encoder.codec == VideoCodec::Av1
-                && settings.encoder_profile == EncoderProfile::Uhq
-            {
-                "uhq"
-            } else {
-                "hq"
-            };
+            let tuning =
+                crate::media::encoders::nvenc_tuning(encoder.codec, settings.encoder_profile);
             args.extend([
                 "-preset".to_string(),
-                preset.to_string(),
+                tuning.preset.to_string(),
                 "-tune".to_string(),
-                tune.to_string(),
+                tuning.tune.to_string(),
                 "-multipass".to_string(),
-                "fullres".to_string(),
+                tuning.multipass.to_string(),
                 "-rc-lookahead".to_string(),
                 "32".to_string(),
                 "-spatial-aq".to_string(),
@@ -1839,6 +1830,8 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-hwaccel", "cuda"]));
         assert!(args.windows(2).any(|w| w == ["-c:v", "av1_nvenc"]));
         assert!(args.windows(2).any(|w| w == ["-tune", "uhq"]));
+        assert!(args.windows(2).any(|w| w == ["-preset", "p4"]));
+        assert!(args.windows(2).any(|w| w == ["-multipass", "disabled"]));
         assert!(args.windows(2).any(|w| w == ["-fps_mode", "vfr"]));
         assert!(args.windows(2).any(|w| w == ["-enc_time_base:v", "demux"]));
         assert!(args.windows(2).any(|w| w == ["-cq", "28"]));

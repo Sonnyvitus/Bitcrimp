@@ -43,6 +43,28 @@ pub struct ChangelogRelease {
 
 pub const APP_CHANGELOG: &[ChangelogRelease] = &[
     ChangelogRelease {
+        version: "1.7.4",
+        date: "2026-12-31",
+        is_preview: false,
+        summary: LocalizedText::new(
+            "AV1 auf NVIDIA-Karten kodiert rund 2,5-mal so schnell, bei praktisch gleicher Qualität und Dateigröße.",
+            "AV1 encoding on NVIDIA cards is about 2.5 times as fast, with practically the same quality and file size.",
+        ),
+        sections: &[ChangelogSection {
+            section_type: ChangelogSectionType::Changed,
+            items: &[
+                LocalizedText::new(
+                    "Viel schnelleres AV1 (NVIDIA, Profil UHQ): Im Test mit 4 echten Videos auf einer RTX 5080 stieg das Tempo bei 4K von 63 auf 156 Bilder pro Sekunde und bei 1080p von 252 auf 627. Beim gleichen Qualitätsziel waren die Dateien zwischen 3 % kleiner und 3 % größer.",
+                    "Much faster AV1 (NVIDIA, UHQ profile): in a test with 4 real videos on an RTX 5080, 4K went from 63 to 156 frames per second and 1080p from 252 to 627. At the same quality target, files were between 3% smaller and 3% larger.",
+                ),
+                LocalizedText::new(
+                    "Auch das Profil HQ (NVIDIA, AV1) kodiert jetzt in einem Durchlauf und bleibt damit die schnellere Wahl.",
+                    "The HQ profile (NVIDIA, AV1) now also encodes in a single pass, so it stays the faster choice.",
+                ),
+            ],
+        }],
+    },
+    ChangelogRelease {
         version: "1.7.3",
         date: "2026-12-22",
         is_preview: false,

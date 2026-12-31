@@ -4,6 +4,14 @@ All notable changes to **Bitcrimp** at a glance.
 
 ## [Unreleased]
 
+## [1.7.4] – 2026-12-31
+
+> AV1 encoding on NVIDIA cards is about 2.5 times as fast, with practically the same quality and file size.
+
+### 🔧 Improved
+- **Much faster AV1 (NVIDIA, UHQ profile):** In a test with 4 real videos on an RTX 5080, 4K went from 63 to 156 frames per second and 1080p from 252 to 627. At the same quality target, files were between 3% smaller and 3% larger.
+- **Faster HQ profile (NVIDIA, AV1):** It now also encodes in a single pass, so it stays the faster choice.
+
 ## [1.7.3] – 2026-12-22
 
 > Incomplete videos are recognized within seconds, and files that are already gone no longer show up as errors.
